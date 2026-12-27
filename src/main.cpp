@@ -1,4 +1,5 @@
 #include "imagegen.h"
+#include "style.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -83,21 +84,34 @@ struct Face {
   int adv = 10, asc = 14, height = 18;
   std::unordered_map<uint32_t, Glyph> cache;
 
-  bool open(FT_Library lib, const std::string &path, int px) {
-    if (FT_New_Face(lib, path.c_str(), 0, &face)) return false;
-    FT_Set_Pixel_Sizes(face, 0, px);
-    asc = face->size->metrics.ascender >> 6;
-    height = face->size->metrics.height >> 6;
-    FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
-    adv = std::max(1, (int)(face->glyph->advance.x >> 6));
+  bool fixed = true;
+
+  bool open(FT_Library lib, const std::string &path, int px, bool custom = false) {
+    FT_Face f = nullptr;
+    if (FT_New_Face(lib, path.c_str(), 0, &f)) return false;
+    if (!FT_IS_SCALABLE(f) || FT_Set_Pixel_Sizes(f, 0, px) || !FT_Get_Char_Index(f, 'M')) {
+      FT_Done_Face(f);
+      return false;
+    }
+    if (face) FT_Done_Face(face);
+    face = f;
+    fixed = !custom || FT_IS_FIXED_WIDTH(face);
+    resize(px);
     return true;
   }
   void resize(int px) {
     FT_Set_Pixel_Sizes(face, 0, px);
     asc = face->size->metrics.ascender >> 6;
-    height = face->size->metrics.height >> 6;
+    height = std::max(1, (int)(face->size->metrics.height >> 6));
     FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
     adv = std::max(1, (int)(face->glyph->advance.x >> 6));
+    if (!fixed) {
+      // Proportional fonts are laid out on the same fixed grid, sized to typical letters.
+      int sum = 0, n = 0;
+      for (char c = 'a'; c <= 'z'; c++)
+        if (!FT_Load_Char(face, c, FT_LOAD_DEFAULT)) sum += (int)(face->glyph->advance.x >> 6), n++;
+      if (n) adv = std::max(1, sum * 5 / (4 * n));
+    }
     cache.clear();
   }
   bool has(uint32_t cp) { return FT_Get_Char_Index(face, cp) != 0; }
@@ -112,8 +126,29 @@ struct Face {
       g.left = s->bitmap_left;
       g.top = s->bitmap_top;
       g.a.resize(g.w * g.h);
-      if (g.w)
+      if (g.w && s->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY)
         for (int y = 0; y < g.h; y++) std::memcpy(&g.a[y * g.w], s->bitmap.buffer + y * s->bitmap.pitch, g.w);
+      else if (g.w && s->bitmap.pixel_mode == FT_PIXEL_MODE_MONO)
+        for (int y = 0; y < g.h; y++)
+          for (int x = 0; x < g.w; x++) g.a[y * g.w + x] = (s->bitmap.buffer[y * s->bitmap.pitch + x / 8] >> (7 - x % 8)) & 1 ? 255 : 0;
+      if (!fixed && g.w) {
+        if (g.w > adv) {
+          std::vector<uint8_t> o(adv * g.h);
+          for (int y = 0; y < g.h; y++)
+            for (int x = 0; x < adv; x++) {
+              int a0 = x * g.w / adv, a1 = std::max(a0 + 1, (x + 1) * g.w / adv);
+              uint8_t m = 0;
+              for (int i = a0; i < a1; i++) m = std::max(m, g.a[y * g.w + i]);
+              o[y * adv + x] = m;
+            }
+          g.a.swap(o);
+          g.w = adv;
+          g.left = 0;
+        } else {
+          int gw = (int)(s->advance.x >> 6);
+          g.left = std::clamp(g.left + (adv - gw) / 2, 0, adv - g.w);
+        }
+      }
     }
     return cache.emplace(cp, std::move(g)).first->second;
   }
@@ -207,7 +242,33 @@ struct Canvas {
   }
 };
 
-static const uint32_t kGreen = 0x30FF60, kUser = 0xA8F0C0, kNotice = 0xC8D860, kDim = 0x1C8A3A;
+// The palette. Each entry keeps its default green-on-black color, which set_palette remaps.
+struct Shade {
+  uint32_t base;
+  uint32_t *now;
+};
+static uint32_t kGreen = 0x30FF60, kUser = 0xA8F0C0, kNotice = 0xC8D860, kDim = 0x1C8A3A, kBg = 0;
+static uint32_t kTool = 0x60D8B0, kDrawer = 0x010603, kBox = 0x020A04, kPanel = 0x031208, kHint = 0x1E6A34,
+                kSep = 0x0E3A1A, kHover = 0x0C2E16, kTab = 0x28C850, kEdge = 0x145E2A, kSel = 0x1F6A3A,
+                kHead = 0x80FFA0, kRain = 0x00C040;
+
+static void set_palette(uint32_t fg, uint32_t bg) {
+  static const Shade all[] = {{0x30FF60, &kGreen}, {0xA8F0C0, &kUser}, {0xC8D860, &kNotice}, {0x1C8A3A, &kDim},
+                              {0x60D8B0, &kTool},  {0x010603, &kDrawer}, {0x020A04, &kBox},  {0x031208, &kPanel},
+                              {0x1E6A34, &kHint},  {0x0E3A1A, &kSep},    {0x0C2E16, &kHover}, {0x28C850, &kTab},
+                              {0x145E2A, &kEdge},  {0x1F6A3A, &kSel},    {0x80FFA0, &kHead},  {0x00C040, &kRain}};
+  for (auto &e : all) *e.now = theme_color(e.base, fg, bg);
+  kBg = bg;
+}
+
+// Fades a color toward the background, keeping k/256 of it.
+static inline uint32_t fade(uint32_t c, uint32_t k) {
+  if (!kBg) return Canvas::scale(c, k);
+  uint32_t n = 256 - k;
+  uint32_t rb = (((c & 0xFF00FF) * k + (kBg & 0xFF00FF) * n) >> 8) & 0xFF00FF;
+  uint32_t g = (((c & 0x00FF00) * k + (kBg & 0x00FF00) * n) >> 8) & 0x00FF00;
+  return rb | g;
+}
 
 // ---------- Crawl layout ----------
 
@@ -2973,7 +3034,7 @@ struct App {
     if (h > room) h = room, w = h * preview.w / preview.h;
     int x = (W - w) / 2, y = bar_h() + (view_h - bar_h() - h - u(30)) / 2;
     cv.rect(x - u(8), y - u(8), w + u(16), h + u(16) + small.height + u(10), kDim);
-    cv.rect(x - u(7), y - u(7), w + u(14), h + u(14) + small.height + u(10), 0x010603);
+    cv.rect(x - u(7), y - u(7), w + u(14), h + u(14) + small.height + u(10), kDrawer);
     for (int j = 0; j < h; j++) {
       int py = y + j;
       if (py < 0 || py >= H) continue;
@@ -3587,6 +3648,121 @@ struct App {
 
   bool on_max_button(int x, int y) const { return x >= max_bx && x < max_bx + max_bw && y >= max_by && y < max_by + max_bh; }
 
+  // ---------- Style ----------
+
+  FT_Library ft = nullptr;
+  int font_size = 26;
+  std::string font_now;
+  std::vector<std::string> drawer_fonts;
+
+  uint32_t saved_color(const char *k, uint32_t def) {
+    uint32_t c;
+    return parse_color(store.cfg.get(k), c) ? c : def;
+  }
+
+  // Applies the saved colors and font.
+  void apply_style() {
+    set_palette(saved_color("fg", 0x30FF60), saved_color("bg", 0));
+    int n = std::atoi(store.cfg.get("font_size").c_str());
+    font_size = n >= 12 && n <= 48 ? n : 26;
+    std::string want = store.cfg.get("font"), family, path = want.empty() ? "" : find_named_font(want, family);
+    if (path.empty()) path = find_font();
+    if (path != font_now) {
+      bool custom = !want.empty();
+      if (!big.open(ft, path, big_px, custom) || !small.open(ft, path, small_px, custom)) {
+        path = find_font();
+        big.open(ft, path, big_px), small.open(ft, path, small_px);
+      }
+      font_now = path;
+      glow_cache.clear();
+      drops.clear();
+      rain_chars.clear();
+      for (uint32_t c = 0xFF66; c <= 0xFF9D; c++)
+        if (big.has(c)) rain_chars.push_back(c);
+      if (rain_chars.size() < 10) {
+        rain_chars.clear();
+        for (char c : std::string("0123456789ABCDEFZ:.=*+-<>|")) rain_chars.push_back(c);
+      }
+    }
+    rain_glyphs.clear();
+    if (win) {
+      XSetWindowBackground(dpy, win, kBg);
+      resize(W, H);
+    }
+  }
+
+  void set_style(const std::string &k, const std::string &v, const std::string &done) {
+    if (v.empty()) store.cfg.extra.erase(k);
+    else store.cfg.extra[k] = v;
+    store.save_config();
+    apply_style();
+    notice(done);
+  }
+
+  void style_command(const std::string &cmd, const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), val = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    auto &x = store.cfg.extra;
+    if (cmd == "/style" || cmd == "/theme") {
+      if (sub == "reset") {
+        for (const char *k : {"fg", "bg", "font", "font_size"}) x.erase(k);
+        store.save_config();
+        apply_style();
+        return notice("Style reset to the default look.");
+      }
+      return notice("Foreground " + color_hex(kGreen) + ", background " + color_hex(kBg) + ", font " +
+                    store.cfg.get("font", "default") + ", size " + std::to_string(font_size) +
+                    ".\n/foreground color <value>, /background color <value>, /foreground font <name>, /font size <n>, /style reset");
+    }
+    if (cmd == "/font") {
+      if (sub == "reset" || (sub == "size" && lower(val) == "reset")) return set_style("font_size", "", "Font size reset to 26.");
+      if (val.size() > 2 && lower(val.substr(val.size() - 2)) == "px") val = trim(val.substr(0, val.size() - 2));
+      if (sub != "size" || val.empty() || val.size() > 3 || val.find_first_not_of("0123456789") != std::string::npos)
+        return notice("Usage: /font size <n>  (now " + std::to_string(font_size) + ", from 12 to 48)");
+      int n = std::atoi(val.c_str());
+      if (n < 12 || n > 48) return notice("Pick a font size from 12 to 48. The default is 26.");
+      return set_style("font_size", n == 26 ? "" : std::to_string(n), "Font size set to " + std::to_string(n) + ".");
+    }
+    bool fg = cmd == "/foreground";
+    std::string key = fg ? "fg" : "bg", what = fg ? "Foreground" : "Background";
+    if (sub == "reset") {
+      x.erase(key);
+      if (fg) x.erase("font");
+      store.save_config();
+      apply_style();
+      return notice(what + " reset.");
+    }
+    if (sub == "color" || sub == "colour") {
+      if (lower(val) == "reset" || lower(val) == "default") return set_style(key, "", what + " color reset.");
+      uint32_t c;
+      if (!parse_color(val, c))
+        return notice("Usage: " + cmd + " color <value>  such as orange, #FF8800 or 255,136,0");
+      return set_style(key, color_hex(c), what + " color set to " + color_hex(c) + ".");
+    }
+    if (fg && sub == "font") {
+      if (lower(val) == "reset" || lower(val) == "default") return set_style("font", "", "Font reset to the default.");
+      std::string family, path = find_named_font(val, family);
+      FT_Face probe = nullptr;
+      bool ok = !path.empty() && !FT_New_Face(ft, path.c_str(), 0, &probe);
+      if (ok) {
+        ok = FT_IS_SCALABLE(probe) && FT_Get_Char_Index(probe, 'M');
+        FT_Done_Face(probe);
+      }
+      if (!ok) {
+        std::string o = val.empty() ? "Usage: /foreground font <name>" : "No usable font named " + val + ".";
+        auto list = mono_fonts();
+        if (!list.empty()) o += "\nMonospace fonts here:";
+        for (size_t i = 0; i < list.size() && i < 15; i++) o += (i ? ", " : " ") + list[i];
+        return notice(o);
+      }
+      bool file = val.find('/') != std::string::npos || val[0] == '~';
+      std::string keep = file ? path : val;
+      if (!file && lower(val) == lower(family)) keep = family;
+      return set_style("font", keep, "Font set to " + family + ".");
+    }
+    notice(fg ? "Usage: /foreground color <value> or /foreground font <name>" : "Usage: /background color <value>");
+  }
+
   void resize(int w, int h) {
     // Remember the text at the bottom of the view so a scrolled-back position survives.
     int anchor = -1;
@@ -3606,6 +3782,7 @@ struct App {
     W = std::max(w, 320);
     H = std::max(h, 240);
     ui = std::clamp(std::min(W / 1100.0f, H / 800.0f), 1.0f, 3.0f);
+    if (font_size != 26) ui = std::min(ui * font_size / 26.0f, std::max(ui, H / 400.0f));
     int bp = u(26), sp = u(16);
     if (bp != big_px || sp != small_px) {
       big_px = bp;
@@ -3626,6 +3803,7 @@ struct App {
 
     view_h = H - u(92);
     int new_cols = std::clamp((int)(W * 0.80f) / big.adv, 20, 56);
+    if (font_size != 26 || !store.cfg.get("font").empty()) new_cols = std::clamp((int)(W * 0.80f) / big.adv, 8, 56 * 26 / std::min(26, font_size));
     if (new_cols != cols) {
       cols = new_cols;
       dirty = true;
@@ -3668,8 +3846,8 @@ struct App {
     if (rain_glyphs.empty()) {
       for (uint32_t c : rain_chars) rain_glyphs.push_back(&small.get(c));
       for (int a = 0; a < 256; a++) {
-        head_lut[a] = Canvas::scale(0x80FFA0, (a * 120 + 128) >> 8);
-        for (int l = 0; l < 32; l++) rain_lut[l][a] = Canvas::scale(0x00C040, (a * l * 72 / 31 + 128) >> 8);
+        head_lut[a] = fade(kHead, (a * 120 + 128) >> 8);
+        for (int l = 0; l < 32; l++) rain_lut[l][a] = fade(kRain, (a * l * 72 / 31 + 128) >> 8);
       }
     }
     int ncols = W / small.adv + 1;
@@ -3953,7 +4131,7 @@ struct App {
           // Darken the rain behind the text plane so the words stay legible.
           if (gx + i0 >= rw.x0 && gx + i1 <= rw.x1) {
             for (int i = i0; i < i1; i++)
-              if (src[i]) dst[gx + i] = Canvas::scale(lut[src[i]], rw.keep);
+              if (src[i]) dst[gx + i] = fade(lut[src[i]], rw.keep);
           } else if (gx + i1 <= rw.x0 || gx + i0 >= rw.x1) {
             for (int i = i0; i < i1; i++)
               if (src[i]) dst[gx + i] = lut[src[i]];
@@ -3961,7 +4139,7 @@ struct App {
             for (int i = i0; i < i1; i++) {
               if (!src[i]) continue;
               int xx = gx + i;
-              dst[xx] = xx >= rw.x0 && xx < rw.x1 ? Canvas::scale(lut[src[i]], rw.keep) : lut[src[i]];
+              dst[xx] = xx >= rw.x0 && xx < rw.x1 ? fade(lut[src[i]], rw.keep) : lut[src[i]];
             }
           }
         }
@@ -4072,7 +4250,7 @@ struct App {
         return std::clamp(ln.x0 + (f - ln.fx) / ln.step, 0, W);
       };
       int x0 = sx(k0), x1 = sx(k1);
-      uint32_t c = Canvas::scale(0x1F6A3A, rows[y].fade);
+      uint32_t c = fade(kSel, rows[y].fade);
       std::fill(cv.px + (size_t)y * W + x0, cv.px + (size_t)y * W + std::max(x0, x1), c);
     }
   }
@@ -4270,7 +4448,7 @@ struct App {
       Span ln = line_span(y, li);
 
       Role role = msgs[lines[li].msg].role;
-      uint32_t col = role == Role::User ? kUser : role == Role::Notice ? kNotice : role == Role::Tool ? 0x60D8B0 : kGreen;
+      uint32_t col = role == Role::User ? kUser : role == Role::Notice ? kNotice : role == Role::Tool ? kTool : kGreen;
       int fa = rw.fade;
       uint8_t *out = &crawl[(size_t)y * W];
       crawl_col[y] = col;
@@ -4297,7 +4475,7 @@ struct App {
   }
 
   void draw_input() {
-    cv.rect(0, view_h, W, H - view_h, 0);
+    cv.rect(0, view_h, W, H - view_h, kBg);
     std::string status;
     switch (llm->state()) {
       case LlmState::Empty: status = "no model"; break;
@@ -4344,11 +4522,11 @@ struct App {
     max_by = view_h + u(3);
     cv.text(small, status, u(18), view_h + u(22), kDim, max_bx - u(10));
     cv.round_rect(max_bx, max_by, max_bw, max_bh, u(8), kDim);
-    cv.round_rect(max_bx + 1, max_by + 1, max_bw - 2, max_bh - 2, u(8) - 1, 0x020A04);
+    cv.round_rect(max_bx + 1, max_by + 1, max_bw - 2, max_bh - 2, u(8) - 1, kBox);
     int ix = max_bx + u(8), iy = max_by + (max_bh - icon) / 2;
     auto box = [&](int x, int y, int n) {
       cv.rect(x, y, n, n, kGreen);
-      cv.rect(x + 1, y + 2, n - 2, n - 3, 0x020A04);
+      cv.rect(x + 1, y + 2, n - 2, n - 3, kBox);
     };
     if (maximized) {
       int o = std::max(3, icon / 4);
@@ -4362,13 +4540,13 @@ struct App {
     int bx = u(14), by = view_h + u(32), bw = W - 2 * bx, bh = u(46);
     int rad = u(16), edge = std::max(1, u(2)), pad = u(18);
     cv.round_rect(bx, by, bw, bh, rad, kGreen);
-    cv.round_rect(bx + edge, by + edge, bw - 2 * edge, bh - 2 * edge, rad - edge, 0x020A04);
+    cv.round_rect(bx + edge, by + edge, bw - 2 * edge, bh - 2 * edge, rad - edge, kBox);
     int base = by + (bh - small.height) / 2 + small.asc;
     int x = cv.text(small, "> ", bx + pad, base, kGreen);
     int avail = (bx + bw - pad - x) / small.adv;
     if (input.empty()) {
       cv.text(small, task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
-              base, 0x1E6A34, bx + bw - pad);
+              base, kHint, bx + bw - pad);
       if ((int)(time_s * 2) % 2 == 0) cv.rect(x, base - small.asc, 2, small.height, kGreen);
       return;
     }
@@ -4409,7 +4587,7 @@ struct App {
     int ph = u(70) + shown_rows * row + u(70);
     int px = (W - pw) / 2, py = std::max(10, (view_h - ph) / 2);
     cv.rect(px, py, pw, ph, kGreen);
-    cv.rect(px + 2, py + 2, pw - 4, ph - 4, 0x031208);
+    cv.rect(px + 2, py + 2, pw - 4, ph - 4, kPanel);
     cv.text(small, prompt.on ? prompt.title : review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
                    : !delete_target.empty() ? "Delete this model?"
                    : pending.tool == kSwitchModel ? "Switch to this model?"
@@ -4435,16 +4613,16 @@ struct App {
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
-    cv.text(small, prompt.on ? prompt.yes : !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : pending.tool == kGetModel ? "[Y] Get it" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.text(small, prompt.on ? prompt.yes : !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : pending.tool == kGetModel ? "[Y] Get it" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kBg);
     cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
-    cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
+    cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, kPanel);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
     always_x = -1000;
     if (review_task) {
       always_x = no_x + btn_w + 16;
       always_y = btn_y;
       cv.rect(always_x, always_y, btn_w, btn_h, kGreen);
-      cv.rect(always_x + 1, always_y + 1, btn_w - 2, btn_h - 2, 0x031208);
+      cv.rect(always_x + 1, always_y + 1, btn_w - 2, btn_h - 2, kPanel);
       cv.text(small, "[A] Always", always_x + small.adv, always_y + (btn_h - small.height) / 2 + small.asc, kGreen);
     }
   }
@@ -4602,7 +4780,7 @@ struct App {
     }
     drawer = i;
     group.clear();
-    if (i == 5) drawer_browsers = browsers();
+    if (i == 5) drawer_browsers = browsers(), drawer_fonts = mono_fonts();
     drawer_open = 0;
     if (i == 2) {
       drawer_models = known_models();
@@ -4838,6 +5016,15 @@ struct App {
           sure("New key", "/remote newkey");
           run("Sign-in history", "/remote history");
         }
+        if (more("Style")) {
+          fill("Foreground color", "/foreground color ");
+          fill("Background color", "/background color ");
+          fill("Font", "/foreground font ");
+          fill("Font size", "/font size ");
+          sure("Reset style", "/style reset");
+          for (size_t i = 0; i < drawer_fonts.size() && i < 8; i++)
+            stay(drawer_fonts[i], "/foreground font " + drawer_fonts[i], store.cfg.get("font") == drawer_fonts[i]);
+        }
         if (more("App")) {
           run("Update DAN", "/update");
           sure("Roll back update", "/update rollback");
@@ -4858,13 +5045,13 @@ struct App {
   void draw_btn(const Btn &b) {
     int base = b.y + (b.h - small.height) / 2 + small.asc;
     if (b.kind == Btn::Head) {
-      if (b.label.empty()) cv.rect(b.x + u(8), b.y + b.h / 2, b.w - u(16), 1, 0x0E3A1A);
+      if (b.label.empty()) cv.rect(b.x + u(8), b.y + b.h / 2, b.w - u(16), 1, kSep);
       else cv.text(small, b.label, b.x + u(8), base, kDim, b.x + b.w);
       return;
     }
     bool hot = b.hit(hover_x, hover_y);
-    if (hot) cv.round_rect(b.x, b.y, b.w, b.h, u(5), 0x0C2E16);
-    uint32_t c = (b.on && b.kind != Btn::Group) || hot ? kGreen : 0x28C850;
+    if (hot) cv.round_rect(b.x, b.y, b.w, b.h, u(5), kHover);
+    uint32_t c = (b.on && b.kind != Btn::Group) || hot ? kGreen : kTab;
     int in = b.sub ? u(10) : 0;
     if (b.kind == Btn::Group) cv.text(small, b.on ? "-" : "+", b.x + u(4), base, c);
     else if (b.on) cv.round_rect(b.x + in + u(6), b.y + b.h / 2 - u(3), u(6), u(6), u(3), kGreen);
@@ -4921,7 +5108,7 @@ struct App {
       float e = 1 - (1 - drawer_open) * (1 - drawer_open);
       int h = th + (int)((top + shown + u(8) - th) * e);
       drawer_x = dx, drawer_w = w, drawer_bottom = h;
-      folder(dx, w, h, u(12), kDim, 0x010603);
+      folder(dx, w, h, u(12), kDim, kDrawer);
       for (Btn &b : items) {
         b.y += top - drawer_scroll;
         if (b.y < top || b.y + b.h > h - u(4)) continue;
@@ -4942,8 +5129,8 @@ struct App {
         cv.text(small, b.label, b.x + u(14), base, kGreen);
       } else {
         if (drawer >= 0 && b.x < drawer_x + drawer_w && b.x + b.w > drawer_x) continue;
-        folder(b.x, b.w, th, r, hot ? kGreen : 0x145E2A, 0x010603);
-        cv.text(small, b.label, b.x + (b.w - glyphs(b.label) * small.adv) / 2, base, hot ? kGreen : 0x28C850);
+        folder(b.x, b.w, th, r, hot ? kGreen : kEdge, kDrawer);
+        cv.text(small, b.label, b.x + (b.w - glyphs(b.label) * small.adv) / 2, base, hot ? kGreen : kTab);
       }
       btns.push_back(b);
     }
@@ -4953,8 +5140,8 @@ struct App {
     nb.w = glyphs(nb.label) * small.adv + u(16), nb.h = th, nb.y = 0, nb.x = W - u(12) - nb.w;
     if (nb.x > x && (drawer < 0 || nb.x > drawer_x + drawer_w)) {
       bool hot = nb.hit(hover_x, hover_y);
-      folder(nb.x, nb.w, th, r, hot ? kGreen : 0x145E2A, 0x010603);
-      cv.text(small, nb.label, nb.x + u(8), base, hot ? kGreen : 0x28C850);
+      folder(nb.x, nb.w, th, r, hot ? kGreen : kEdge, kDrawer);
+      cv.text(small, nb.label, nb.x + u(8), base, hot ? kGreen : kTab);
       btns.push_back(nb);
       std::string t = store.current_title();
       int space = (nb.x - x - u(20)) / small.adv;
@@ -5035,7 +5222,8 @@ struct App {
   }
 
   void draw() {
-    std::memset(cv.px, 0, (size_t)W * H * 4);
+    if (kBg) std::fill(cv.px, cv.px + (size_t)W * H, kBg);
+    else std::memset(cv.px, 0, (size_t)W * H * 4);
     draw_rain();
     draw_crawl();
     draw_preview();
@@ -5476,6 +5664,11 @@ struct App {
           "/vision [n|path]   list or switch vision models\n"
           "/upgrade chat|vision|voice|image  offer a better model that fits this computer\n"
           "/addons [kind]     suggest models that fit and add or remove add-ons\n"
+          "/foreground color <value>  change the green (name, #hex or r,g,b)\n"
+          "/background color <value>  change the black\n"
+          "/foreground font <name>  change the font\n"
+          "/font size <n>     change the text size (12-48, default 26)\n"
+          "/style [reset]     show or reset colors and font\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
@@ -5632,6 +5825,8 @@ struct App {
       }
     } else if (cmd == "/upload" || cmd == "/attach") {
       upload_command(arg);
+    } else if (cmd == "/foreground" || cmd == "/background" || cmd == "/font" || cmd == "/style" || cmd == "/theme") {
+      style_command(cmd, arg);
     } else if (cmd == "/addons" || cmd == "/addon" || cmd == "/suggest") {
       addons_command(cmd == "/suggest" ? "suggest " + arg : arg);
     } else if (cmd == "/draw" || cmd == "/image") {
@@ -5875,8 +6070,8 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/find", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/suggest", "/task", "/tasks", "/template",
+        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/find", "/font", "/foreground", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -5886,6 +6081,10 @@ struct App {
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
         {"/peer", {"add", "ask", "code", "confirm", "find", "name", "newcode", "off", "remove", "tailscale", "wired"}},
+        {"/foreground", {"color", "font", "reset"}},
+        {"/background", {"color", "reset"}},
+        {"/font", {"reset", "size"}},
+        {"/style", {"reset"}},
         {"/upgrade", {"chat", "image", "vision", "voice"}},
         {"/addons", {"image", "remove", "suggest", "text", "vision", "voice"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
@@ -6213,19 +6412,13 @@ struct App {
       std::fprintf(stderr, "matrixchat: a 24-bit display is required\n");
       return 1;
     }
-    FT_Library ft;
     FT_Init_FreeType(&ft);
     std::string font = find_font();
     if (font.empty() || !big.open(ft, font, 26) || !small.open(ft, font, 16)) {
       std::fprintf(stderr, "matrixchat: no usable font found; set MATRIXCHAT_FONT to a .ttf file\n");
       return 1;
     }
-    for (uint32_t c = 0xFF66; c <= 0xFF9D; c++)
-      if (big.has(c)) rain_chars.push_back(c);
-    if (rain_chars.size() < 10) {
-      rain_chars.clear();
-      for (char c : std::string("0123456789ABCDEFZ:.=*+-<>|")) rain_chars.push_back(c);
-    }
+    apply_style();
 
     W = std::min(W, DisplayWidth(dpy, scr) - 40);
     H = std::min(H, DisplayHeight(dpy, scr) - 80);

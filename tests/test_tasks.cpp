@@ -1,3 +1,4 @@
+#include "style.h"
 #include "peers.h"
 #include "remote.h"
 #include "specs.h"
@@ -423,6 +424,26 @@ static void test_addons() {
   CHECK(suggest_model(vision_ladder(), s) == -1);
 }
 
+static void test_style() {
+  uint32_t c = 0;
+  CHECK(parse_color("Orange", c) && c == 0xFFA500);
+  CHECK(parse_color("sky blue", c) && c == 0x87CEEB);
+  CHECK(parse_color("#ff8800", c) && c == 0xFF8800);
+  CHECK(parse_color("#f80", c) && c == 0xFF8800);
+  CHECK(parse_color("123abc", c) && c == 0x123ABC);
+  CHECK(parse_color("255, 128, 0", c) && c == 0xFF8000);
+  CHECK(parse_color("rgb(1,2,3)", c) && c == 0x010203);
+  CHECK(parse_color("10 20 30", c) && c == 0x0A141E);
+  CHECK(!parse_color("256,0,0", c));
+  CHECK(!parse_color("nope", c));
+  CHECK(!parse_color("#12", c));
+  CHECK(color_hex(0x0A141E) == "#0A141E");
+  CHECK(theme_color(0x1C8A3A, 0x30FF60, 0) == 0x1C8A3A);
+  CHECK(theme_color(0x30FF60, 0xFF0000, 0xFFFFFF) == 0xFF0000);
+  uint32_t d = theme_color(0x010603, 0, 0xFFFFFF);
+  CHECK((d & 255) > 240);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -632,6 +653,7 @@ int main() {
   test_voice();
   test_imagegen();
   test_addons();
+  test_style();
   test_specs();
   test_vision(dir);
   {

@@ -258,6 +258,16 @@ Image generation is an optional add-on. `/draw download` or **Add image generati
 
 DAN installs only the chat model. Vision, voice and image generation are optional add-ons. `/addons` lists them with the text, vision, voice and image models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
 
+## Style
+
+- `/foreground color <value>` changes everything that is normally green.
+- `/background color <value>` changes everything that is normally black.
+- `/foreground font <name>` changes the font to an installed family, such as `Liberation Mono`, or a font file.
+- `/font size <n>` sets the text size from 12 to 48 (default 26).
+- `/style reset` restores the default look.
+
+Colors can be names (`orange`), hex codes (`#FF8800`) or RGB values (`255,136,0` or `rgb(255,136,0)`). These settings are saved. The Settings drawer also has a **Style** section.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.
