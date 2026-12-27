@@ -8,8 +8,8 @@ enum class Role { User, Assistant, Tool, Notice };
 struct Message {
   Role role;
   std::string text;   // raw text sent to and received from the model
-  size_t shown = 0;   // bytes of `view` revealed in the crawl
-  std::string view;   // text drawn in the crawl
+  size_t shown = 0;   // bytes of `view` revealed on screen
+  std::string view;   // text drawn on screen
 };
 
 struct Config {

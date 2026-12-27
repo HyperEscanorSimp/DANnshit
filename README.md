@@ -1,6 +1,6 @@
 # DAN
 
-A small Linux desktop app for chatting with a local AI model. Replies appear as a green, tilted crawl on a black background. Inference runs on your own machine with [llama.cpp](https://github.com/ggml-org/llama.cpp).
+A small Linux desktop app for chatting with a local AI model. Replies appear as green text on a black background and scroll upward. Inference runs on your own machine with [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ## Install on Linux Mint
 
@@ -53,7 +53,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 
 - Ctrl+Up and Ctrl+Down (or Ctrl+P and Ctrl+N) recall earlier inputs.
 - Tab completes a command; press it again to cycle through matches.
-- Drag over text in the crawl to select it, or double-click a word. Ctrl+C or a right-click copies the selection, and Ctrl+V or a middle-click pastes into the input box.
+- Drag over text in the chat to select it, or double-click a word. Ctrl+C or a right-click copies the selection, and Ctrl+V or a middle-click pastes into the input box.
 - Ctrl+C copies the last reply when idle and nothing is selected, or the text in the input box.
 - Ctrl+Backspace or Ctrl+W deletes the previous word.
 

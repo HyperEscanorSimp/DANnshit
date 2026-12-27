@@ -178,6 +178,7 @@ static std::string find_font() {
 struct Canvas {
   int w = 0, h = 0;
   uint32_t *px = nullptr;
+  int clip0 = 0, clip1 = 1 << 30;  // rows glyphs may draw on
 
   void rect(int x, int y, int rw, int rh, uint32_t c) {
     int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(w, x + rw), y1 = std::min(h, y + rh);
@@ -218,7 +219,7 @@ struct Canvas {
     const Glyph &g = f.get(cp);
     int gx = x + g.left, gy = base - g.top;
     int i0 = std::max(0, -gx), i1 = std::min(g.w, w - gx);
-    int j0 = std::max(0, -gy), j1 = std::min(g.h, h - gy);
+    int j0 = std::max(0, std::max(0, clip0) - gy), j1 = std::min(g.h, std::min(h, clip1) - gy);
     for (int j = j0; j < j1; j++) {
       const uint8_t *src = g.a.data() + j * g.w;
       uint32_t *dst = px + (gy + j) * w;
@@ -270,7 +271,7 @@ static inline uint32_t fade(uint32_t c, uint32_t k) {
   return rb | g;
 }
 
-// ---------- Crawl layout ----------
+// ---------- Chat layout ----------
 
 struct Line {
   std::vector<uint32_t> cps;
@@ -3498,11 +3499,7 @@ struct App {
   std::string completed;
   bool running = true;
 
-  int cols = 52, lh = 30, plane_w = 0, view_h = 0;
-  std::vector<float> row_scale, row_off;
-  std::vector<uint8_t> plane;
-  int plane_base = 0;
-  bool plane_dirty = true, plane_caret = false;
+  int cols = 52, lh = 30, view_h = 0, text_x = 0;
   float scroll = 0;
   bool follow = true;
   float reveal_acc = 0;
@@ -3510,27 +3507,6 @@ struct App {
   std::vector<Drop> drops;
   std::vector<uint32_t> rain_chars;
 
-  // Crawl rendering state.
-  struct Row {
-    int x0, x1;        // screen span of the plane on this row
-    int fade;          // text opacity 0..256
-    int keep;          // rain brightness behind the plane 0..256
-  };
-  struct Span {
-    int x0, x1;
-    int32_t fx, step;  // 16.16 plane x at x0 and per screen pixel
-  };
-  std::vector<Row> rows;
-  float depth = 1, vscale = 1;
-  std::vector<int> ink_l, ink_r;  // occupied plane columns per plane row
-  std::vector<uint8_t> scan;
-  std::unordered_map<uint32_t, Glyph> glow_cache;
-  std::vector<uint8_t> crawl;     // cached projection opacity
-  std::vector<uint32_t> crawl_col;
-  std::vector<int> crawl_l, crawl_r;
-  float crawl_scroll = -1;
-  bool crawl_dirty = true;
-  float scroll_v = 0;
   std::vector<const Glyph *> rain_glyphs;
   uint32_t rain_lut[32][256];
   uint32_t head_lut[256];
@@ -3550,7 +3526,6 @@ struct App {
     lines.clear();
     for (size_t i = 0; i < msgs.size(); i++) wrap(msgs[i], (int)i, cols, (int)i == active, lines);
     dirty = false;
-    plane_dirty = true;
   }
 
   // Plane y just below the last revealed line.
@@ -3565,21 +3540,10 @@ struct App {
     return 0;
   }
 
-  float bottom_target() { return content_end() + lh * 1.8f; }
-
-  // Like bottom_target(), but advances continuously while a line is being typed.
-  float crawl_target() {
-    float target = bottom_target();
-    int tip = (int)(content_end() / lh) - 1;
-    if (tip < 0) return target;
-    const Line &l = lines[tip];
-    const Message &m = msgs[l.msg];
-    if (m.role != Role::Assistant || (m.shown >= m.view.size() && l.msg != active)) return target;
-    size_t k = 0;
-    while (k < l.ends.size() && l.ends[k] <= m.shown) k++;
-    float p = std::min(1.0f, (float)k / cols);
-    return std::max(target - lh * 0.5f * (1.0f - p), std::min(scroll, target));
-  }
+  // `scroll` is the content y at the bottom edge of the view.
+  float bottom_target() { return content_end() + lh * 0.5f; }
+  int text_top() const { return bar_h() + u(8); }
+  int line_y(int li) const { return view_h - (int)std::lround(scroll) + li * lh; }
 
   // ---------- Maximize / restore ----------
 
@@ -3674,7 +3638,6 @@ struct App {
         big.open(ft, path, big_px), small.open(ft, path, small_px);
       }
       font_now = path;
-      glow_cache.clear();
       drops.clear();
       rain_chars.clear();
       for (uint32_t c = 0xFF66; c <= 0xFF9D; c++)
@@ -3783,13 +3746,12 @@ struct App {
     H = std::max(h, 240);
     ui = std::clamp(std::min(W / 1100.0f, H / 800.0f), 1.0f, 3.0f);
     if (font_size != 26) ui = std::min(ui * font_size / 26.0f, std::max(ui, H / 400.0f));
-    int bp = u(26), sp = u(16);
+    int bp = u(20), sp = u(16);
     if (bp != big_px || sp != small_px) {
       big_px = bp;
       small_px = sp;
       big.resize(bp);
       small.resize(sp);
-      glow_cache.clear();
       rain_glyphs.clear();
       drops.clear();
     }
@@ -3802,46 +3764,13 @@ struct App {
     cv.px = (uint32_t *)data;
 
     view_h = H - u(92);
-    int new_cols = std::clamp((int)(W * 0.80f) / big.adv, 20, 56);
-    if (font_size != 26 || !store.cfg.get("font").empty()) new_cols = std::clamp((int)(W * 0.80f) / big.adv, 8, 56 * 26 / std::min(26, font_size));
+    int new_cols = std::clamp((W - u(80)) / big.adv, 8, 100);
     if (new_cols != cols) {
       cols = new_cols;
       dirty = true;
     }
-    plane_w = cols * big.adv + 8;
-    lh = (int)(big.height * 1.3f);
-
-    // Perspective: the plane recedes toward a horizon above the window.
-    // The top row keeps about 47% of the near scale so far text stays legible.
-    row_scale.assign(view_h, 1);
-    row_off.assign(view_h, 0);
-    rows.assign(view_h, Row{});
-    depth = 1.9f * view_h;
-    vscale = 0.92f;
-    for (int y = view_h - 1; y >= 0; y--) {
-      float s = 1.0f - (view_h - 1 - y) / depth;
-      row_scale[y] = s;
-      row_off[y] = -std::log(s) * depth / vscale;
-      float t = (float)y / view_h;
-      float f = std::clamp((y - bar_h()) / (0.2f * view_h), 0.0f, 1.0f);
-      f = f * f * (3 - 2 * f);
-      Row &r = rows[y];
-      Span sp = row_span(s);
-      r.x0 = sp.x0;
-      r.x1 = sp.x1;
-      r.fade = (int)(256 * f * (0.78f + 0.22f * t));
-      r.keep = 256 - (int)(205 * f);
-    }
-    size_t ph = (size_t)row_off[0] + lh * 4 + 8;
-    plane.assign((size_t)plane_w * ph, 0);
-    ink_l.assign(ph, plane_w);
-    ink_r.assign(ph, 0);
-    scan.assign(plane_w + 1, 0);
-    crawl.assign((size_t)W * view_h, 0);
-    crawl_col.assign(view_h, 0);
-    crawl_l.assign(view_h, 0);
-    crawl_r.assign(view_h, 0);
-    plane_dirty = crawl_dirty = true;
+    text_x = std::max(u(12), (W - cols * big.adv) / 2);
+    lh = std::max(1, (int)(big.height * 1.25f));
 
     if (rain_glyphs.empty()) {
       for (uint32_t c : rain_chars) rain_glyphs.push_back(&small.get(c));
@@ -3857,7 +3786,6 @@ struct App {
 
     if (first) return;
     relayout();
-    scroll_v = 0;
     if (follow) {
       scroll = bottom_target();
     } else if (anchor >= 0) {
@@ -3870,18 +3798,6 @@ struct App {
     }
   }
 
-  // Screen span and fixed-point mapping of the plane at scale s.
-  Span row_span(float s) {
-    Span r;
-    float left = (W - plane_w * s) / 2.0f;
-    r.x0 = std::max(0, (int)std::ceil(left));
-    r.x1 = std::min(W, (int)(left + (plane_w - 1) * s));
-    r.step = (int32_t)(65536.0f / s);
-    r.fx = (int32_t)((r.x0 - left) / s * 65536.0f);
-    r.x1 = std::min(r.x1, r.x0 + (((plane_w - 1) << 16) - r.fx + r.step - 1) / r.step);
-    return r;
-  }
-
   void reset_drop(Drop &d, bool anywhere) {
     d.len = 6 + rand() % 18;
     d.speed = 3 + (rand() % 100) / 12.0f;
@@ -3890,7 +3806,7 @@ struct App {
 
   void scroll_by(float dy) {
     if (dirty) relayout();
-    float top = std::min(bottom_target(), (float)lh * 6);
+    float top = std::min(bottom_target(), (float)(view_h - text_top()));
     scroll = std::clamp(scroll + dy, top, bottom_target());
     follow = scroll >= bottom_target() - 1;
   }
@@ -4074,7 +3990,6 @@ struct App {
         }
         m.shown = nx;
         reveal_acc -= 1;
-        plane_dirty = true;
       }
       break;
     }
@@ -4082,23 +3997,11 @@ struct App {
 
     if (dirty) relayout();
     if (follow) {
-      float target = crawl_target();
+      float target = bottom_target();
       float d = target - scroll;
-      if (d > 0) {
-        // Crawl upward at a steady pace, speeding up only when far behind.
-        // Velocity is eased so the motion starts and settles smoothly.
-        float want = std::max(lh * 1.5f, (d - lh * 0.4f) * 5.0f);
-        want = std::min(want, d * 6.0f + lh * 0.25f);
-        scroll_v += (want - scroll_v) * std::min(1.0f, dt * 8.0f);
-        scroll += std::min(d, scroll_v * dt);
-        scroll = std::max(scroll, target - lh * 0.9f);
-        if (target - scroll < 0.05f) scroll = target;
-      } else {
-        scroll = target;
-      }
-      if (scroll == target) scroll_v = 0;
-    } else {
-      scroll_v = 0;
+      // Glide up to each new line.
+      if (d > 0.5f) scroll = std::max(scroll + d * std::min(1.0f, dt * 14.0f), target - lh * 2.0f);
+      else scroll = target;
     }
     for (auto &d : drops) {
       d.y += d.speed * dt;
@@ -4108,6 +4011,7 @@ struct App {
 
   void draw_rain() {
     size_t n = rain_glyphs.size();
+    int x0 = text_x - big.adv, x1 = text_x + (cols + 1) * big.adv;
     for (size_t c = 0; c < drops.size(); c++) {
       const Drop &d = drops[c];
       int head = (int)d.y;
@@ -4125,22 +4029,13 @@ struct App {
         for (int j = std::max(0, -gy); j < g.h; j++) {
           int yy = gy + j;
           if (yy >= view_h) break;
-          const Row &rw = rows[yy];
           const uint8_t *src = g.a.data() + j * g.w;
           uint32_t *dst = cv.px + yy * W;
-          // Darken the rain behind the text plane so the words stay legible.
-          if (gx + i0 >= rw.x0 && gx + i1 <= rw.x1) {
-            for (int i = i0; i < i1; i++)
-              if (src[i]) dst[gx + i] = fade(lut[src[i]], rw.keep);
-          } else if (gx + i1 <= rw.x0 || gx + i0 >= rw.x1) {
-            for (int i = i0; i < i1; i++)
-              if (src[i]) dst[gx + i] = lut[src[i]];
-          } else {
-            for (int i = i0; i < i1; i++) {
-              if (!src[i]) continue;
-              int xx = gx + i;
-              dst[xx] = xx >= rw.x0 && xx < rw.x1 ? fade(lut[src[i]], rw.keep) : lut[src[i]];
-            }
+          // Dim the rain behind the text column so the words stay legible.
+          for (int i = i0; i < i1; i++) {
+            if (!src[i]) continue;
+            int xx = gx + i;
+            dst[xx] = xx >= x0 && xx < x1 ? fade(lut[src[i]], 60) : lut[src[i]];
           }
         }
       }
@@ -4168,12 +4063,6 @@ struct App {
     selecting = false;
   }
 
-  Span line_span(int y, int li) {
-    float mid = (li + 0.5f) * lh;
-    float sm = std::min(1.0f, std::exp(-(scroll - mid) * vscale / depth));
-    return row_span(sm + (row_scale[y] - sm) * 0.25f);
-  }
-
   size_t glyph_start(const Line &l, size_t k) const {
     size_t e = l.ends[k];
     return e ? prev_cp(msgs[l.msg].view, e) : 0;
@@ -4183,7 +4072,7 @@ struct App {
     if (dirty) relayout();
     if (lines.empty()) return Pos();
     y = std::clamp(y, 0, view_h - 1);
-    float py = scroll - row_off[y];
+    float py = (float)(y - line_y(0));
     int li = std::clamp((int)std::floor(py / lh), 0, (int)lines.size() - 1);
     if (lines[li].msg < 0) {
       while (li > 0 && lines[li].msg < 0) li--;
@@ -4192,9 +4081,7 @@ struct App {
     }
     const Line &l = lines[li];
     const Message &m = msgs[l.msg];
-    Span ln = line_span(y, li);
-    float px = (ln.fx + (float)(x - ln.x0) * ln.step) / 65536.0f;
-    int k = (int)std::floor((px - 4) / big.adv + 0.5f);
+    int k = (int)std::floor((float)(x - text_x) / big.adv + 0.5f);
     size_t n = 0;
     while (n < l.cps.size() && l.ends[n] <= m.shown) n++;
     k = std::clamp(k, 0, (int)n);
@@ -4224,35 +4111,21 @@ struct App {
     return out;
   }
 
-  void draw_selection() {
-    if (!has_sel()) return;
+  void draw_selection(int li, int y) {
     Pos a = std::min(sel_a, sel_b), b = std::max(sel_a, sel_b);
-    for (int y = 0; y < view_h; y++) {
-      if (rows[y].fade <= 0) continue;
-      float py = scroll - row_off[y];
-      if (py < 0) continue;
-      int li = (int)(py / lh);
-      if (li >= (int)lines.size()) break;
-      const Line &l = lines[li];
-      if (l.msg < a.msg || l.msg > b.msg) continue;
-      int k0 = -1, k1 = -1;
-      for (size_t k = 0; k < l.cps.size(); k++) {
-        if (!l.ends[k]) continue;
-        Pos p{l.msg, glyph_start(l, k)};
-        if (p < a || !(p < b)) continue;
-        if (k0 < 0) k0 = (int)k;
-        k1 = (int)k + 1;
-      }
-      if (k0 < 0) continue;
-      Span ln = line_span(y, li);
-      auto sx = [&](int k) {
-        int32_t f = (4 + k * big.adv) << 16;
-        return std::clamp(ln.x0 + (f - ln.fx) / ln.step, 0, W);
-      };
-      int x0 = sx(k0), x1 = sx(k1);
-      uint32_t c = fade(kSel, rows[y].fade);
-      std::fill(cv.px + (size_t)y * W + x0, cv.px + (size_t)y * W + std::max(x0, x1), c);
+    const Line &l = lines[li];
+    if (l.msg < a.msg || l.msg > b.msg) return;
+    int k0 = -1, k1 = -1;
+    for (size_t k = 0; k < l.cps.size(); k++) {
+      if (!l.ends[k]) continue;
+      Pos p{l.msg, glyph_start(l, k)};
+      if (p < a || !(p < b)) continue;
+      if (k0 < 0) k0 = (int)k;
+      k1 = (int)k + 1;
     }
+    if (k0 < 0) return;
+    int y0 = std::max(y, text_top()), y1 = std::min(y + lh, view_h);
+    if (y1 > y0) cv.rect(text_x + k0 * big.adv, y0, (k1 - k0) * big.adv, y1 - y0, kSel);
   }
 
   void select_word(Pos p) {
@@ -4266,212 +4139,32 @@ struct App {
     sel_b = Pos{p.msg, j};
   }
 
-  void draw_crawl() {
-    int ph = (int)(plane.size() / plane_w);
-    int need_top = (int)std::floor(scroll - row_off[0]);
-    int need_bot = (int)std::ceil(scroll) + 2;
+  void draw_chat() {
+    int top = text_top();
+    int first = std::max(0, (top - line_y(0)) / lh);
     int tip = (int)(content_end() / lh) - 1;
-    bool blink = (int)(time_s * 3) % 2 == 0;
-    bool typing = tip >= 0 && msgs[lines[tip].msg].role == Role::Assistant &&
-                  (lines[tip].msg == active || msgs[lines[tip].msg].shown < msgs[lines[tip].msg].view.size());
-    bool caret = typing && blink;
-    if (caret != plane_caret) plane_dirty = true;
-    if (need_top < plane_base || need_bot >= plane_base + ph) plane_dirty = true;
-    if (plane_dirty) {
-      plane_dirty = false;
-      plane_caret = caret;
-      plane_base = need_top - lh;
-      raster_plane(ph, tip, caret);
-      crawl_dirty = true;
-    }
-    int base_y = plane_base;
-    project_plane(ph, base_y);
-  }
-
-  void raster_plane(int ph, int tip, bool caret) {
-    int base_y = plane_base;
-    std::fill(plane.begin(), plane.end(), 0);
-    int first = std::max(0, base_y / lh);
-    int last = std::min((int)lines.size() - 1, (base_y + ph) / lh);
-    for (int li = first; li <= last; li++) {
+    bool sel = has_sel();
+    cv.clip0 = top, cv.clip1 = view_h;
+    for (int li = first; li < (int)lines.size(); li++) {
+      int y = line_y(li);
+      if (y >= view_h) break;
       const Line &l = lines[li];
       if (l.msg < 0) continue;
       const Message &m = msgs[l.msg];
-      int baseline = li * lh - base_y + big.asc + (lh - big.height) / 2;
-      size_t k = 0;
-      for (; k < l.cps.size(); k++) {
-        if (l.ends[k] > m.shown) break;
-        if (l.cps[k] == ' ') continue;
-        const Glyph &g = crawl_glyph(l.cps[k]);
-        int x0 = 4 + (int)k * big.adv + g.left;
-        for (int j = 0; j < g.h; j++) {
-          int yy = baseline - g.top + j;
-          if (yy < 0 || yy >= ph) continue;
-          for (int i = 0; i < g.w; i++) {
-            int xx = x0 + i;
-            if (xx < 0 || xx >= plane_w) continue;
-            uint8_t &p = plane[(size_t)yy * plane_w + xx];
-            p = std::max(p, g.a[j * g.w + i]);
-          }
-        }
-      }
-      if (caret && li == tip) {
-        for (int j = 0; j < big.asc; j++) {
-          int yy = baseline - big.asc + j;
-          if (yy < 0 || yy >= ph) continue;
-          for (int i = 0; i < big.adv - 2; i++) {
-            int xx = 4 + (int)k * big.adv + i;
-            if (xx < plane_w) plane[(size_t)yy * plane_w + xx] = 200;
-          }
-        }
-      }
-    }
-    finish_plane(ph, first, last);
-  }
-
-  // Returns a glyph with a faint glow baked around it, padded by kGlow pixels.
-  static constexpr int kGlow = 3;
-  const Glyph &crawl_glyph(uint32_t cp) {
-    auto it = glow_cache.find(cp);
-    if (it != glow_cache.end()) return it->second;
-    const Glyph &g = big.get(cp);
-    Glyph o;
-    if (g.w && g.h) {
-      const int R = kGlow;
-      o.w = g.w + 2 * R;
-      o.h = g.h + 2 * R;
-      o.left = g.left - R;
-      o.top = g.top + R;
-      std::vector<int> src(o.w * o.h, 0), tmp(o.w * o.h, 0);
-      for (int y = 0; y < g.h; y++)
-        for (int x = 0; x < g.w; x++) src[(y + R) * o.w + x + R] = g.a[y * g.w + x];
-      for (int y = 0; y < o.h; y++)
-        for (int x = 0; x < o.w; x++) {
-          int v = 0;
-          for (int k = std::max(0, x - R); k <= std::min(o.w - 1, x + R); k++) v += src[y * o.w + k];
-          tmp[y * o.w + x] = v;
-        }
-      o.a.resize(o.w * o.h);
-      for (int y = 0; y < o.h; y++)
-        for (int x = 0; x < o.w; x++) {
-          int v = 0;
-          for (int k = std::max(0, y - R); k <= std::min(o.h - 1, y + R); k++) v += tmp[k * o.w + x];
-          o.a[y * o.w + x] = (uint8_t)std::max(src[y * o.w + x], v / 110);
-        }
-    }
-    return glow_cache.emplace(cp, std::move(o)).first->second;
-  }
-
-  // Records which columns hold ink on each plane row.
-  void finish_plane(int ph, int first, int last) {
-    std::fill(ink_l.begin(), ink_l.end(), plane_w);
-    std::fill(ink_r.begin(), ink_r.end(), 0);
-    for (int li = first; li <= last; li++) {
-      if (lines[li].msg < 0) continue;
-      int y0 = std::max(0, li * lh - plane_base), y1 = std::min(ph, (li + 1) * lh - plane_base);
-      int xw = std::min(plane_w, 4 + ((int)lines[li].cps.size() + 2) * big.adv + kGlow);
-      for (int y = y0; y < y1; y++) {
-        const uint8_t *p = &plane[(size_t)y * plane_w];
-        int l = 0;
-        while (l < xw && !p[l]) l++;
-        if (l == xw) continue;
-        int r = xw - 1;
-        while (!p[r]) r--;
-        ink_l[y] = l;
-        ink_r[y] = r;
-      }
-    }
-  }
-
-  void project_plane(int ph, int base_y) {
-    if (crawl_dirty || crawl_scroll != scroll) {
-      crawl_dirty = false;
-      crawl_scroll = scroll;
-      render_crawl(ph, base_y);
-    }
-    draw_selection();
-    for (int y = 0; y < view_h; y++) {
-      int x0 = crawl_l[y], x1 = crawl_r[y];
-      if (x1 <= x0) continue;
-      const uint8_t *src = &crawl[(size_t)y * W];
-      uint32_t *dst = cv.px + (size_t)y * W;
-      uint32_t c = crawl_col[y];
-      for (int x = x0; x < x1; x++) {
-        int a = src[x];
-        if (!a) continue;
-        uint32_t d = dst[x];
-        dst[x] = d ? Canvas::mix(d, c, a) : Canvas::scale(c, a + (a >> 7));
-      }
-    }
-  }
-
-  void render_crawl(int ph, int base_y) {
-    uint8_t *sc = scan.data();
-    for (int y = 0; y < view_h; y++) {
-      crawl_l[y] = crawl_r[y] = 0;
-      const Row &rw = rows[y];
-      if (rw.fade <= 0) continue;
-      float py = scroll - row_off[y];
-      float fy = py - base_y;
-      int iy = (int)std::floor(fy);
-      if (iy < 1 || iy + 2 >= ph || py < 0) continue;
-      int li = (int)(py / lh);
-      if (li >= (int)lines.size() || lines[li].msg < 0) continue;
-
-      // Vertical footprint of this screen row on the plane.
-      float s = row_scale[y];
-      float foot = 1.0f / (s * vscale);
-      int wide = foot > 1.4f;
-      int l = plane_w, r = 0;
-      for (int k = iy - wide; k <= iy + 1 + wide; k++) {
-        l = std::min(l, ink_l[k]);
-        r = std::max(r, ink_r[k]);
-      }
-      if (l > r) continue;
-      l = std::max(0, l - 1);
-      r = std::min(plane_w - 1, r + 1);
-
-      const uint8_t *r0 = &plane[(size_t)iy * plane_w];
-      const uint8_t *r1 = r0 + plane_w;
-      int wy = (int)((fy - iy) * 256), ny = 256 - wy;
-      if (wide) {
-        // A 4-tap filter keeps shrinking text from shimmering.
-        const uint8_t *rm = r0 - plane_w, *r2 = r1 + plane_w;
-        int w0 = ny >> 2, w3 = wy >> 2, w2 = 64 + (wy >> 2);
-        int w1 = 256 - w0 - w2 - w3;
-        for (int i = l; i <= r; i++) sc[i] = (uint8_t)((rm[i] * w0 + r0[i] * w1 + r1[i] * w2 + r2[i] * w3) >> 8);
-      } else {
-        for (int i = l; i <= r; i++) sc[i] = (uint8_t)((r0[i] * ny + r1[i] * wy) >> 8);
-      }
-
-      // Hold most of the horizontal scale steady within a line so glyphs stay upright.
-      Span ln = line_span(y, li);
-
-      Role role = msgs[lines[li].msg].role;
+      if (sel) draw_selection(li, y);
+      Role role = m.role;
       uint32_t col = role == Role::User ? kUser : role == Role::Notice ? kNotice : role == Role::Tool ? kTool : kGreen;
-      int fa = rw.fade;
-      uint8_t *out = &crawl[(size_t)y * W];
-      crawl_col[y] = col;
-      int xa = ln.x0 + std::max(0, ((l << 16) - ln.fx + ln.step - 1) / ln.step);
-      int xb = std::min(ln.x1, ln.x0 + std::max(0, ((r << 16) - ln.fx + ln.step - 1) / ln.step));
-      if (xb <= xa) continue;
-      int32_t fx = ln.fx + (xa - ln.x0) * ln.step;
-      for (int x = xa; x < xb; x++, fx += ln.step) {
-        int ix = fx >> 16;
-        int a0 = sc[ix], a1 = sc[ix + 1];
-        if (!(a0 | a1)) {
-          out[x] = 0;
-          continue;
-        }
-        int wx = (fx >> 8) & 255;
-        int a = (a0 * (256 - wx) + a1 * wx) >> 8;
-        a = std::min(255, a + (a >> 2));
-        a = (a * fa) >> 8;
-        out[x] = (uint8_t)a;
+      int base = y + (lh - big.height) / 2 + big.asc;
+      size_t k = 0;
+      for (; k < l.cps.size() && l.ends[k] <= m.shown; k++)
+        if (l.cps[k] != ' ') cv.glyph(big, l.cps[k], text_x + (int)k * big.adv, base, col);
+      if (li == tip && role == Role::Assistant && (l.msg == active || m.shown < m.view.size()) &&
+          (int)(time_s * 3) % 2 == 0) {
+        int c0 = std::max(base - big.asc, top), c1 = std::min(base, view_h);
+        if (c1 > c0) cv.rect(text_x + (int)k * big.adv, c0, std::max(1, big.adv - 2), c1 - c0, fade(kGreen, 200));
       }
-      crawl_l[y] = xa;
-      crawl_r[y] = xb;
     }
+    cv.clip0 = 0, cv.clip1 = 1 << 30;
   }
 
   void draw_input() {
@@ -4640,9 +4333,7 @@ struct App {
     if (msgs.empty()) notice("New chat. Your first message becomes its title.");
     relayout();
     follow = true;
-    scroll_v = 0;
     scroll = bottom_target();
-    crawl_dirty = true;
   }
 
   void go_chat(int id) {
@@ -4707,10 +4398,8 @@ struct App {
       relayout();
       for (size_t i = 0; i < lines.size(); i++)
         if (lines[i].msg == (int)h.msg && !lines[i].ends.empty() && lines[i].ends.back() > h.at) {
-          scroll = (float)(i + 4) * lh;
-          scroll_v = 0;
+          scroll = (float)i * lh + view_h / 2;
           scroll_by(0);
-          crawl_dirty = plane_dirty = true;
           break;
         }
       sel_a = {(int)h.msg, h.at};
@@ -5225,7 +4914,7 @@ struct App {
     if (kBg) std::fill(cv.px, cv.px + (size_t)W * H, kBg);
     else std::memset(cv.px, 0, (size_t)W * H * 4);
     draw_rain();
-    draw_crawl();
+    draw_chat();
     draw_preview();
     draw_drawers();
     draw_input();
@@ -6205,7 +5894,6 @@ struct App {
     cursor = 0;
     clear_sel();
     for (auto &m : msgs) m.shown = m.view.size();
-    plane_dirty = true;
     if (command(line)) return;
 
     std::string f = find_query(line);
@@ -6539,7 +6227,7 @@ struct App {
           case MotionNotify:
             hover_x = e.xmotion.x, hover_y = e.xmotion.y;
             if (selecting) {
-              // Hold the crawl still while the user drags over it.
+              // Hold the text still while the user drags over it.
               if (follow) follow = false, resume_follow = true;
               if (e.xmotion.y < 0) scroll_by(-lh * 0.5f);
               else if (e.xmotion.y >= view_h) scroll_by(lh * 0.5f);
