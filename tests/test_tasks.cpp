@@ -195,6 +195,22 @@ int main() {
   std::string sum = again.summary(time(nullptr) - 3600);
   CHECK(sum.find("Task 1") != std::string::npos && sum.find("second") != std::string::npos);
   CHECK(again.summary(time(nullptr) + 3600).empty());
+  CHECK(again.edit(a, "every 2h", now).empty());
+  CHECK(again.find(a)->every == 7200 && again.find(a)->next == now + 7200);
+  CHECK(is_approved(*again.find(a), act));
+  CHECK(again.edit(a, "at 08:30", now).empty());
+  CHECK(again.find(a)->every == 0 && again.find(a)->at == 510);
+  CHECK(!again.edit(a, "every 5s", now).empty());
+  CHECK(!again.edit(a, "", now).empty());
+  CHECK(!again.edit(99, "prompt x", now).empty());
+  again.enqueue(a, call);
+  CHECK(again.edit(a, "prompt Check memory", now).empty());
+  CHECK(again.find(a)->prompt == "Check memory");
+  CHECK(again.find(a)->approved.empty() && again.queue.empty());
+  again.find(a)->approved.push_back(action_key(act));
+  CHECK(again.edit(a, "every 1h Check the network", now).empty());
+  CHECK(again.find(a)->every == 3600 && again.find(a)->prompt == "Check the network");
+  CHECK(again.find(a)->approved.empty());
   again.remove(a);
 
   CHECK(again.add("now", now, err) == 0);

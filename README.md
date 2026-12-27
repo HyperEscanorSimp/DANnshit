@@ -49,7 +49,8 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 
 - Ctrl+Up and Ctrl+Down (or Ctrl+P and Ctrl+N) recall earlier inputs.
 - Tab completes a command; press it again to cycle through matches.
-- Ctrl+C copies the last reply when idle, or the text in the input box.
+- Drag over text in the crawl to select it, or double-click a word. Ctrl+C or a right-click copies the selection, and Ctrl+V or a middle-click pastes into the input box.
+- Ctrl+C copies the last reply when idle and nothing is selected, or the text in the input box.
 - Ctrl+Backspace or Ctrl+W deletes the previous word.
 
 | Command | What it does |
@@ -111,6 +112,8 @@ Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses t
 | Command | What it does |
 | --- | --- |
 | `/tasks` | List tasks |
+| `/task edit <n> prompt <text>` | Change a task's prompt; this clears its standing approvals |
+| `/task edit <n> every 30m` or `/task edit <n> at 09:00` | Change a task's schedule |
 | `/task pause <n>` and `/task resume <n>` | Pause or resume a task |
 | `/task delete <n>` | Delete a task and its results |
 | `/task run <n>` | Run a task now, or queue it if the model is busy |

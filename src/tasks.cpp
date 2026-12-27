@@ -111,6 +111,39 @@ Task *Tasks::find(int id) {
   return nullptr;
 }
 
+// Parses "every 30m" or "at 09:00" into t's schedule.
+static bool parse_schedule(const std::string &kind, const std::string &when, Task &t, std::string &error) {
+  if (kind == "every") {
+    char *end = nullptr;
+    long n = std::strtol(when.c_str(), &end, 10);
+    std::string unit = end;
+    long mul = unit == "s" ? 1 : unit == "m" || unit == "min" ? 60 : unit == "h" ? 3600 : unit == "d" ? 86400 : 0;
+    if (n <= 0 || !mul || n > 366L * 86400 / mul) {
+      error = "Use an interval like 30m, 2h or 1d.";
+      return false;
+    }
+    if (n * mul < 60) {
+      error = "The shortest interval is 1 minute.";
+      return false;
+    }
+    t.every = (int)(n * mul);
+    t.at = -1;
+  } else if (kind == "at") {
+    int h = -1, m = -1;
+    char extra;
+    if (std::sscanf(when.c_str(), "%d:%d%c", &h, &m, &extra) != 2 || h < 0 || h > 23 || m < 0 || m > 59) {
+      error = "Use a 24-hour time like 09:30.";
+      return false;
+    }
+    t.every = 0;
+    t.at = h * 60 + m;
+  } else {
+    error = "Usage: /task every 30m <prompt>, /task at 09:00 <prompt> or /task now <prompt>";
+    return false;
+  }
+  return true;
+}
+
 int Tasks::add(const std::string &spec, time_t now, std::string &error) {
   std::istringstream in(spec);
   std::string kind, when;
@@ -124,30 +157,7 @@ int Tasks::add(const std::string &spec, time_t now, std::string &error) {
   if (kind == "now") {
     size_t k = trim(spec).find_first_of(" \t");
     prompt = k == std::string::npos ? "" : trim(trim(spec).substr(k));
-  } else if (kind == "every") {
-    char *end = nullptr;
-    long n = std::strtol(when.c_str(), &end, 10);
-    std::string unit = end;
-    long mul = unit == "s" ? 1 : unit == "m" || unit == "min" ? 60 : unit == "h" ? 3600 : unit == "d" ? 86400 : 0;
-    if (n <= 0 || !mul || n > 366L * 86400 / mul) {
-      error = "Use an interval like 30m, 2h or 1d.";
-      return 0;
-    }
-    t.every = (int)(n * mul);
-    if (t.every < 60) {
-      error = "The shortest interval is 1 minute.";
-      return 0;
-    }
-  } else if (kind == "at") {
-    int h = -1, m = -1;
-    char extra;
-    if (std::sscanf(when.c_str(), "%d:%d%c", &h, &m, &extra) != 2 || h < 0 || h > 23 || m < 0 || m > 59) {
-      error = "Use a 24-hour time like 09:30.";
-      return 0;
-    }
-    t.at = h * 60 + m;
-  } else {
-    error = "Usage: /task every 30m <prompt>, /task at 09:00 <prompt> or /task now <prompt>";
+  } else if (!parse_schedule(kind, when, t, error)) {
     return 0;
   }
   if (prompt.empty()) {
@@ -162,6 +172,46 @@ int Tasks::add(const std::string &spec, time_t now, std::string &error) {
   list.push_back(t);
   save();
   return t.id;
+}
+
+std::string Tasks::edit(int id, const std::string &spec, time_t now) {
+  Task *t = find(id);
+  if (!t) return "No such task.";
+  std::string s = trim(spec);
+  size_t sp = s.find(' ');
+  std::string kind = lower(s.substr(0, sp));
+  std::string rest = sp == std::string::npos ? "" : trim(s.substr(sp + 1));
+  if ((kind == "every" || kind == "at") && (rest.empty() || (rest[0] >= '0' && rest[0] <= '9'))) {
+    std::istringstream in(rest);
+    std::string when, prompt;
+    in >> when;
+    std::getline(in, prompt);
+    prompt = trim(prompt);
+    Task next = *t;
+    std::string error;
+    if (!parse_schedule(kind, lower(when), next, error)) return error;
+    bool once = t->every == 0 && t->at < 0;
+    t->every = next.every;
+    t->at = next.at;
+    if (once) t->paused = false;
+    advance(*t, now);
+    if (!prompt.empty()) set_prompt(*t, prompt);
+  } else {
+    std::string prompt = kind == "prompt" ? rest : s;
+    if (prompt.empty()) return "Usage: /task edit <n> prompt <text>, /task edit <n> every 30m or /task edit <n> at 09:00";
+    set_prompt(*t, prompt);
+  }
+  save();
+  return "";
+}
+
+void Tasks::set_prompt(Task &t, const std::string &prompt) {
+  if (prompt == t.prompt) return;
+  t.prompt = prompt;
+  // Approvals were given for the old prompt.
+  t.approved.clear();
+  int id = t.id;
+  queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const Queued &q) { return q.task == id; }), queue.end());
 }
 
 void Tasks::advance(Task &t, time_t now) {
@@ -249,6 +299,7 @@ std::string Tasks::summary(time_t since) {
            std::to_string(actions) + " action(s)";
     if (failed) out += ", " + std::to_string(failed) + " failed";
     if (waiting) out += ", " + std::to_string(waiting) + " asked for approval";
+    if (last.rfind("Ran ", 0) == 0 && last.find('\n') != std::string::npos) last = last.substr(last.rfind('\n') + 1);
     if (last.size() > 240) {
       size_t k = last.size() - 240;
       while (k < last.size() && ((unsigned char)last[k] & 0xC0) == 0x80) k++;

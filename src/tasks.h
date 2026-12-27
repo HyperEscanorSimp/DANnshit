@@ -32,6 +32,9 @@ struct Tasks {
   Task *find(int id);
   // spec is "every 30m <prompt>", "at 09:00 <prompt>" or "now <prompt>". Returns the new id or 0 with error.
   int add(const std::string &spec, time_t now, std::string &error);
+  // Changes a task's prompt or schedule. Returns "" or an error.
+  std::string edit(int id, const std::string &spec, time_t now);
+  void set_prompt(Task &t, const std::string &prompt);
   Task *due(time_t now);
   void advance(Task &t, time_t now);
   void remove(int id);

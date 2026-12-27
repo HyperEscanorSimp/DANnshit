@@ -677,7 +677,7 @@ struct App {
   static bool multi_step(const std::string &prompt) {
     std::string l = " " + lower(prompt) + " ";
     for (const char *w : {" then ", " after that", " afterwards", " files ", " and open", " and read", " and run",
-                          " and create", " and write", " and make", " and save", " and copy", " and move",
+                          " and create", " and copy", " and move",
                           " and delete", " each "})
       if (l.find(w) != std::string::npos) return true;
     return false;
@@ -700,8 +700,7 @@ struct App {
     if (at == std::string::npos) return "";
     bool write = raw.find("write_file", at) != std::string::npos || raw.find("append_file", at) != std::string::npos ||
                  raw.find("edit_file", at) != std::string::npos;
-    return std::string(write ? "writing file contents... " : "preparing action... ") +
-           std::to_string(raw.size() - at) + " characters";
+    return std::string(write ? "writing file... " : "preparing action... ") + std::to_string(raw.size() - at) + " chars";
   }
 
   static void refresh_view(Message &m, bool streaming) {
@@ -1064,6 +1063,7 @@ struct App {
             refresh_view(m, false);
             std::string raw = m.text;
             if (m.text.empty()) {
+              clear_sel();
               msgs.erase(msgs.begin() + active);
             } else {
               store.append_history(m);
@@ -1235,6 +1235,125 @@ struct App {
     }
   }
 
+  // ---------- Text selection ----------
+
+  struct Pos {
+    int msg = -1;
+    size_t at = 0;
+    bool operator<(const Pos &o) const { return msg != o.msg ? msg < o.msg : at < o.at; }
+    bool operator==(const Pos &o) const { return msg == o.msg && at == o.at; }
+  };
+  Pos sel_a, sel_b;
+  bool selecting = false, resume_follow = false;
+  Time last_click = 0;
+
+  bool has_sel() const {
+    return sel_a.msg >= 0 && sel_b.msg >= 0 && !(sel_a == sel_b) && sel_a.msg < (int)msgs.size() &&
+           sel_b.msg < (int)msgs.size();
+  }
+  void clear_sel() {
+    sel_a = sel_b = Pos();
+    selecting = false;
+  }
+
+  Span line_span(int y, int li) {
+    float mid = (li + 0.5f) * lh;
+    float sm = std::min(1.0f, std::exp(-(scroll - mid) * vscale / depth));
+    return row_span(sm + (row_scale[y] - sm) * 0.25f);
+  }
+
+  size_t glyph_start(const Line &l, size_t k) const {
+    size_t e = l.ends[k];
+    return e ? prev_cp(msgs[l.msg].view, e) : 0;
+  }
+
+  Pos pos_at(int x, int y) {
+    if (dirty) relayout();
+    if (lines.empty()) return Pos();
+    y = std::clamp(y, 0, view_h - 1);
+    float py = scroll - row_off[y];
+    int li = std::clamp((int)std::floor(py / lh), 0, (int)lines.size() - 1);
+    if (lines[li].msg < 0) {
+      while (li > 0 && lines[li].msg < 0) li--;
+      if (lines[li].msg < 0) return Pos();
+      return Pos{lines[li].msg, msgs[lines[li].msg].shown};
+    }
+    const Line &l = lines[li];
+    const Message &m = msgs[l.msg];
+    Span ln = line_span(y, li);
+    float px = (ln.fx + (float)(x - ln.x0) * ln.step) / 65536.0f;
+    int k = (int)std::floor((px - 4) / big.adv + 0.5f);
+    size_t n = 0;
+    while (n < l.cps.size() && l.ends[n] <= m.shown) n++;
+    k = std::clamp(k, 0, (int)n);
+    if (k < (int)n) {
+      while (k < (int)n && !l.ends[k]) k++;
+      if (k < (int)n) return Pos{l.msg, glyph_start(l, k)};
+    }
+    if (n && l.ends[n - 1]) return Pos{l.msg, l.ends[n - 1]};
+    // An empty line: use the end of the previous line of the same message.
+    for (int j = li - 1; j >= 0 && lines[j].msg == l.msg; j--)
+      if (!lines[j].ends.empty() && lines[j].ends.back()) return Pos{l.msg, lines[j].ends.back()};
+    return Pos{l.msg, 0};
+  }
+
+  std::string selected_text() const {
+    if (!has_sel()) return "";
+    Pos a = std::min(sel_a, sel_b), b = std::max(sel_a, sel_b);
+    std::string out;
+    for (int i = a.msg; i <= b.msg; i++) {
+      const std::string &v = msgs[i].view;
+      size_t from = i == a.msg ? std::min(a.at, v.size()) : 0;
+      size_t to = i == b.msg ? std::min(b.at, v.size()) : v.size();
+      if (to <= from) continue;
+      if (!out.empty()) out += "\n\n";
+      out.append(v, from, to - from);
+    }
+    return out;
+  }
+
+  void draw_selection() {
+    if (!has_sel()) return;
+    Pos a = std::min(sel_a, sel_b), b = std::max(sel_a, sel_b);
+    for (int y = 0; y < view_h; y++) {
+      if (rows[y].fade <= 0) continue;
+      float py = scroll - row_off[y];
+      if (py < 0) continue;
+      int li = (int)(py / lh);
+      if (li >= (int)lines.size()) break;
+      const Line &l = lines[li];
+      if (l.msg < a.msg || l.msg > b.msg) continue;
+      int k0 = -1, k1 = -1;
+      for (size_t k = 0; k < l.cps.size(); k++) {
+        if (!l.ends[k]) continue;
+        Pos p{l.msg, glyph_start(l, k)};
+        if (p < a || !(p < b)) continue;
+        if (k0 < 0) k0 = (int)k;
+        k1 = (int)k + 1;
+      }
+      if (k0 < 0) continue;
+      Span ln = line_span(y, li);
+      auto sx = [&](int k) {
+        int32_t f = (4 + k * big.adv) << 16;
+        return std::clamp(ln.x0 + (f - ln.fx) / ln.step, 0, W);
+      };
+      int x0 = sx(k0), x1 = sx(k1);
+      uint32_t c = Canvas::scale(0x1F6A3A, rows[y].fade);
+      std::fill(cv.px + (size_t)y * W + x0, cv.px + (size_t)y * W + std::max(x0, x1), c);
+    }
+  }
+
+  void select_word(Pos p) {
+    if (p.msg < 0) return;
+    const std::string &v = msgs[p.msg].view;
+    size_t i = std::min(p.at, v.size()), j = i;
+    auto space = [&](size_t k) { return v[k] == ' ' || v[k] == '\n' || v[k] == '\t'; };
+    while (i > 0 && !space(i - 1)) i--;
+    while (j < v.size() && !space(j)) j++;
+    sel_a = Pos{p.msg, i};
+    sel_b = Pos{p.msg, j};
+  }
+
   void draw_crawl() {
     int ph = (int)(plane.size() / plane_w);
     int need_top = (int)std::floor(scroll - row_off[0]);
@@ -1358,6 +1477,7 @@ struct App {
       crawl_scroll = scroll;
       render_crawl(ph, base_y);
     }
+    draw_selection();
     for (int y = 0; y < view_h; y++) {
       int x0 = crawl_l[y], x1 = crawl_r[y];
       if (x1 <= x0) continue;
@@ -1413,9 +1533,7 @@ struct App {
       }
 
       // Hold most of the horizontal scale steady within a line so glyphs stay upright.
-      float mid = (li + 0.5f) * lh;
-      float sm = std::min(1.0f, std::exp(-(scroll - mid) * vscale / depth));
-      Span ln = row_span(sm + (s - sm) * 0.25f);
+      Span ln = line_span(y, li);
 
       Role role = msgs[lines[li].msg].role;
       uint32_t col = role == Role::User ? kUser : role == Role::Notice ? kNotice : role == Role::Tool ? 0x60D8B0 : kGreen;
@@ -1461,7 +1579,8 @@ struct App {
     }
     if (task_id) {
       std::string p = task_gen && !task_msgs.empty() ? action_progress(task_msgs.back().text) : "";
-      status = "running task " + std::to_string(task_id) + (p.empty() ? " in the background" : ": " + p) +
+      status = (p.empty() ? "running task " + std::to_string(task_id) + " in the background"
+                          : "task " + std::to_string(task_id) + ": " + p) +
                (task_gen ? eta_text() : "") + "  (Esc to stop)";
     }
     if (!queued.empty() || !task_queue.empty())
@@ -1470,6 +1589,7 @@ struct App {
       status = "[" + std::to_string(tasks.queue.size()) + " task action(s) to review: /task review]   " + status;
     if (updater.state() == UpdateState::Building) status = "[" + updater.progress() + "]  " + status;
     else if (restart_at >= 0) status = "[update ready, restarting when idle]  " + status;
+    if (has_sel() && !selecting) status = "[text selected - Ctrl+C copies, Ctrl+V pastes]  " + status;
     if (confirming) status = "waiting for your confirmation";
     if (!follow) status += "   [scrolled back - Ctrl+End to return]";
     const char *label = maximized ? "Restore (F11)" : "Maximize (F11)";
@@ -1733,7 +1853,7 @@ struct App {
       review_after = true;
       return notice("Reviewing once task " + std::to_string(task_id) + " finishes.");
     }
-    std::string num = sub == "progress" ? rest.substr(0, rest.find(' ')) : rest;
+    std::string num = sub == "progress" || sub == "edit" ? rest.substr(0, rest.find(' ')) : rest;
     Task *t = num.find_first_not_of("0123456789") == std::string::npos ? tasks.find(std::atoi(num.c_str())) : nullptr;
     if (!t) return notice("No such task. /tasks lists them.");
     int id = t->id;
@@ -1787,6 +1907,18 @@ struct App {
       t->progress_pinned = true;
       tasks.save();
       notice("Task " + std::to_string(id) + " will keep " + t->progress + " updated.");
+    } else if (sub == "edit") {
+      size_t k = rest.find(' ');
+      std::string before = t->prompt;
+      std::string err = tasks.edit(id, k == std::string::npos ? "" : rest.substr(k + 1), now);
+      if (!err.empty()) return notice(err);
+      t = tasks.find(id);
+      std::string o = "Updated task " + describe(*t);
+      if (t->prompt != before) {
+        o += "\nIts standing approvals were cleared.";
+        if (task_id == id) abort_task();
+      }
+      notice(o);
     } else if (sub == "revoke") {
       t->approved.clear();
       tasks.save();
@@ -1855,6 +1987,7 @@ struct App {
           "/task now <prompt>        queue a one-off task\n"
           "/tasks             list recurring tasks\n"
           "/task pause|resume|delete|run|results|revoke <n>\n"
+          "/task edit <n> prompt <text> | every 30m | at 09:00\n"
           "/task progress <n> <file>  keep a progress file updated\n"
           "/task summary [h]  summarize what tasks did in the last hours\n"
           "/task review       approve or decline queued task actions\n"
@@ -1868,6 +2001,7 @@ struct App {
           "/quit              exit\n"
           "Messages typed while the model is busy are queued.\n"
           "Tab completes commands. Ctrl+Up/Down recalls earlier inputs. Ctrl+C copies the last reply.\n"
+          "Drag over text to select it. Ctrl+C or right-click copies it, Ctrl+V or middle-click pastes.\n"
           "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply. F11 toggles fullscreen.");
     } else if (cmd == "/memory") {
       if (lower(arg) == "clear") {
@@ -2074,6 +2208,7 @@ struct App {
     } else if (cmd == "/task" || cmd == "/tasks") {
       task_command(arg);
     } else if (cmd == "/clear") {
+      clear_sel();
       msgs.clear();
       store.clear_history();
       scroll = 0;
@@ -2109,10 +2244,15 @@ struct App {
     cursor = input.size();
   }
 
+  std::string primary;
+  void set_primary(const std::string &t) {
+    primary = t;
+    XSetSelectionOwner(dpy, XA_PRIMARY, win, CurrentTime);
+  }
   void copy_text(const std::string &t) {
     clip = t;
     XSetSelectionOwner(dpy, clipboard, win, CurrentTime);
-    XSetSelectionOwner(dpy, XA_PRIMARY, win, CurrentTime);
+    set_primary(t);
   }
 
   void copy_reply(const std::string &arg) {
@@ -2143,8 +2283,9 @@ struct App {
       XChangeProperty(dpy, rq.requestor, prop, XA_ATOM, 32, PropModeReplace, (unsigned char *)list, 3);
       e.xselection.property = prop;
     } else if (rq.target == utf8 || rq.target == XA_STRING) {
-      XChangeProperty(dpy, rq.requestor, prop, rq.target, 8, PropModeReplace, (const unsigned char *)clip.data(),
-                      (int)clip.size());
+      const std::string &t = rq.selection == XA_PRIMARY ? primary : clip;
+      XChangeProperty(dpy, rq.requestor, prop, rq.target, 8, PropModeReplace, (const unsigned char *)t.data(),
+                      (int)t.size());
       e.xselection.property = prop;
     }
     XSendEvent(dpy, rq.requestor, False, 0, &e);
@@ -2163,7 +2304,7 @@ struct App {
         "/personality", "/queue", "/quit", "/remember", "/retry", "/save", "/task", "/tasks", "/template",
         "/tools", "/update"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
-        {"/task", {"at", "delete", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary"}},
+        {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
         {"/model", {"choose", "delete"}},
         {"/tools", {"off", "on"}},
@@ -2239,6 +2380,7 @@ struct App {
     }
     input.clear();
     cursor = 0;
+    clear_sel();
     for (auto &m : msgs) m.shown = m.view.size();
     plane_dirty = true;
     if (command(line)) return;
@@ -2303,7 +2445,8 @@ struct App {
         case XK_a: cursor = 0; return;
         case XK_e: cursor = input.size(); return;
         case XK_c:
-          if (active >= 0) stop_reply();
+          if (has_sel()) copy_text(selected_text());
+          else if (active >= 0) stop_reply();
           else if (!input.empty()) copy_text(input);
           else copy_reply("");
           return;
@@ -2339,7 +2482,8 @@ struct App {
       }
       case XK_Tab: complete(); return;
       case XK_Escape:
-        if (active >= 0) stop_reply();
+        if (has_sel()) clear_sel();
+        else if (active >= 0) stop_reply();
         else if (task_id) abort_task();
         else if (dl.active()) dl.cancel();
         return;
@@ -2415,7 +2559,8 @@ struct App {
     sh.min_width = 480;
     sh.min_height = 360;
     XSetWMNormalHints(dpy, win, &sh);
-    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask | PropertyChangeMask);
+    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask |
+                               StructureNotifyMask | PropertyChangeMask);
     wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
     fullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
     auto supported = atoms(DefaultRootWindow(dpy), XInternAtom(dpy, "_NET_SUPPORTED", False));
@@ -2483,6 +2628,41 @@ struct App {
             }
             if (e.xbutton.button == Button4) scroll_by(-lh * 3.0f);
             if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);
+            if (e.xbutton.button == Button1) {
+              clear_sel();
+              if (e.xbutton.y < view_h) {
+                Pos p = pos_at(e.xbutton.x, e.xbutton.y);
+                if (p.msg >= 0 && e.xbutton.time - last_click < 400) {
+                  select_word(p);
+                  if (has_sel()) set_primary(selected_text());
+                } else if (p.msg >= 0) {
+                  sel_a = sel_b = p;
+                  selecting = true;
+                }
+                last_click = e.xbutton.time;
+              }
+            }
+            if (e.xbutton.button == Button2) XConvertSelection(dpy, XA_PRIMARY, utf8, paste_prop, win, CurrentTime);
+            if (e.xbutton.button == Button3 && has_sel()) copy_text(selected_text());
+            break;
+          case MotionNotify:
+            if (selecting) {
+              // Hold the crawl still while the user drags over it.
+              if (follow) follow = false, resume_follow = true;
+              if (e.xmotion.y < 0) scroll_by(-lh * 0.5f);
+              else if (e.xmotion.y >= view_h) scroll_by(lh * 0.5f);
+              if (e.xmotion.y < 0) resume_follow = false;
+              Pos p = pos_at(e.xmotion.x, e.xmotion.y);
+              if (p.msg >= 0) sel_b = p;
+            }
+            break;
+          case ButtonRelease:
+            if (e.xbutton.button == Button1 && selecting) {
+              selecting = false;
+              if (resume_follow) follow = true, resume_follow = false;
+              if (has_sel()) set_primary(selected_text());
+              else clear_sel();
+            }
             break;
           case PropertyNotify:
             if (e.xproperty.atom == wm_state) read_maximized();
