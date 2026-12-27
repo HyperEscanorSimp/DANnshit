@@ -150,7 +150,7 @@ string Permissions::grant(const string &path) {
   if (d.empty() || !fs::is_directory(d, ec)) return "No such directory: " + raw;
   for (unsigned char c : d)
     if (c < 0x20 || c == 0x7f) return "That directory name has unsupported characters.";
-  if (touches_app(d)) return "Cannot grant " + d + ": it overlaps Matrix Chat's own config or data folder.";
+  if (touches_app(d)) return "Cannot grant " + d + ": it overlaps DAN's own config or data folder.";
   if (std::find(dirs.begin(), dirs.end(), d) != dirs.end()) return d + " is already granted.";
   dirs.push_back(d);
   save();
@@ -339,7 +339,7 @@ std::vector<Backup> Permissions::backups() const {
 string Permissions::restore(const Backup &b) const {
   string target = canonical_path(b.path);
   if (target.empty() || target != b.path) return "The original location of " + b.path + " has changed.";
-  if (touches_app(target)) return "Cannot restore into Matrix Chat's own folders.";
+  if (touches_app(target)) return "Cannot restore into DAN's own folders.";
   struct stat st;
   if (lstat(target.c_str(), &st) == 0) {
     if (!S_ISREG(st.st_mode) || st.st_nlink > 1) return target + " is no longer a regular file.";

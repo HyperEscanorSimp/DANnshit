@@ -1135,7 +1135,7 @@ struct App {
       for (auto &x : act.argv) l += " " + lower(x);
       for (const std::string &w : {std::string("matrixchat"), std::string(".gguf"), lower(cfg), lower(data)})
         if (!w.empty() && l.find(w) != std::string::npos)
-          return "Remote requests cannot change Matrix Chat itself or its models.";
+          return "Remote requests cannot change DAN itself or its models.";
       return "";
     }
     if (act.a.empty() || act.a[0] != '/') return "";
@@ -1156,7 +1156,7 @@ struct App {
         continue;
       }
       if (inside(p, cfg) || inside(p, data)) return "Remote requests cannot touch the app's settings or data.";
-      if (!exe.empty() && inside(p, exe)) return "Remote requests cannot change Matrix Chat itself.";
+      if (!exe.empty() && inside(p, exe)) return "Remote requests cannot change DAN itself.";
       if (p.size() > 5 && lower(p.substr(p.size() - 5)) == ".gguf") return "Remote requests cannot touch model files.";
       for (auto &m : models) {
         std::string c = canonical_path(m);
@@ -2789,6 +2789,12 @@ struct App {
     }
   }
 
+  // Updates from older versions replace only the binary, so the new binary renames the menu entry.
+  static void fix_menu_entry() {
+    if (const char *home = std::getenv("HOME"))
+      rename_menu_entry(std::string(home) + "/.local/share/applications/matrixchat.desktop");
+  }
+
   bool command(const std::string &line) {
     if (line.empty() || line[0] != '/') return false;
     size_t sp = line.find(' ');
@@ -3002,13 +3008,14 @@ struct App {
     } else if (cmd == "/update") {
       std::string a = lower(arg);
       if (a.empty()) {
+        fix_menu_entry();
         std::string err = updater.start();
         notice(err.empty() ? "Updating from " + updater.install().branch + " in the background..." : err);
       } else if (a == "rollback") {
         std::string err = updater.rollback();
         if (err.empty()) {
           restart_at = time_s + 2;
-          notice("Restored the previous version. Matrix Chat will restart when it is idle.");
+          notice("Restored the previous version. DAN will restart when it is idle.");
         } else {
           notice(err);
         }
@@ -3437,7 +3444,7 @@ struct App {
     W = std::min(W, DisplayWidth(dpy, scr) - 40);
     H = std::min(H, DisplayHeight(dpy, scr) - 80);
     win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, W, H, 0, 0, BlackPixel(dpy, scr));
-    XStoreName(dpy, win, "Matrix Chat");
+    XStoreName(dpy, win, "DAN");
     XClassHint ch{(char *)"matrixchat", (char *)"MatrixChat"};
     XSetClassHint(dpy, win, &ch);
     XSizeHints sh{};
@@ -3465,6 +3472,7 @@ struct App {
     resize(W, H);
 
     updater.init(store.data_dir, self_exe());
+    fix_menu_entry();
     updater.check();
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
@@ -3476,7 +3484,7 @@ struct App {
       if (m.role == Role::User) remember_input(m.text);
     }
     if (msgs.empty())
-      notice("Welcome to Matrix Chat. Everything runs locally on this machine. Type a message below, or /help.");
+      notice("Welcome to DAN. Everything runs locally on this machine. Type a message below, or /help.");
     if (model_path.empty()) prompt_for_model();
     else use_model(model_path);
     if (remote.mode != "off") {

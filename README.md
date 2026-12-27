@@ -1,4 +1,4 @@
-# Matrix Chat
+# DAN
 
 A small Linux desktop app for chatting with a local AI model. Replies appear as a green, tilted crawl on a black background. Inference runs on your own machine with [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
@@ -13,7 +13,7 @@ cd DANnshit
 ./setup.sh
 ```
 
-`setup.sh` installs any missing build packages, downloads llama.cpp and the default model (LFM3 1.7B, Q4_K_M, about 1.1 GB), builds the app, and adds **MatrixChat** to the applications menu.
+`setup.sh` installs any missing build packages, downloads llama.cpp and the default model (LFM3 1.7B, Q4_K_M, about 1.1 GB), builds the app, and adds **DAN** to the applications menu.
 
 Start it from the menu or with:
 
@@ -23,7 +23,7 @@ Start it from the menu or with:
 
 ### Updating
 
-When Matrix Chat starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads and builds in the background while you keep using the app, and the app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
+When DAN starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads and builds in the background while you keep using the app, and the app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
 
 If an update fails, the current version stays installed and the details go to `~/.local/share/matrixchat/update.log`. After a successful update, `/update rollback` returns to the previous version. Keep the `DANnshit` folder where you installed it, on the same branch and without local edits.
 
@@ -34,7 +34,7 @@ git pull
 ./setup.sh
 ```
 
-Updating replaces only the app. Your settings, history, memory, recurring tasks and models stay in place.
+Updating replaces only the app. Your settings, history, memory, recurring tasks and models stay in place. The command and data folders keep their original `matrixchat` names, so installs from before the app was called DAN update normally and `/update` also renames their menu entry to DAN.
 
 To remove it:
 
@@ -168,7 +168,7 @@ Each model uses the chat template stored in its GGUF file. Older models without 
 
 ## Remote access
 
-Remote access lets you chat with Matrix Chat from a browser on another machine. It is off by default, and the desktop app must be running.
+Remote access lets you chat with DAN from a browser on another machine. It is off by default, and the desktop app must be running.
 
 - `/remote tailscale` serves the page on your Tailscale network. `/remote local` serves it on this computer only (`127.0.0.1`). Add a port number to change the default of 8765, for example `/remote tailscale 9000`.
 - `/remote` shows whether it is on and the address to open.
@@ -182,7 +182,7 @@ Remote messages go into the same queue as messages typed in the desktop app. Any
 
 ### Tailscale setup
 
-1. On the computer running Matrix Chat, install Tailscale and sign in:
+1. On the computer running DAN, install Tailscale and sign in:
 
    ```sh
    curl -fsSL https://tailscale.com/install.sh | sh
@@ -190,10 +190,10 @@ Remote messages go into the same queue as messages typed in the desktop app. Any
    ```
 
 2. Install Tailscale on the other machine or phone and sign in to the same account.
-3. In Matrix Chat, type `/remote tailscale`.
+3. In DAN, type `/remote tailscale`.
 4. On the other machine, open the address the app shows, such as `http://100.x.y.z:8765/`, and enter your access key.
 
-Tailscale encrypts the connection between your devices. Matrix Chat listens only on the Tailscale interface, so the page is not reachable from your local network or the internet. If Tailscale was not running when Matrix Chat started, start Tailscale and type `/remote tailscale` again.
+Tailscale encrypts the connection between your devices. DAN listens only on the Tailscale interface, so the page is not reachable from your local network or the internet. If Tailscale was not running when DAN started, start Tailscale and type `/remote tailscale` again.
 
 ## Settings
 

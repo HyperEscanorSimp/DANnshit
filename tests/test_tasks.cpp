@@ -414,6 +414,16 @@ int main() {
   test_done_actions();
   test_edit_tool(dir);
   test_update(dir);
+  {
+    std::string d = dir + "/matrixchat.desktop";
+    std::ofstream(d) << "[Desktop Entry]\nName=MatrixChat\nExec=\"matrixchat\"\n";
+    CHECK(rename_menu_entry(d));
+    std::stringstream ss;
+    ss << std::ifstream(d).rdbuf();
+    CHECK(ss.str() == "[Desktop Entry]\nName=DAN\nExec=\"matrixchat\"\n");
+    CHECK(!rename_menu_entry(d));
+    std::remove(d.c_str());
+  }
   std::remove((dir + "/tasks.json").c_str());
   rmdir(dir.c_str());
   if (failures) return 1;

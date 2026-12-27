@@ -440,7 +440,7 @@ void Remote::poll(const std::function<HttpReply(const HttpRequest &)> &handler) 
 
 const char *const kRemotePage = R"HTML(<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Matrix Chat</title>
+<title>DAN</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#000;color:#33ff66;font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;height:100vh;height:100dvh;display:flex;flex-direction:column}
@@ -465,7 +465,7 @@ button.y{background:#33ff66;color:#000}
 #login p{margin:0;color:#d8e86a}
 [hidden]{display:none!important}
 </style></head><body>
-<header><h1>Matrix Chat</h1><button id="out" hidden>Sign out</button></header>
+<header><h1>DAN</h1><button id="out" hidden>Sign out</button></header>
 <form id="login" hidden><p>Enter your remote access key.</p>
 <input id="key" type="password" autocomplete="current-password" placeholder="Access key" aria-label="Access key">
 <button class="y">Sign in</button><p id="lerr"></p></form>
@@ -479,7 +479,7 @@ button.y{background:#33ff66;color:#000}
 const $=i=>document.getElementById(i);
 let tok=sessionStorage.getItem('s')||'',last='',cid=0,timer=0,note='';
 function show(on){for(const i of['log','status','send','out'])$(i).hidden=!on;$('login').hidden=on;if(!on){$('confirm').hidden=true;$('key').focus()}}
-async function api(p,b){let r;try{r=await fetch(p,{method:b?'POST':'GET',headers:{Authorization:'Bearer '+tok,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined})}catch(e){throw 'Cannot reach Matrix Chat.'}
+async function api(p,b){let r;try{r=await fetch(p,{method:b?'POST':'GET',headers:{Authorization:'Bearer '+tok,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined})}catch(e){throw 'Cannot reach DAN.'}
 const j=await r.json().catch(()=>({error:'No response.'}));if(r.status==401&&p!='/api/login'){signout();throw 0}if(!r.ok)throw j.error||'Request failed.';return j}
 function signout(){tok='';sessionStorage.removeItem('s');clearTimeout(timer);last='';$('log').textContent='';show(false)}
 async function tick(){clearTimeout(timer);if(!tok)return;try{const s=await api('/api/state');

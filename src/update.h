@@ -15,6 +15,8 @@ struct Install {
 Install load_install(const std::string &data_dir, const std::string &exe);
 void save_install(const std::string &data_dir, const Install &in);
 std::string self_exe();
+// Renames an older MatrixChat menu entry to DAN. Returns true if it changed the file.
+bool rename_menu_entry(const std::string &desktop);
 
 enum class UpdateState { Idle, Checking, Building, Ready };
 

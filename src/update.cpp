@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <poll.h>
+#include <sstream>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -170,6 +171,32 @@ void save_install(const string &data_dir, const Install &in) {
   std::rename((p + ".tmp").c_str(), p.c_str());
 }
 
+bool rename_menu_entry(const string &desktop) {
+  struct stat st;
+  if (lstat(desktop.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 65536) return false;
+  std::ifstream f(desktop);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  string s = ss.str();
+  const string old = "\nName=MatrixChat\n";
+  size_t at = s.find(old);
+  if (at == string::npos) return false;
+  s.replace(at, old.size(), "\nName=DAN\n");
+  string tmp = desktop + ".tmp";
+  unlink(tmp.c_str());
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, st.st_mode & 0777);
+  if (fd < 0) return false;
+  bool ok = write(fd, s.data(), s.size()) == (ssize_t)s.size();
+  close(fd);
+  if (ok && std::rename(tmp.c_str(), desktop.c_str()) == 0) {
+    string dir = fs::path(desktop).parent_path().string(), out;
+    spawn({"update-desktop-database", dir}, dir, out, 5, nullptr, nullptr);
+    return true;
+  }
+  unlink(tmp.c_str());
+  return false;
+}
+
 Updater::~Updater() {
   cancel_ = true;
   if (thread_.joinable()) thread_.join();
@@ -244,7 +271,7 @@ void Updater::do_check() {
 }
 
 string Updater::start() {
-  if (in_.repo.empty()) return "This copy of Matrix Chat was not installed from a git branch. Run ./setup.sh from the repository.";
+  if (in_.repo.empty()) return "This copy of DAN was not installed from a git branch. Run ./setup.sh from the repository.";
   if (state_ == UpdateState::Building) return "An update is already in progress.";
   if (state_ == UpdateState::Ready) return "The update is ready and will restart the app when it is idle.";
   if (state_ == UpdateState::Checking) {
@@ -285,9 +312,9 @@ void Updater::do_update() {
     return fail("could not download " + in_.upstream + ". " + tail_of(out, 200));
   string target;
   if (git({"rev-parse", ref}, target) != 0 || !is_sha(target)) return fail("could not read the downloaded version.");
-  if (target == in_.commit) return finish("Matrix Chat is up to date (" + in_.branch + ").", false);
+  if (target == in_.commit) return finish("DAN is up to date (" + in_.branch + ").", false);
   if (git({"merge-base", "--is-ancestor", target, in_.commit}, out) == 0)
-    return finish("Matrix Chat is up to date (" + in_.branch + ").", false);
+    return finish("DAN is up to date (" + in_.branch + ").", false);
   if (target != head) {
     if (git({"merge-base", "--is-ancestor", head, target}, out) != 0)
       return fail("the source folder has commits that are not on " + in_.upstream + ".");
@@ -324,7 +351,7 @@ void Updater::do_update() {
   in_.previous = in_.commit;
   in_.commit = target;
   save_install(data_dir_, in_);
-  finish("Update installed. Matrix Chat will restart when it is idle.", true);
+  finish("Update installed. DAN will restart when it is idle.", true);
 }
 
 string Updater::rollback() {

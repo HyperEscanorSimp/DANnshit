@@ -227,7 +227,7 @@ cat > "$DESKTOP" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=MatrixChat
+Name=DAN
 Comment=Local AI chat
 Exec="$exec_path"
 Path=$work_path
@@ -240,7 +240,7 @@ chmod 644 "$DESKTOP"
 refresh_menu
 
 echo
-echo "matrixchat is installed."
+echo "DAN is installed."
 echo "Models are stored in $MODEL_DIR (linked from $REPO_DIR/models)."
-echo "Open MatrixChat from the applications menu, or run:"
+echo "Open DAN from the applications menu, or run:"
 echo "  $BIN"
