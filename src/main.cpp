@@ -1839,6 +1839,16 @@ struct App {
 
   void upgrade_command(const std::string &arg) {
     std::string a = lower(arg);
+    if (a == "audio" || a == "music" || a == "sound") {
+      auto list = audio_models(store.data_dir);
+      std::string cur = media_model("audio", list);
+      const auto &l = audio_ladder();
+      Specs sp = read_specs(store.data_dir);
+      int i = suggest_model(l, sp);
+      if (i >= 0 && !cur.empty() && best_upgrade(l, sp, cur, bytes_of(cur)) != i) i = -1;
+      if (i < 0) return notice("No better audio model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+      return offer_audio_model(l[i], "");
+    }
     if (a == "video" || a == "videos") {
       std::string cur = video_model();
       const auto &l = video_ladder();
@@ -1860,7 +1870,7 @@ struct App {
       return v ? offer_voice_model(l[i], "") : offer_image_model(l[i], "");
     }
     bool vis = a == "vision";
-    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat|vision|voice|image|video");
+    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat|vision|voice|image|video|audio");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     Specs sp = read_specs(store.data_dir);
     std::string cur = vis ? (vision_ready() ? vision.model : "") : model_path;
@@ -2628,14 +2638,30 @@ struct App {
     if (!model_path.empty() && llm->state() == LlmState::Ready) use_model(model_path);
   }
 
+  void offer_gpu_audio() {
+    if (audio_models(store.data_dir).empty() || !audio_engine(store.data_dir, true).empty()) return;
+    std::string tgz = store.data_dir + "/audio/engine-gpu.tgz", data = store.data_dir;
+    ask_prompt("Use the GPU for audio too?", "Download the Vulkan build of the audio.cpp engine (95 MB) from GitHub.",
+               "[Y] Download", [this, tgz, data] {
+      fetch_files({{kAudioGpuEngineUrl, tgz}}, [this, tgz, data] {
+        run_job("installing the GPU audio engine...", [this, data, tgz] { media_err = install_audio_engine(data, tgz, true); },
+                [this] { notice(media_err.empty() ? "Audio will now be made on the GPU." : media_err); });
+      });
+    });
+  }
+
   void offer_gpu_image() {
-    if (image_models(store.data_dir).empty() || !image_gpu_engine(store.data_dir).empty()) return;
+    if ((image_models(store.data_dir).empty() && video_models(store.data_dir).empty()) || !image_gpu_engine(store.data_dir).empty())
+      return offer_gpu_audio();
     std::string zip = store.data_dir + "/image/engine-gpu.zip", data = store.data_dir;
     ask_prompt("Use the GPU for images too?", "Download the Vulkan build of the stable-diffusion.cpp engine (41 MB) from GitHub.",
                "[Y] Download", [this, zip, data] {
       fetch_files({{kImageGpuEngineUrl, zip}}, [this, zip, data] {
         run_job("installing the GPU image engine...", [this, data, zip] { image_err = install_image_engine(data, zip, true); },
-                [this] { notice(image_err.empty() ? "Images will now be drawn on the GPU." : image_err); });
+                [this] {
+                  notice(image_err.empty() ? "Images and videos will now be made on the GPU." : image_err);
+                  offer_gpu_audio();
+                });
       });
     });
   }
@@ -3266,6 +3292,7 @@ struct App {
     }, [=] {
       if (job_cancel) return;
       if (!voice_err.empty()) return notice(voice_err);
+      playing_media = false;
       std::string e = player.play(wav);
       if (!e.empty()) notice(e);
     }, true);
@@ -3619,12 +3646,143 @@ struct App {
     make_video(arg);
   }
 
+  // ---------- Audio generation ----------
+
+  std::string last_audio;
+  bool playing_media = false;
+  std::vector<std::string> drawer_audio;
+
+  std::string audio_model(bool music = false) {
+    auto list = audio_models(store.data_dir);
+    std::string cur = media_model("audio", list), want = music ? "music" : "sfx";
+    std::string k = audio_kind(cur);
+    if (k.empty() || k == want) return cur;
+    for (auto &m : list)
+      if (audio_kind(m) == want) return m;
+    for (auto &m : list)
+      if (audio_kind(m).empty()) return m;
+    return cur;
+  }
+
+  void offer_audio(const std::string &why, bool music = false) {
+    Specs sp = read_specs(store.data_dir);
+    int i = suggest_model(audio_ladder(), sp);
+    if (i < 0) return notice(why + " No audio model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    if (music && i == 0) i = 1;
+    offer_audio_model(audio_ladder()[i], why);
+  }
+
+  void offer_audio_model(Candidate c, const std::string &why) {
+    std::string dir = store.data_dir + "/audio", mn = url_model_name(c.url), tgz = dir + "/engine.tgz";
+    bool engine = audio_engine(store.data_dir).empty();
+    std::string body = (why.empty() ? "" : why + "\n\n") + "Download the audio generation add-on " + c.name + "  (" +
+                       human_size((c.mb + (engine ? 82 : 0)) * 1e6) + ")" +
+                       (engine ? "\nIncludes the audio.cpp engine from GitHub." : "") +
+                       "\n\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".";
+    ask_prompt("Add audio generation to DAN?", body, "[Y] Download", [this, c, dir, mn, tgz, engine] {
+      std::vector<std::pair<std::string, std::string>> files;
+      if (engine) files.push_back({kAudioEngineUrl, tgz});
+      files.push_back({c.url, dir + "/" + mn});
+      fetch_files(files, [this, dir, mn, tgz, engine] {
+        auto ready = [this, dir, mn] {
+          store.cfg.extra["audio"] = dir + "/" + mn;
+          store.save_config();
+          std::string k = audio_kind(mn);
+          notice("Audio generation is ready with " + mn + ". Try " +
+                 (k == "music" ? "/music calm piano." : "/sound a dog barking.") +
+                 (k == "sfx" ? " /music download adds a music model." : k == "music" ? " /sound download adds a sound effect model." : ""));
+        };
+        if (!engine) return ready();
+        std::string data = store.data_dir;
+        run_job("installing the audio engine...", [this, data, tgz] { media_err = install_audio_engine(data, tgz); },
+                [this, ready] {
+                  if (!media_err.empty()) return notice(media_err);
+                  ready();
+                });
+      });
+    });
+  }
+
+  void play_media(const std::string &path) {
+    std::string e = player.play(path);
+    playing_media = e.empty();
+    if (!e.empty()) notice(e);
+  }
+
+  void make_audio(const std::string &subject, bool music) {
+    std::string engine = audio_engine(store.data_dir), model = audio_model(music);
+    bool gpu = gpu_on() && !audio_engine(store.data_dir, true).empty();
+    if (gpu) engine = audio_engine(store.data_dir, true);
+    if (engine.empty() || model.empty()) return offer_audio("Making audio needs the audio generation add-on.", music);
+    std::string k = audio_kind(model);
+    if (!k.empty() && k != (music ? "music" : "sfx"))
+      return offer_audio(music ? "Making music needs a music model." : "Making sound effects needs a sound effect model.", music);
+    std::string what = subject.substr(0, 600);
+    int secs = music ? 15 : 5;
+    // A leading "20s" sets the length.
+    size_t sp = what.find(' ');
+    std::string first = lower(what.substr(0, sp));
+    if (sp != std::string::npos && first.size() >= 2 && first.size() <= 4 && first.back() == 's' &&
+        first.find_first_not_of("0123456789") == first.size() - 1) {
+      secs = std::max(1, std::min(60, std::atoi(first.c_str())));
+      what = trim(what.substr(sp + 1));
+    }
+    std::string out = media_path("sounds", ".wav");
+    int threads = store.cfg.threads;
+    int cpus = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+    gen_begin(music ? "making music" : "making a sound", music ? "eta_music" : "eta_sound", (4.0f + secs) * 4 / cpus);
+    run_job("making audio...", [=] {
+      media_err = generate_audio(engine, model, what, secs, out, threads, gpu, &job_pid);
+    }, [=] {
+      gen_end(!job_cancel && media_err.empty());
+      if (job_cancel) {
+        std::remove(out.c_str());
+        return notice("Stopped making audio.");
+      }
+      if (!media_err.empty()) return notice(media_err);
+      last_audio = out;
+      note_media(std::string(music ? "Music" : "Sound") + " \"" + what + "\" saved to " + out + ". /sound play replays it.");
+      play_media(out);
+    }, true);
+  }
+
+  void audio_command(const std::string &arg, bool music) {
+    std::string a = lower(arg);
+    auto list = audio_models(store.data_dir);
+    if (a.empty()) {
+      std::string o = list.empty() ? "Audio generation is not installed. /sound download or /music download adds it." : "Audio models:";
+      for (size_t i = 0; i < list.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + (list[i] == media_model("audio", list) ? "  (in use)" : "");
+      return notice(o + "\n/sound <description> makes a sound effect, /music <description> makes music. Put a length first, as in /music 30s jazz. /sound play replays the last one.");
+    }
+    if (a == "download") return offer_audio("", music);
+    if (a == "play" || a == "open") {
+      std::string v = latest_media("sounds", last_audio);
+      if (v.empty()) return notice("No audio has been made yet.");
+      return a == "play" ? play_media(v) : open_media(v);
+    }
+    if (a == "stop") return player.stop();
+    if (a.rfind("use ", 0) == 0 && index_arg(trim(a.substr(4)), list.size()) >= 0) {
+      store.cfg.extra["audio"] = list[index_arg(trim(a.substr(4)), list.size())];
+      store.save_config();
+      return notice("Using the audio model " + base_name(store.cfg.extra["audio"]) + ".");
+    }
+    if (a.rfind("get ", 0) == 0 && index_arg(trim(a.substr(4)), audio_ladder().size()) >= 0)
+      return offer_audio_model(audio_ladder()[index_arg(trim(a.substr(4)), audio_ladder().size())], "");
+    if (plain_mode()) return notice(kPlainOff);
+    std::string line = (music ? "Make music: " : "Make a sound effect: ") + arg;
+    msgs.push_back({Role::User, line, line.size(), line});
+    store.append_history(msgs.back());
+    make_audio(arg, music);
+  }
+
   // ---------- Add-ons and model suggestions ----------
 
   Specs drawer_specs;
 
   static const std::vector<Candidate> &ladder_for(const std::string &kind) {
     if (kind == "video") return video_ladder();
+    if (kind == "audio") return audio_ladder();
     return kind == "vision" ? vision_ladder() : kind == "voice" ? voice_ladder() : kind == "image" ? image_ladder() : chat_ladder();
   }
 
@@ -3649,6 +3807,7 @@ struct App {
     if (kind == "voice") return offer_voice_model(c, "");
     if (kind == "image") return offer_image_model(c, "");
     if (kind == "video") return offer_video_model(c, "");
+    if (kind == "audio") return offer_audio_model(c, "");
     std::string name = url_model_name(c.url);
     bool have = file_exists(models_dir(store.data_dir) + "/" + name);
     ask_prompt("Use this chat model?", std::string(have ? "Switch to " : "Download and switch to ") + c.name + "  (" + human_size(c.mb * 1e6) +
@@ -3664,19 +3823,21 @@ struct App {
     }
     if (kind == "image") return image_engine(store.data_dir).empty() ? "" : image_model();
     if (kind == "video") return image_engine(store.data_dir).empty() ? "" : video_model();
+    if (kind == "audio") return audio_engine(store.data_dir).empty() ? "" : media_model("audio", audio_models(store.data_dir));
     return model_path;
   }
 
   static std::string addon_name(std::string k) {
     if (k == "chat" || k == "model") return "text";
     if (k == "images" || k == "draw") return "image";
-    if (k == "speech" || k == "audio") return "voice";
+    if (k == "speech") return "voice";
     if (k == "videos") return "video";
-    return k == "text" || k == "vision" || k == "voice" || k == "image" || k == "video" ? k : "";
+    if (k == "music" || k == "sound" || k == "sfx" || k == "sounds") return "audio";
+    return k == "text" || k == "vision" || k == "voice" || k == "image" || k == "video" || k == "audio" ? k : "";
   }
 
   void remove_addon(const std::string &kind) {
-    if (kind.empty() || kind == "text") return notice("Usage: /addons remove vision|voice|image|video");
+    if (kind.empty() || kind == "text") return notice("Usage: /addons remove vision|voice|image|video|audio");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     std::string dir = kind == "vision" ? vision.dir() : store.data_dir + "/" + kind;
     std::error_code ec;
@@ -3714,13 +3875,13 @@ struct App {
     if (a.empty() || a == "list" || a == "suggest") {
       std::string only = addon_name(b);
       std::string o = "Models that fit this computer (" + describe_specs(sp) + "):";
-      for (const char *k : {"text", "vision", "voice", "image", "video"}) {
+      for (const char *k : {"text", "vision", "voice", "image", "video", "audio"}) {
         std::string kind = k;
         if (!only.empty() && only != kind) continue;
         const auto &l = ladder_for(kind);
         int i = suggest_model(l, sp);
         std::string cur = installed_for(kind);
-        std::string label = kind == "text" ? "Text" : kind == "vision" ? "Vision add-on" : kind == "voice" ? "Voice add-on" : kind == "video" ? "Video add-on" : "Image add-on";
+        std::string label = kind == "text" ? "Text" : kind == "vision" ? "Vision add-on" : kind == "voice" ? "Voice add-on" : kind == "video" ? "Video add-on" : kind == "audio" ? "Audio add-on" : "Image add-on";
         o += "\n" + label + ": " + (cur.empty() ? "not installed" : "using " + base_name(cur)) + ". Suggested: " +
              (i < 0 ? std::string("none fits right now") : std::string(l[i].name) + " (" + human_size(l[i].mb * 1e6) + ")");
         if (!only.empty())
@@ -3729,11 +3890,11 @@ struct App {
                  ((int64_t)l[j].mb * 1000000 > ladder_budget(l, sp) ? "  (too large here)" : "");
       }
       if (!only.empty()) return notice(o + "\n/addons " + only + " gets the suggested one, /addons " + only + " <n> picks another.");
-      return notice(o + "\n/addons text|vision|voice|image|video gets the suggested model. /addons remove vision|voice|image|video removes an add-on.");
+      return notice(o + "\n/addons text|vision|voice|image|video|audio gets the suggested model. /addons remove vision|voice|image|video|audio removes an add-on.");
     }
     if (a == "remove") return remove_addon(addon_name(b));
     std::string kind = addon_name(a);
-    if (kind.empty()) return notice("Usage: /addons [text|vision|voice|image|video [n]] or /addons remove vision|voice|image|video");
+    if (kind.empty()) return notice("Usage: /addons [text|vision|voice|image|video|audio [n]] or /addons remove vision|voice|image|video|audio");
     const auto &l = ladder_for(kind);
     int i = b.empty() ? suggest_model(l, sp) : index_arg(b, l.size());
     if (!b.empty() && i < 0) return addons_command("suggest " + kind);
@@ -4904,7 +5065,7 @@ struct App {
       case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
-    if (player.playing() && llm->state() != LlmState::Busy) status = "speaking...  (Esc to stop)";
+    if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
     if (active >= 0) {
@@ -5223,6 +5384,7 @@ struct App {
       drawer_voice = voice_models(store.data_dir);
       drawer_images = image_models(store.data_dir);
       drawer_videos = video_models(store.data_dir);
+      drawer_audio = audio_models(store.data_dir);
       drawer_specs = read_specs(store.data_dir);
     }
   }
@@ -5315,6 +5477,9 @@ struct App {
         if (!last_image.empty()) run("Show last image", "/draw show");
         fill("Make a video", "/video ");
         if (!last_video.empty()) run("Play last video", "/video open");
+        fill("Make a sound effect", "/sound ");
+        fill("Make music", "/music ");
+        if (!last_audio.empty()) run("Replay last audio", "/sound play");
         run("Upload a file", "/upload");
         if (!attachment.empty()) run("Remove attachment", "/upload cancel");
         fill("Web search", "/web ");
@@ -5355,7 +5520,7 @@ struct App {
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         run("Upgrade chat model", "/upgrade chat");
         if (more("Suggested models")) {
-          for (const char *k : {"text", "vision", "voice", "image", "video"}) {
+          for (const char *k : {"text", "vision", "voice", "image", "video", "audio"}) {
             std::string kind = k;
             const auto &l = ladder_for(kind);
             int i = suggest_model(l, drawer_specs);
@@ -5418,6 +5583,23 @@ struct App {
         else if (more("Video options")) {
           run("Upgrade video model", "/upgrade video");
           run("Remove video generation", "/addons remove video");
+        }
+        head("Audio");
+        for (size_t i = 0; i < drawer_audio.size(); i++)
+          run(base_name(drawer_audio[i]), "/sound use " + num(i), drawer_audio[i] == store.cfg.get("audio", drawer_audio[0]));
+        if (drawer_audio.empty()) {
+          run("Add sound effects", "/sound download");
+          run("Add music generation", "/music download");
+        } else if (more("Audio options")) {
+          bool sfx = false, mus = false;
+          for (auto &m : drawer_audio) {
+            std::string k = audio_kind(m);
+            sfx |= k != "music", mus |= k != "sfx";
+          }
+          if (!sfx) run("Add sound effects", "/sound download");
+          if (!mus) run("Add music generation", "/music download");
+          run("Upgrade audio model", "/upgrade audio");
+          run("Remove audio generation", "/addons remove audio");
         }
         break;
       }
@@ -6168,6 +6350,8 @@ struct App {
           "/gpu on|off        optional GPU acceleration\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/video <text>      make a short video (/video download adds video generation)\n"
+          "/sound <text>      make a sound effect (/sound download adds it)\n"
+          "/music <text>      make music (/music download adds it)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
@@ -6332,6 +6516,10 @@ struct App {
       style_command(cmd, arg);
     } else if (cmd == "/addons" || cmd == "/addon" || cmd == "/suggest") {
       addons_command(cmd == "/suggest" ? "suggest " + arg : arg);
+    } else if (cmd == "/sound" || cmd == "/sfx" || cmd == "/audio") {
+      audio_command(arg, false);
+    } else if (cmd == "/music") {
+      audio_command(arg, true);
     } else if (cmd == "/video") {
       video_command(arg);
     } else if (cmd == "/draw" || cmd == "/image") {
@@ -6586,8 +6774,8 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -6606,8 +6794,10 @@ struct App {
         {"/gpu", {"cuda", "off", "on", "remove", "vulkan"}},
         {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
-        {"/upgrade", {"chat", "image", "video", "vision", "voice"}},
-        {"/addons", {"image", "remove", "suggest", "text", "video", "vision", "voice"}},
+        {"/upgrade", {"audio", "chat", "image", "video", "vision", "voice"}},
+        {"/sound", {"download", "open", "play", "stop"}},
+        {"/music", {"download", "play"}},
+        {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
         {"/video", {"download", "open"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
@@ -6760,6 +6950,9 @@ struct App {
     if (!subject.empty()) return draw_image(subject);
     std::string clip = !plain && attachment.empty() ? video_request(line) : "";
     if (!clip.empty()) return make_video(clip);
+    bool music = false;
+    std::string snd = !plain && attachment.empty() ? audio_request(line, music) : "";
+    if (!snd.empty()) return make_audio(snd, music);
     if (!attachment.empty()) {
       std::string path;
       path.swap(attachment);

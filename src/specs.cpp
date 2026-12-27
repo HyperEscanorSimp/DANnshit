@@ -193,9 +193,19 @@ const std::vector<Candidate> &video_ladder() {
   return v;
 }
 
+const std::vector<Candidate> &audio_ladder() {
+#define AUD HF "audio-cpp/audio.cpp-gguf/resolve/main/"
+  static const std::vector<Candidate> v = {
+      {"Stable Audio 3 Small SFX", AUD "Stable-Audio-3-Small-SFX-GGUF/stable-audio-3-small-sfx-q8_0.gguf", nullptr, 1683},
+      {"Stable Audio 3 Small Music", AUD "Stable-Audio-3-Small-Music-GGUF/stable-audio-3-small-music-q8_0.gguf", nullptr, 1683},
+      {"Stable Audio 3 Medium", AUD "Stable-Audio-3-Medium-GGUF/stable-audio-3-medium-q8_0.gguf", nullptr, 3582},
+  };
+  return v;
+}
+
 int64_t ladder_budget(const std::vector<Candidate> &ladder, const Specs &s) {
   // Media models load their parts one after another, so memory and disk are the limits.
-  if (&ladder == &video_ladder()) return hard_limit(s);
+  if (&ladder == &video_ladder() || &ladder == &audio_ladder()) return hard_limit(s);
   return model_budget(s);
 }
 
@@ -224,6 +234,11 @@ int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const str
 
 int suggest_model(const std::vector<Candidate> &ladder, const Specs &s) {
   if (&ladder == &image_ladder()) return suggest_image(s);
+  if (&ladder == &audio_ladder()) {
+    int64_t budget = ladder_budget(ladder, s);
+    if (budget >= 3582000000LL && s.cpus >= 12) return 2;
+    return budget >= 1683000000LL ? 0 : -1;
+  }
   if (&ladder == &video_ladder()) {
     int64_t budget = ladder_budget(ladder, s);
     if (budget >= 7091000000LL && s.cpus >= 12) return 2;
@@ -235,6 +250,8 @@ int suggest_model(const std::vector<Candidate> &ladder, const Specs &s) {
 static string addon_kind(const string &l) {
   auto has = [&](const char *k) { return l.find(k) != string::npos; };
   if (has("video")) return "video";
+  if (has("music") || has("sound effect") || has("sfx") || has("audio generation") || has("audio model") || has("audio add") || has("sound generation"))
+    return "audio";
   if (has("vision") || has("image reading") || has("image understanding")) return "vision";
   if (has("voice") || has("speech") || has("audio") || has("tts")) return "voice";
   if (has("image") || has("picture") || has("drawing")) return "image";
@@ -266,7 +283,7 @@ bool addon_request(const string &text, string &arg) {
     return true;
   }
   if (kind.empty()) return false;
-  bool feature = about_models || has("image generation") || has("video generation") || has("voice input") || l.find("vision") != string::npos ||
+  bool feature = about_models || has("image generation") || has("video generation") || has("audio generation") || has("music generation") || has("sound effect generation") || has("voice input") || l.find("vision") != string::npos ||
                  l == "add voice" || l == "install voice" || l == "enable voice" || l == "download voice";
   if (!feature) return false;
   if (kind != "text" && starts({"remove ", "uninstall ", "delete "})) {

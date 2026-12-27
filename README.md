@@ -259,9 +259,13 @@ Image generation is an optional add-on. `/draw download` or **Add image generati
 
 Video generation is an optional add-on. `/video download` or **Add video generation** in the Models drawer downloads a small distilled Wan 2.1 1.3B model and its companion files (about 3.9 GB) after you confirm. It shares the stable-diffusion.cpp engine with image generation. `/video <description>` or "generate a video of a red fox walking through snow" makes a short clip and shows an ETA while it works. Esc stops it. Videos are saved in `~/.local/share/matrixchat/videos`, and `/video open` plays the last one.
 
+## Audio generation
+
+Audio generation is an optional add-on. `/sound download` adds a sound effect model and `/music download` adds a music model, both small Stable Audio 3 models run by the audio.cpp engine. The Models drawer has buttons for both. `/sound a dog barking` or "generate a sound effect of a dog barking" makes a sound effect, and `/music calm piano` or "generate some calm piano music" makes music. Put a length first to change it, as in `/music 30s jazz`. DAN plays the result and saves it in `~/.local/share/matrixchat/sounds`. `/sound play` replays the last one. The bundled engine needs Linux Mint 22, Ubuntu 24.04 or newer.
+
 ## Add-ons and model suggestions
 
-DAN installs only the chat model. Vision, voice, image generation and video generation are optional add-ons. `/addons` lists them with the text, vision, voice, image and video models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`, `video`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
+DAN installs only the chat model. Vision, voice, image, video and audio generation are optional add-ons. `/addons` lists them with the text, vision, voice, image, video and audio models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`, `video`, `audio`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
 
 ## Searching your files
 
@@ -297,7 +301,7 @@ A skill only adds instructions to the reply. PC actions still go through the usu
 
 DAN runs on the CPU by default. `/gpu on` or **Enable GPU acceleration** in the Settings drawer rebuilds DAN with Vulkan GPU support after you confirm. Install the Vulkan development files first with `sudo apt install libvulkan-dev`, or run `GPU=vulkan ./setup.sh`. `/gpu cuda` uses NVIDIA CUDA if the CUDA toolkit is installed.
 
-With GPU acceleration on, chat, vision and voice models use the GPU, and DAN offers a GPU build of the image engine. `/gpu <layers>` limits how many layers go on the GPU, `/gpu off` returns to the CPU, and `/gpu remove` rebuilds DAN without GPU support. Later updates keep the GPU build.
+With GPU acceleration on, chat, vision and voice models use the GPU, and DAN offers GPU builds of the image and audio engines. `/gpu <layers>` limits how many layers go on the GPU, `/gpu off` returns to the CPU, and `/gpu remove` rebuilds DAN without GPU support. Later updates keep the GPU build.
 
 ## Style
 

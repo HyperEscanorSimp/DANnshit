@@ -32,6 +32,7 @@ const std::vector<Candidate> &vision_ladder();
 const std::vector<Candidate> &voice_ladder();
 const std::vector<Candidate> &image_ladder();
 const std::vector<Candidate> &video_ladder();
+const std::vector<Candidate> &audio_ladder();
 // The largest file of a ladder that fits `s`.
 int64_t ladder_budget(const std::vector<Candidate> &ladder, const Specs &s);
 // The image model to suggest for `s`, or -1.

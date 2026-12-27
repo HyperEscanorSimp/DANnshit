@@ -132,3 +132,114 @@ string video_request(const string &text) {
                             "make a short video of ", "generate an animation of ", "create an animation of ",
                             "make an animation of ", "generate a clip of ", "make a clip of "});
 }
+
+const char *const kAudioEngineUrl = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-ubuntu-x64-cpu-portable.tar.gz";
+const char *const kAudioGpuEngineUrl = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-ubuntu-x64-vulkan-portable.tar.gz";
+static const char *const kAudioEngineSha = "a5bd44b4b24f59fd2ad04f9ae9910c53ed6212cfda90ccdf045bad4fc2ad388f";
+static const char *const kAudioGpuEngineSha = "6c01ed5f6a6a6add1d15978ed91f4e229f0f10bbaa7f4a7eb1dd98f7ad8a4564";
+
+static string audio_dir(const string &data_dir, bool gpu) { return data_dir + "/audio/engine" + (gpu ? "-gpu" : ""); }
+
+string audio_engine(const string &data_dir, bool gpu) {
+  string p = audio_dir(data_dir, gpu) + "/audiocpp_cli";
+  if (file_exists(p)) return p;
+  return gpu ? "" : find_program("audiocpp_cli");
+}
+
+string install_audio_engine(const string &data_dir, const string &tgz, bool gpu) {
+  string sum = find_program("sha256sum"), tar = find_program("tar"), out;
+  std::error_code ec;
+  if (sum.empty() || capture({sum, tgz}, out) != 0 || out.compare(0, 64, gpu ? kAudioGpuEngineSha : kAudioEngineSha) != 0) {
+    fs::remove(tgz, ec);
+    return "The audio engine download did not match the expected file, so it was removed.";
+  }
+  string d = audio_dir(data_dir, gpu), tmp = d + ".new";
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  out.clear();
+  int rc = tar.empty() ? -1 : capture({tar, "-xzf", tgz, "-C", tmp, "--no-same-owner"}, out);
+  fs::remove(tgz, ec);
+  if (rc != 0) {
+    fs::remove_all(tmp, ec);
+    return "Could not unpack the audio engine.";
+  }
+  for (const char *x : {"audiocpp_server", "audiocpp_gguf", "tools"}) fs::remove_all(tmp + "/" + x, ec);
+  out.clear();
+  capture({tmp + "/audiocpp_cli", "--version"}, out);
+  if (out.find("audio.cpp") == string::npos) {
+    fs::remove_all(tmp, ec);
+    return "The audio engine cannot run on this system. It needs Linux Mint 22, Ubuntu 24.04 or newer, or audiocpp_cli on your PATH.";
+  }
+  fs::remove_all(d, ec);
+  fs::rename(tmp, d, ec);
+  return ec ? "Could not install the audio engine." : "";
+}
+
+std::vector<string> audio_models(const string &data_dir) { return ggufs(data_dir + "/audio"); }
+
+string audio_kind(const string &model) {
+  string n = lower(base_name(model));
+  if (has(n, "sfx") || has(n, "soundeffect") || has(n, "sound-effect") || has(n, "foley") || has(n, "audiogen")) return "sfx";
+  if (has(n, "music") || has(n, "ace-step") || has(n, "acestep") || has(n, "ace_step") || has(n, "yue") || has(n, "heartmula") || has(n, "magenta"))
+    return "music";
+  return "";
+}
+
+string generate_audio(const string &engine, const string &model, const string &prompt, int seconds, const string &out,
+                      int threads, bool gpu, std::atomic<int> *pid) {
+  string text = prompt;
+  for (char &c : text)
+    if (c == '|') c = ',';  // Stable Audio treats | as a batch separator
+  string log;
+  int rc = capture({engine, "--task", "gen", "--model", model, "--backend", gpu ? "vulkan" : "cpu", "--threads",
+                    std::to_string(threads_for(threads)), "--text", text, "--duration-seconds", std::to_string(seconds),
+                    "--out", out},
+                   log, pid);
+  if (rc == 0 && file_exists(out)) return "";
+  string why = trim(log);
+  size_t nl = why.rfind('\n');
+  if (nl != string::npos) why = trim(why.substr(nl + 1));
+  return "Audio generation failed." + (why.empty() ? "" : " " + why.substr(0, 200));
+}
+
+string audio_request(const string &text, bool &music) {
+  music = false;
+  string q = request_for(text, {"generate a sound effect of ", "create a sound effect of ", "make a sound effect of ",
+                                "generate a sound effect for ", "create a sound effect for ", "make a sound effect for ",
+                                "generate a sound effect: ", "make a sound effect: ", "create a sound effect: ",
+                                "generate a sound of ", "make a sound of ", "create a sound of ", "generate the sound of ",
+                                "make the sound of ", "generate an audio clip of ", "generate audio of ", "make me a sound effect of "});
+  if (!q.empty()) return q;
+  q = request_for(text, {"generate music: ", "generate music like ", "generate some music: ", "generate some music like ",
+                         "create music: ", "make music: ", "generate a song: ", "generate a song like ", "make a song: ",
+                         "generate a music track: ", "generate a music track like ", "generate background music: ",
+                         "generate background music for ", "make background music for ", "create background music for ",
+                         "generate music for ", "create music for ", "make music for ", "generate a soundtrack for ",
+                         "generate some music for ", "generate a tune: ", "generate music about "});
+  if (q.empty()) {
+    // "generate some calm piano music"
+    string l = lower(trim(text));
+    while (!l.empty() && string(".?!").find(l.back()) != string::npos) l.pop_back();
+    for (const char *p : {"please ", "can you ", "could you "})
+      if (l.rfind(p, 0) == 0) l.erase(0, string(p).size());
+    for (const char *v : {"generate "}) {
+      string k = v;
+      if (l.rfind(k, 0) != 0 || l.size() > 120) continue;
+      string r = l.substr(k.size());
+      for (const char *a : {"me ", "some ", "a ", "an "})
+        if (r.rfind(a, 0) == 0) r.erase(0, string(a).size());
+      for (const char *end : {" music", " song", " soundtrack", " beat", " tune", " melody"}) {
+        string e = end;
+        if (r.size() > e.size() && r.compare(r.size() - e.size(), e.size(), e) == 0 && r.find(" file") == string::npos &&
+            r.find("playlist") == string::npos && r.find("list") == string::npos && r.find("folder") == string::npos &&
+            r.find("lyrics") == string::npos && r.find('/') == string::npos) {
+          music = true;
+          return r;
+        }
+      }
+    }
+    return "";
+  }
+  music = true;
+  return q;
+}

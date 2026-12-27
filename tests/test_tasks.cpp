@@ -424,6 +424,16 @@ static void test_mediagen() {
   CHECK(suggest_model(video_ladder(), s) == 0);
   std::string a;
   CHECK(addon_request("add video generation", a) && a == "video");
+  bool m = false;
+  CHECK(audio_request("Generate a sound effect of a dog barking.", m) == "a dog barking" && !m);
+  CHECK(audio_request("generate some calm piano music", m) == "calm piano music" && m);
+  CHECK(audio_request("generate a playlist of music", m).empty());
+  CHECK(audio_request("what is music", m).empty());
+  CHECK(audio_kind("stable-audio-3-small-sfx-q8_0.gguf") == "sfx");
+  CHECK(audio_kind("stable-audio-3-small-music-q8_0.gguf") == "music");
+  CHECK(audio_kind("stable-audio-3-medium-q8_0.gguf").empty());
+  CHECK(suggest_model(audio_ladder(), s) == 0);
+  CHECK(addon_request("add music generation", a) && a == "audio");
 }
 
 static void test_addons() {
