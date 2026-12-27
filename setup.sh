@@ -19,6 +19,7 @@ Usage: ./setup.sh [--uninstall [--purge]]
 Environment:
   MODEL_URL=URL        Download a different .gguf model.
   SKIP_MODEL=1         Do not download a model.
+  GPU=vulkan|cuda|off  Build with optional GPU support (default off).
   LLAMA_TAG=TAG        llama.cpp version to fetch (default v1.2.0).
 EOF
 }
@@ -104,6 +105,11 @@ if have apt-get && have dpkg-query; then
   for pkg in build-essential cmake git curl ca-certificates libx11-dev libfreetype-dev fonts-dejavu-core xdg-utils zenity; do
     pkg_installed "$pkg" || missing="$missing $pkg"
   done
+  if [ "${GPU:-}" = vulkan ]; then
+    for pkg in libvulkan-dev; do
+      pkg_installed "$pkg" || missing="$missing $pkg"
+    done
+  fi
   if ! have wpctl && ! have pactl && ! have amixer && ! pkg_installed pulseaudio-utils; then
     missing="$missing pulseaudio-utils"
   fi
@@ -190,7 +196,11 @@ if [ -z "${CXX:-}" ] && [ ! -f build/CMakeCache.txt ] && command -v g++ >/dev/nu
   fi
 fi
 
-if ! cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; then
+case "${GPU:-}" in
+  ''|off|vulkan|cuda) ;;
+  *) die "GPU must be off, vulkan or cuda." ;;
+esac
+if ! cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${GPU:+-DMATRIXCHAT_GPU=$GPU}; then
   echo "Configure failed. You need a C/C++ compiler, libx11-dev and libfreetype-dev" >&2
   echo "(Debian/Ubuntu/Mint: sudo apt install build-essential cmake libx11-dev libfreetype-dev)." >&2
   exit 1

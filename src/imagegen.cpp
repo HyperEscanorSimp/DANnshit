@@ -15,6 +15,15 @@ const char *const kImageEngineUrl =
     "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/"
     "sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64.zip";
 static const char *const kImageEngineSha = "d4ea6a1a1e3d98ae55efb136ea62c1e86406547896766fc14dd75cc75e9393dd";
+const char *const kImageGpuEngineUrl =
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/"
+    "sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip";
+static const char *const kImageGpuEngineSha = "62a5d3f3913ec80cda499c2d2bd52e6d2e49eff6aa021dfbb2a5aa2bb8193d61";
+
+std::string image_gpu_engine(const std::string &data_dir) {
+  std::string p = data_dir + "/image/engine-gpu/sd-cli";
+  return file_exists(p) ? p : "";
+}
 
 static std::string engine_dir(const std::string &data_dir) { return data_dir + "/image/engine"; }
 
@@ -24,13 +33,13 @@ std::string image_engine(const std::string &data_dir) {
   return find_program("sd-cli");
 }
 
-std::string install_image_engine(const std::string &data_dir, const std::string &zip) {
+std::string install_image_engine(const std::string &data_dir, const std::string &zip, bool gpu) {
   std::string sum = find_program("sha256sum"), out;
-  if (sum.empty() || capture({sum, zip}, out) != 0 || out.compare(0, 64, kImageEngineSha) != 0) {
+  if (sum.empty() || capture({sum, zip}, out) != 0 || out.compare(0, 64, gpu ? kImageGpuEngineSha : kImageEngineSha) != 0) {
     fs::remove(zip);
     return "The image engine download did not match the expected file, so it was removed.";
   }
-  std::string d = engine_dir(data_dir), tmp = d + ".new";
+  std::string d = engine_dir(data_dir) + (gpu ? "-gpu" : ""), tmp = d + ".new";
   std::error_code ec;
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp, ec);

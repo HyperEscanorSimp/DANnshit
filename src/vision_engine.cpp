@@ -1,5 +1,7 @@
 #include "vision_engine.h"
 
+#include "gpu.h"
+
 #include "chat.h"
 #include "chat-tts-norm.h"
 #include "jinja/lexer.h"
@@ -61,8 +63,12 @@ bool VisionEngine::load(const std::string &model, const std::string &mmproj, int
     };
     mtmd_helper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
+    mp.n_gpu_layers = gpu_layers_for(model);
     v.model = llama_model_load_from_file(model.c_str(), mp);
+    if (!v.model && mp.n_gpu_layers) {
+      mp.n_gpu_layers = 0;
+      v.model = llama_model_load_from_file(model.c_str(), mp);
+    }
     if (!v.model) return fail("Could not load the model " + model);
     int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
     llama_context_params cp = llama_context_default_params();
@@ -72,15 +78,28 @@ bool VisionEngine::load(const std::string &model, const std::string &mmproj, int
     cp.n_threads = cp.n_threads_batch = th;
     cp.abort_callback = [](void *d) { return static_cast<VisionEngine *>(d)->cancel.load(); };
     cp.abort_callback_data = this;
+    cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
     v.ctx = llama_init_from_model(v.model, cp);
+    if (!v.ctx && mp.n_gpu_layers) {
+      llama_model_free(v.model);
+      mp.n_gpu_layers = 0;
+      cp.offload_kqv = cp.op_offload = false;
+      v.model = llama_model_load_from_file(model.c_str(), mp);
+      if (!v.model) return fail("Could not load the model " + model);
+      v.ctx = llama_init_from_model(v.model, cp);
+    }
     if (!v.ctx) return fail("Could not create a context for the model.");
     mtmd_context_params vp = mtmd_context_params_default();
-    vp.use_gpu = false;
+    vp.use_gpu = mp.n_gpu_layers > 0;
     vp.n_threads = th;
     vp.print_timings = false;
     vp.warmup = false;
     vp.image_max_tokens = 1280;
     v.mctx = mtmd_init_from_file(mmproj.c_str(), v.model, vp);
+    if (!v.mctx && vp.use_gpu) {
+      vp.use_gpu = false;
+      v.mctx = mtmd_init_from_file(mmproj.c_str(), v.model, vp);
+    }
     if (!v.mctx) return fail("Could not load the projector " + mmproj);
     const llama_vocab *vocab = llama_model_get_vocab(v.model);
     v.smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());

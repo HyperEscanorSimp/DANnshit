@@ -281,6 +281,12 @@ To build one without commands, click **New workflow** under **Workflows** in the
 
 Run a workflow from **Workflows** in the Actions drawer, with `/workflow morning`, or by saying "run the morning workflow". Each step goes through the normal chat path, so PC actions still need confirmation. Esc, cancelling a confirmation, or `/workflow stop` stops the remaining steps. `/workflow edit morning` edits one and `/workflow delete morning` removes it.
 
+## GPU acceleration
+
+DAN runs on the CPU by default. `/gpu on` or **Enable GPU acceleration** in the Settings drawer rebuilds DAN with Vulkan GPU support after you confirm. Install the Vulkan development files first with `sudo apt install libvulkan-dev`, or run `GPU=vulkan ./setup.sh`. `/gpu cuda` uses NVIDIA CUDA if the CUDA toolkit is installed.
+
+With GPU acceleration on, chat, vision and voice models use the GPU, and DAN offers a GPU build of the image engine. `/gpu <layers>` limits how many layers go on the GPU, `/gpu off` returns to the CPU, and `/gpu remove` rebuilds DAN without GPU support. Later updates keep the GPU build.
+
 ## Style
 
 - `/foreground color <value>` changes everything that is normally green.

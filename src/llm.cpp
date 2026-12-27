@@ -1,5 +1,7 @@
 #include "llm.h"
 
+#include "gpu.h"
+
 #include "llama.h"
 
 #include <algorithm>
@@ -176,8 +178,12 @@ void Llm::do_load(const std::string &path, const std::string &format) {
     emit(LlmEvent::Failed, why);
   };
   llama_model_params mp = llama_model_default_params();
-  mp.n_gpu_layers = 0;
+  mp.n_gpu_layers = gpu_layers_for(path);
   model_ = llama_model_load_from_file(path.c_str(), mp);
+  if (!model_ && mp.n_gpu_layers) {
+    mp.n_gpu_layers = 0;
+    model_ = llama_model_load_from_file(path.c_str(), mp);
+  }
   if (!model_) return fail("Could not load model: " + path);
   if (llama_model_has_encoder(model_)) return fail("Encoder-decoder models are not supported.");
 
@@ -191,7 +197,16 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   cp.n_threads_batch = th;
   cp.abort_callback = [](void *d) { return static_cast<Llm *>(d)->cancel_.load(); };
   cp.abort_callback_data = this;
+  cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
   ctx_ = llama_init_from_model(model_, cp);
+  if (!ctx_ && mp.n_gpu_layers) {
+    llama_model_free(model_);
+    mp.n_gpu_layers = 0;
+    cp.offload_kqv = cp.op_offload = false;
+    model_ = llama_model_load_from_file(path.c_str(), mp);
+    if (!model_) return fail("Could not load model: " + path);
+    ctx_ = llama_init_from_model(model_, cp);
+  }
   if (!ctx_) return fail("Could not create a context for: " + path);
 
   const llama_vocab *vocab = llama_model_get_vocab(model_);

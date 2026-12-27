@@ -270,6 +270,22 @@ void Updater::do_check() {
   finish("An update is available on " + in_.branch + ". Type /update to install it.", false);
 }
 
+string Updater::rebuild(const string &gpu) {
+  if (in_.repo.empty()) return "This copy of DAN was not installed from a git branch. Run GPU=" + gpu + " ./setup.sh from the repository.";
+  if (state_ == UpdateState::Building || state_ == UpdateState::Ready) return "Wait for the current update to finish.";
+  if (thread_.joinable()) {
+    cancel_ = true;
+    thread_.join();
+    cancel_ = false;
+    bool ignored;
+    poll(ignored);
+  }
+  stage("preparing rebuild...");
+  state_ = UpdateState::Building;
+  thread_ = std::thread([this, gpu] { do_update(gpu); });
+  return "";
+}
+
 string Updater::start() {
   if (in_.repo.empty()) return "This copy of DAN was not installed from a git branch. Run ./setup.sh from the repository.";
   if (state_ == UpdateState::Building) return "An update is already in progress.";
@@ -299,22 +315,24 @@ string Updater::verify_repo() {
   return "";
 }
 
-void Updater::do_update() {
+void Updater::do_update(const string &gpu) {
   auto fail = [&](const string &why) { finish("Update failed: " + why + " The current version is still installed.", false); };
   string err = verify_repo();
   if (!err.empty()) return fail(err);
   string head, out;
   if (git({"rev-parse", "HEAD"}, head) != 0 || !is_sha(head)) return fail("Could not read the current version.");
 
+  string target = head;
+  if (gpu.empty()) {
   stage("downloading update...");
   string ref = "refs/remotes/" + in_.remote + "/" + in_.upstream;
   if (git({"fetch", "--quiet", in_.remote, "+refs/heads/" + in_.upstream + ":" + ref}, out, 180) != 0)
     return fail("could not download " + in_.upstream + ". " + tail_of(out, 200));
-  string target;
   if (git({"rev-parse", ref}, target) != 0 || !is_sha(target)) return fail("could not read the downloaded version.");
   if (target == in_.commit) return finish("DAN is up to date (" + in_.branch + ").", false);
   if (git({"merge-base", "--is-ancestor", target, in_.commit}, out) == 0)
     return finish("DAN is up to date (" + in_.branch + ").", false);
+  }
   if (target != head) {
     if (git({"merge-base", "--is-ancestor", head, target}, out) != 0)
       return fail("the source folder has commits that are not on " + in_.upstream + ".");
@@ -322,12 +340,19 @@ void Updater::do_update() {
   }
 
   string built = in_.repo + "/build/matrixchat";
+  string old_gpu = "off";
+  {
+    std::ifstream cache(in_.repo + "/build/CMakeCache.txt");
+    for (string l; std::getline(cache, l);)
+      if (l.rfind("MATRIXCHAT_GPU:", 0) == 0 && l.find('=') != string::npos) old_gpu = l.substr(l.find('=') + 1);
+  }
   string previous = exe_ + ".previous";
   string backup = exe_ + ".backup";
   auto undo = [&](const string &why) {
     // Put the source folder back even if the app is closing.
     string o;
     if (target != head) spawn({"git", "reset", "--keep", "--quiet", head}, in_.repo, o, 30, nullptr, nullptr);
+    if (!gpu.empty()) spawn({"cmake", "-S", ".", "-B", "build", "-DMATRIXCHAT_GPU=" + old_gpu}, in_.repo, o, 600, nullptr, nullptr);
     std::error_code ec;
     if (exe_ == built && fs::exists(backup, ec)) fs::rename(backup, exe_, ec);
     fs::remove(backup, ec);
@@ -338,7 +363,9 @@ void Updater::do_update() {
   std::ofstream(log_, std::ios::trunc);
   stage("building update...");
   int jobs = std::max(1, (int)std::thread::hardware_concurrency() - 1);
-  if (run({"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"}, out, 600, true) != 0 ||
+  std::vector<string> conf = {"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"};
+  if (!gpu.empty()) conf.push_back("-DMATRIXCHAT_GPU=" + gpu);
+  if (run(conf, out, 600, true) != 0 ||
       run({"cmake", "--build", "build", "--target", "matrixchat", "-j", std::to_string(jobs)}, out, 3600, true) != 0)
     return undo("the build failed. Details are in " + log_ + ".");
   if (run({built, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
@@ -351,7 +378,7 @@ void Updater::do_update() {
   in_.previous = in_.commit;
   in_.commit = target;
   save_install(data_dir_, in_);
-  finish("Update installed. DAN will restart when it is idle.", true);
+  finish(gpu.empty() ? "Update installed. DAN will restart when it is idle." : "Rebuilt DAN. It will restart when it is idle.", true);
 }
 
 string Updater::rollback() {

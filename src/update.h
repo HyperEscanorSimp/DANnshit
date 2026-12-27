@@ -28,6 +28,8 @@ class Updater {
   void check();
   // Starts an update in the background. Returns "" or why it cannot start.
   std::string start();
+  // Rebuilds the installed version with another GPU backend. Returns "" or why it cannot start.
+  std::string rebuild(const std::string &gpu);
   // Puts the previous version back. Returns "" or an error.
   std::string rollback();
   UpdateState state() const { return state_; }
@@ -39,7 +41,7 @@ class Updater {
 
  private:
   void do_check();
-  void do_update();
+  void do_update(const std::string &gpu = "");
   void finish(const std::string &msg, bool installed);
   void stage(const std::string &s);
   int git(std::initializer_list<std::string> args, std::string &out, int timeout = 60);
