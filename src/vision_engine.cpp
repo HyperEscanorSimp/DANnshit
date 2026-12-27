@@ -1,0 +1,192 @@
+#include "vision_engine.h"
+
+#include "chat.h"
+#include "llama.h"
+#include "mtmd-helper.h"
+#include "mtmd.h"
+
+#include <algorithm>
+#include <ctime>
+#include <thread>
+
+struct VisionEngine::Impl {
+  std::string model_path, proj_path;
+  llama_model *model = nullptr;
+  llama_context *ctx = nullptr;
+  mtmd_context *mctx = nullptr;
+  llama_sampler *smpl = nullptr;
+  llama_batch_ext *batch = nullptr;
+  std::unique_ptr<ChatTemplate> chat;
+};
+
+VisionEngine::VisionEngine() : impl_(new Impl) {}
+VisionEngine::~VisionEngine() { unload(); }
+
+void VisionEngine::unload() {
+  Impl &v = *impl_;
+  if (v.batch) llama_batch_ext_free(v.batch);
+  if (v.smpl) llama_sampler_free(v.smpl);
+  if (v.mctx) mtmd_free(v.mctx);
+  if (v.ctx) llama_free(v.ctx);
+  if (v.model) llama_model_free(v.model);
+  impl_.reset(new Impl);
+}
+
+static std::string piece(const llama_vocab *v, llama_token t, bool special) {
+  char buf[256];
+  int n = llama_token_to_piece(v, t, buf, sizeof buf, 0, special);
+  if (n >= 0) return std::string(buf, n);
+  std::string s(-n, '\0');
+  llama_token_to_piece(v, t, &s[0], (int)s.size(), 0, special);
+  return s;
+}
+
+bool VisionEngine::ask(const std::string &model, const std::string &mmproj, const Image &img,
+                       const std::string &prompt, bool think, int threads, std::string &answer, std::string &error) {
+  answer.clear();
+  if (impl_->model_path != model || impl_->proj_path != mmproj) {
+    unload();
+    Impl &v = *impl_;
+    auto fail = [&](const std::string &e) {
+      error = e;
+      unload();
+      return false;
+    };
+    mtmd_helper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    v.model = llama_model_load_from_file(model.c_str(), mp);
+    if (!v.model) return fail("Could not load the vision model " + model);
+    int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = std::min(4096, std::max(1024, llama_model_n_ctx_train(v.model)));
+    cp.n_batch = 1024;
+    cp.n_ubatch = 1024;
+    cp.n_threads = cp.n_threads_batch = th;
+    cp.abort_callback = [](void *d) { return static_cast<VisionEngine *>(d)->cancel.load(); };
+    cp.abort_callback_data = this;
+    v.ctx = llama_init_from_model(v.model, cp);
+    if (!v.ctx) return fail("Could not create a context for the vision model.");
+    mtmd_context_params vp = mtmd_context_params_default();
+    vp.use_gpu = false;
+    vp.n_threads = th;
+    vp.print_timings = false;
+    vp.warmup = false;
+    vp.image_max_tokens = 1280;
+    v.mctx = mtmd_init_from_file(mmproj.c_str(), v.model, vp);
+    if (!v.mctx) return fail("Could not load the vision projector " + mmproj);
+    if (!mtmd_support_vision(v.mctx)) return fail(mmproj + " is not an image projector.");
+    const llama_vocab *vocab = llama_model_get_vocab(v.model);
+    v.smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(v.smpl, llama_sampler_init_top_k(50));
+    llama_sampler_chain_add(v.smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.1f, 0.0f, 0.0f));
+    llama_sampler_chain_add(v.smpl, llama_sampler_init_temp(0.1f));
+    llama_sampler_chain_add(v.smpl, llama_sampler_init_dist((uint32_t)std::time(nullptr)));
+    v.batch = llama_batch_ext_init(v.ctx);
+    const char *src = llama_model_chat_template(v.model, nullptr);
+    auto tok = [&](llama_token t) { return t == LLAMA_TOKEN_NULL ? std::string() : piece(vocab, t, true); };
+    std::string fmt = src ? "" : guess_format(model.substr(model.find_last_of('/') + 1));
+    v.chat.reset(new ChatTemplate(src ? src : "", "", tok(llama_vocab_bos(vocab)), tok(llama_vocab_eos(vocab)), fmt));
+    v.model_path = model;
+    v.proj_path = mmproj;
+  }
+  Impl &v = *impl_;
+  const llama_vocab *vocab = llama_model_get_vocab(v.model);
+  const std::string marker = "@@DAN_IMAGE@@";
+  Message m{Role::User, marker + prompt, 0, ""};
+  auto parts = v.chat->render("You are a helpful assistant.", {&m}, false, think);
+
+  mtmd_bitmap *bmp = mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data());
+  std::vector<std::string> texts;
+  std::vector<int> kinds;  // 0 template, 1 input, 2 image
+  std::string tail;
+  bool placed = false;
+  for (auto &p : parts) {
+    tail += p.text;
+    size_t at = placed ? std::string::npos : p.text.find(marker);
+    if (at == std::string::npos) {
+      texts.push_back(p.text), kinds.push_back(p.input ? 1 : 0);
+      continue;
+    }
+    placed = true;
+    texts.push_back(p.text.substr(0, at)), kinds.push_back(p.input ? 1 : 0);
+    texts.push_back(""), kinds.push_back(2);
+    texts.push_back(p.text.substr(at + marker.size())), kinds.push_back(p.input ? 1 : 0);
+  }
+  if (!placed) {
+    mtmd_bitmap_free(bmp);
+    error = "Could not place the image in the vision model's prompt.";
+    return false;
+  }
+  std::vector<mtmd_input_text> in(texts.size());
+  std::vector<mtmd_input_part> ps;
+  for (size_t i = 0; i < texts.size(); i++) {
+    if (kinds[i] == 2) {
+      ps.push_back({nullptr, bmp});
+      continue;
+    }
+    if (texts[i].empty()) continue;
+    in[i] = {texts[i].c_str(), texts[i].size(), false, kinds[i] == 0};
+    ps.push_back({&in[i], nullptr});
+  }
+  std::vector<const mtmd_input_part *> ptrs;
+  for (auto &p : ps) ptrs.push_back(&p);
+  llama_token bos = llama_vocab_bos(vocab);
+  bool add_bos = llama_vocab_get_add_bos(vocab) && bos != LLAMA_TOKEN_NULL && tail.rfind(piece(vocab, bos, true), 0) != 0;
+  mtmd_input_chunks *chunks = mtmd_input_chunks_init();
+  int rc = mtmd_tokenize_from_parts(v.mctx, chunks, ptrs.data(), ptrs.size(), add_bos);
+  mtmd_bitmap_free(bmp);
+  if (rc != 0) {
+    mtmd_input_chunks_free(chunks);
+    error = "Could not prepare the screenshot for the vision model.";
+    return false;
+  }
+  int n_ctx = (int)llama_n_ctx(v.ctx);
+  if ((int)mtmd_helper_get_n_tokens(chunks) > n_ctx - 256) {
+    mtmd_input_chunks_free(chunks);
+    error = "The screenshot is too large for the vision model.";
+    return false;
+  }
+  llama_memory_clear(llama_get_memory(v.ctx), true);
+  llama_sampler_reset(v.smpl);
+  llama_pos pos = 0;
+  size_t n = mtmd_input_chunks_size(chunks);
+  for (size_t i = 0; i < n && rc == 0; i++) {
+    if (cancel) break;
+    rc = mtmd_helper_eval_chunk_single(v.mctx, v.ctx, mtmd_input_chunks_get(chunks, i), pos, 0, 1024, i + 1 == n, &pos);
+  }
+  mtmd_input_chunks_free(chunks);
+  if (cancel) {
+    error = "Stopped.";
+    return false;
+  }
+  if (rc != 0) {
+    error = "The vision model failed to read the screenshot.";
+    return false;
+  }
+  if (tail.size() > 64) tail.erase(0, tail.size() - 64);
+  size_t open = tail.rfind("<think>");
+  if (open != std::string::npos && tail.find("</think>", open) == std::string::npos) answer = "<think>";
+  int limit = std::min(think ? 768 : 160, n_ctx - (int)pos - 1);
+  for (int i = 0; i < limit && !cancel; i++) {
+    llama_token t = llama_sampler_sample(v.smpl, v.ctx, -1);
+    if (llama_vocab_is_eog(vocab, t)) break;
+    std::string s = piece(vocab, t, false);
+    if (s.empty()) {
+      std::string sp = piece(vocab, t, true);
+      if (sp.find("think") != std::string::npos || sp.find("box") != std::string::npos) s = sp;
+    }
+    answer += s;
+    llama_batch_ext_clear(v.batch);
+    int idx = llama_batch_ext_add_token(v.batch, 0, t);
+    llama_batch_ext_set_pos(v.batch, idx, &pos);
+    llama_batch_ext_set_output_logits(v.batch, idx, true);
+    if (llama_process(v.ctx, LLAMA_PROCESS_TYPE_DECODE, v.batch) != 0) break;
+    pos++;
+  }
+  if (cancel) {
+    error = "Stopped.";
+    return false;
+  }
+  return true;
+}

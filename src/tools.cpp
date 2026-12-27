@@ -31,6 +31,7 @@ struct Tool {
   const char *name, *desc;
   const char *p1, *d1, *p2, *d2;
   const char *p3 = nullptr, *d3 = nullptr;
+  const char *p4 = nullptr, *d4 = nullptr;
 };
 
 const char *const kPath = "Path to the file. Relative paths are relative to the user's home directory; absolute paths start with /.";
@@ -71,6 +72,17 @@ const Tool kTaskTool = {"edit_task", "Change the prompt or schedule of one of th
 const Tool kModelTool = {"switch_model", "Switch the app to another installed model.", "model",
                          "The file name of the installed model to switch to.", nullptr, nullptr};
 
+const Tool kClickTool = {"click_screen", "Find something on the user's screen and click it with the mouse.", "target",
+                         "What to click, such as the Save button.", "button",
+                         "left, right or double. Leave out for a left click."};
+const Tool kVisionSwitchTool = {"switch_vision_model", "Switch the vision model used to look at the screen.", "model",
+                                "The file name of the installed vision model to switch to.", nullptr, nullptr};
+const Tool kVisionTypeTool = {"add_vision_type", "Add a new type of vision model that describes how to ask it for a point on screen.",
+                              "name", "A short name for the type.", "match",
+                              "Text found in the file names of models of this type.", "prompt",
+                              "The prompt sent with the screenshot. Use {target} where the thing to find goes.",
+                              "coordinates", "How the model gives coordinates: 1000 for 0-1000, 1 for 0-1, or pixels."};
+
 string q(const string &s) { return "\"" + s + "\""; }
 
 string schema(const Tool &t) {
@@ -78,9 +90,10 @@ string schema(const Tool &t) {
     return q(n) + ": {\"type\": \"string\"" + (d ? ", \"description\": " + q(d) : "") + "}";
   };
   string props = prop(t.p1, t.d1), req = q(t.p1);
-  bool optional = &t == &kTaskTool;
+  bool optional = &t == &kTaskTool || &t == &kClickTool || &t == &kVisionTypeTool;
   if (t.p2) props += ", " + prop(t.p2, t.d2);
   if (t.p3) props += ", " + prop(t.p3, t.d3);
+  if (t.p4) props += ", " + prop(t.p4, t.d4);
   if (t.p2 && !optional) req += ", " + q(t.p2);
   if (t.p3 && !optional) req += ", " + q(t.p3);
   return "{\"name\": " + q(t.name) + ", \"description\": " + q(t.desc) +
@@ -602,19 +615,21 @@ string file_write_summary(const Action &act, const string &path) {
   return write_summary(path, act.b, act.summary.rfind("Overwrite", 0) == 0, make);
 }
 
-string tools_json(int chat_tools) {
+static vector<string> tool_list(int chat_tools) {
   vector<string> v;
-  for (auto &t : kTools) v.push_back("{\"type\": \"function\", \"function\": " + schema(t) + "}");
-  if (chat_tools & kTaskToolOn) v.push_back("{\"type\": \"function\", \"function\": " + schema(kTaskTool) + "}");
-  if (chat_tools & kModelToolOn) v.push_back("{\"type\": \"function\", \"function\": " + schema(kModelTool) + "}");
-  return "[" + join(v, ", ") + "]";
+  auto add = [&](const Tool &t) { v.push_back("{\"type\": \"function\", \"function\": " + schema(t) + "}"); };
+  for (auto &t : kTools) add(t);
+  if (chat_tools & kTaskToolOn) add(kTaskTool);
+  if (chat_tools & kModelToolOn) add(kModelTool);
+  if (chat_tools & kClickToolOn) add(kClickTool);
+  if (chat_tools & kVisionToolOn) add(kVisionSwitchTool), add(kVisionTypeTool);
+  return v;
 }
 
+string tools_json(int chat_tools) { return "[" + join(tool_list(chat_tools), ", ") + "]"; }
+
 string with_tools(const string &system, int chat_tools) {
-  vector<string> wrapped;
-  for (auto &t : kTools) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(t) + "}");
-  if (chat_tools & kTaskToolOn) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(kTaskTool) + "}");
-  if (chat_tools & kModelToolOn) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(kModelTool) + "}");
+  vector<string> wrapped = tool_list(chat_tools);
   return system +
          "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
@@ -705,6 +720,7 @@ Action plan_action(const ToolCall &call) {
   };
   if (call.name == kEditTask) return fail("Tasks can only be edited from chat.");
   if (call.name == kSwitchModel) return fail("Models can only be switched from chat.");
+  if (chat_only(call.name)) return fail(call.name + " can only be used from chat.");
   const Tool *tool = nullptr;
   for (auto &t : kTools)
     if (call.name == t.name) tool = &t;
@@ -1057,6 +1073,7 @@ string run_action(const Action &act) {
   if (!act.error.empty()) return cap("Error: " + act.error);
   if (act.tool == kEditTask) return "Error: tasks can only be edited from chat.";
   if (act.tool == kSwitchModel) return "Error: models can only be switched from chat.";
+  if (chat_only(act.tool)) return "Error: " + act.tool + " can only be used from chat.";
   string h = home();
   if (h.empty()) return "Error: HOME is not set";
 

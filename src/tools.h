@@ -22,8 +22,13 @@ struct Action {
 // Chat-only tools that propose a change to an existing task or to the model in use.
 inline constexpr const char *kEditTask = "edit_task";
 inline constexpr const char *kSwitchModel = "switch_model";
-enum ChatTool { kTaskToolOn = 1, kModelToolOn = 2 };
-inline bool chat_only(const std::string &tool) { return tool == kEditTask || tool == kSwitchModel; }
+inline constexpr const char *kClick = "click_screen";
+inline constexpr const char *kSwitchVision = "switch_vision_model";
+inline constexpr const char *kAddVisionType = "add_vision_type";
+enum ChatTool { kTaskToolOn = 1, kModelToolOn = 2, kClickToolOn = 4, kVisionToolOn = 8 };
+inline bool chat_only(const std::string &tool) {
+  return tool == kEditTask || tool == kSwitchModel || tool == kClick || tool == kSwitchVision || tool == kAddVisionType;
+}
 // Tool definitions as an OpenAI-style JSON array. `chat_tools` adds ChatTool flags.
 std::string tools_json(int chat_tools = 0);
 // Wraps the system prompt with the tool definitions for templates without tool support.

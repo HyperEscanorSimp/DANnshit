@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <cstdio>
+#include <map>
 
 using json = common_json;
 
@@ -91,8 +92,12 @@ json message(const Tmpl &t, const char *role, const std::string &content) {
 struct ChatTemplate::Impl {
   std::unique_ptr<Tmpl> base, tool;
   std::string src, bos, eos;
-  json tools = json::parse(tools_json());
-  json chat_tools[4] = {tools, json::parse(tools_json(1)), json::parse(tools_json(2)), json::parse(tools_json(3))};
+  std::map<int, json> chat_tools;
+  const json &tools_for(int flags) {
+    auto it = chat_tools.find(flags);
+    if (it == chat_tools.end()) it = chat_tools.emplace(flags, json::parse(tools_json(flags))).first;
+    return it->second;
+  }
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -202,7 +207,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     inp["messages"] = msgs;
     inp["add_generation_prompt"] = true;
     inp["enable_thinking"] = think;
-    if (structured) inp["tools"] = impl_->chat_tools[chat_tools & 3];
+    if (structured) inp["tools"] = impl_->tools_for(chat_tools);
 
     jinja::context ctx(t->src);
     jinja::global_from_json(ctx, inp, true);

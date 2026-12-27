@@ -77,7 +77,9 @@ std::vector<std::string> list_models(const std::string &data_dir) {
     std::vector<std::string> found;
     for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
       std::string p = it->path().string();
-      if (lower(it->path().extension().string()) == ".gguf" && file_exists(p)) found.push_back(real_path(p));
+      if (lower(it->path().extension().string()) == ".gguf" && file_exists(p) &&
+          lower(it->path().filename().string()).find("mmproj") == std::string::npos)
+        found.push_back(real_path(p));
     }
     std::sort(found.begin(), found.end());
     for (auto &f : found)

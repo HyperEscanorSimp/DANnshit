@@ -1,3 +1,4 @@
+#include "vision.h"
 #include "chat.h"
 #include "models.h"
 #include "tasks.h"
@@ -301,6 +302,52 @@ static void test_edit_tool(const std::string &dir) {
   CHECK(c.name == kEditTask && c.args["task"] == "1");
 }
 
+static void test_vision(const std::string &dir) {
+  Vision v;
+  v.load(dir, dir);
+  v.model = "/m/LFM3-VL-2B-QAD-Q4_0.gguf";
+  CHECK(v.current_type().name == "lfm3-vl");
+  v.model = "/m/other.gguf";
+  CHECK(v.current_type().name == "generic");
+  VisionType t;
+  t.name = "My VL";
+  t.match = "myvl";
+  t.prompt = "Point at {target}.";
+  t.coords = "0-1";
+  CHECK(v.check_type(t).empty() && t.name == "my-vl" && t.coords == "1");
+  v.add_type(t);
+  v.save();
+  Vision w;
+  w.load(dir, dir);
+  w.model = "/m/MyVL-7B.gguf";
+  CHECK(w.current_type().name == "my-vl");
+  VisionType bad;
+  bad.name = "generic";
+  bad.prompt = "x";
+  CHECK(!w.check_type(bad).empty());
+  bad.name = "z";
+  bad.coords = "degrees";
+  CHECK(!w.check_type(bad).empty());
+  CHECK(w.remove_type("my-vl") && !w.remove_type("generic"));
+  std::remove((dir + "/vision.json").c_str());
+
+  VisionType b = *v.find_type("lfm3-vl");
+  double x, y;
+  CHECK(parse_point("[400, 600, 600, 800]", b, 100, 100, x, y) && std::abs(x - 0.5) < 1e-6 && std::abs(y - 0.7) < 1e-6);
+  CHECK(parse_point("<think>[1,2]</think>(250, 500)", b, 100, 100, x, y) && std::abs(x - 0.25) < 1e-6);
+  CHECK(!parse_point("I cannot see it.", b, 100, 100, x, y));
+  CHECK(!parse_point("[2000, 10]", b, 100, 100, x, y));
+  VisionType px = *v.find_type("qwen2.5-vl");
+  CHECK(parse_point("{\"bbox_2d\": [100, 50, 300, 150]}", px, 400, 200, x, y) && std::abs(x - 0.5) < 1e-6);
+  Image img;
+  img.w = 200, img.h = 100;
+  img.rgb.assign(200 * 100 * 3, 80);
+  Image s = shrink(img, 100);
+  CHECK(s.w == 100 && s.h == 50 && s.rgb[0] == 80);
+  CHECK(asks_click("Click the Save button") && !asks_click("hello"));
+  CHECK(asks_vision("add a new vision model type") && !asks_vision("switch to qwen"));
+}
+
 int main() {
   char tmpl[] = "/tmp/matrixchat-tasks-XXXXXX";
   std::string dir = mkdtemp(tmpl);
@@ -415,6 +462,7 @@ int main() {
   test_done_actions();
   test_edit_tool(dir);
   test_update(dir);
+  test_vision(dir);
   {
     std::string d = dir + "/matrixchat.desktop";
     std::ofstream(d) << "[Desktop Entry]\nName=MatrixChat\nExec=\"matrixchat\"\n";

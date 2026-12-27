@@ -17,6 +17,8 @@ set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
 set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
@@ -34,6 +36,8 @@ find_package(X11 REQUIRED)
 find_package(Freetype REQUIRED)
 find_package(Threads REQUIRED)
 
+target_compile_options(mtmd PRIVATE -Os -w -ffunction-sections -fdata-sections)
+
 # llama.cpp's Jinja engine renders each model's own chat template.
 set(LLAMA_COMMON "${LLAMA_DIR}/common")
 add_library(jinja STATIC
@@ -45,12 +49,12 @@ target_include_directories(jinja SYSTEM PUBLIC ${LLAMA_COMMON})
 target_compile_options(jinja PRIVATE -Os -w -ffunction-sections -fdata-sections)
 target_link_libraries(jinja PUBLIC llama vendor::nlohmann)
 
-set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp)
+set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp src/vision.cpp src/vision_engine.cpp src/screen.cpp)
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
 target_link_options(matrixchat PRIVATE -Wl,--gc-sections -s)
-target_link_libraries(matrixchat PRIVATE jinja llama X11::X11 Freetype::Freetype Threads::Threads)
+target_link_libraries(matrixchat PRIVATE jinja mtmd llama X11::X11 Freetype::Freetype Threads::Threads ${CMAKE_DL_LIBS})
 set_target_properties(matrixchat PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 add_executable(test_tools EXCLUDE_FROM_ALL tests/test_tools.cpp src/tools.cpp src/store.cpp src/permissions.cpp src/remote.cpp)
@@ -58,7 +62,7 @@ set_target_properties(test_tools PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRE
 target_include_directories(test_tools PRIVATE src)
 
 add_executable(test_tasks EXCLUDE_FROM_ALL tests/test_tasks.cpp src/tasks.cpp src/models.cpp src/chat.cpp
-               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp src/remote.cpp)
+               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp src/vision.cpp)
 set_target_properties(test_tasks PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(test_tasks PRIVATE src)
 target_link_libraries(test_tasks PRIVATE jinja Threads::Threads)

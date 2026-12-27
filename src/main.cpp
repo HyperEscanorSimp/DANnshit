@@ -3,6 +3,7 @@
 #include "json.h"
 #include "permissions.h"
 #include "remote.h"
+#include "vision_engine.h"
 #include "store.h"
 #include "tasks.h"
 #include "todo.h"
@@ -11,6 +12,7 @@
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include "screen.h"
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <ft2build.h>
@@ -659,7 +661,8 @@ struct App {
     }
     if (chat_only(call.name)) {
       task_log += call.name == kEditTask ? "Action failed (edit_task): background tasks cannot edit tasks.\n"
-                                         : "Action failed (switch_model): background tasks cannot switch models.\n";
+                  : call.name == kSwitchModel ? "Action failed (switch_model): background tasks cannot switch models.\n"
+                                              : "Action failed (" + call.name + "): background tasks cannot use this.\n";
       task_failed = true;
       return end_task();
     }
@@ -955,6 +958,7 @@ struct App {
   bool busy() const { return active >= 0 || confirming || working; }
 
   bool task_tool_on = false, model_tool_on = false;
+  int extra_tools = 0;  // other ChatTool flags for the current reply
 
   Action plan_switch(const ToolCall &call) {
     Action act;
@@ -985,6 +989,9 @@ struct App {
   Action plan_chat(const ToolCall &call) {
     if (call.name == kEditTask) return tasks.plan_edit(call);
     if (call.name == kSwitchModel) return plan_switch(call);
+    if (call.name == kClick) return plan_click(call);
+    if (call.name == kSwitchVision) return plan_vision_switch(call);
+    if (call.name == kAddVisionType) return plan_vision_type(call);
     return plan_action(call);
   }
 
@@ -1004,6 +1011,7 @@ struct App {
     if (pausing) return park_chat();
     stopped = false;
     task_tool_on = model_tool_on = false;
+    extra_tools = 0;
     std::vector<Message> history = chat_ctx;
     if (store.cfg.tools) {
       int last = -1, prev = -1;
@@ -1017,7 +1025,8 @@ struct App {
           std::string err;
           follow_up = find_model(list, ask, err) >= 0 || asks_model_switch("switch to " + ask, list);
         }
-        if (follow_up || asks_model_switch(ask, list)) {
+        extra_tools = offer_extra_tools(history[last].text);
+        if (!(extra_tools & kVisionToolOn) && (follow_up || asks_model_switch(ask, list))) {
           model_tool_on = true;
           std::string o = "\n\n[Installed models:\n";
           for (size_t i = 0; i < list.size() && i < 30; i++)
@@ -1045,7 +1054,7 @@ struct App {
       }
     }
     llm->generate(system_prompt(), history, store.cfg.tools, 0,
-                  (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0));
+                  (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools);
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
     dirty = true;
@@ -1084,7 +1093,11 @@ struct App {
       if (call.name == kEditTask && !task_tool_on) pending.error = "Tasks can only be edited when you ask about them in chat.";
       if (call.name == kSwitchModel && !model_tool_on)
         pending.error = "Models can only be switched when you ask for it in chat.";
+      if (call.name == kClick && !(extra_tools & kClickToolOn)) pending.error = "Clicks can only be made when you ask for one in chat.";
+      if ((call.name == kSwitchVision || call.name == kAddVisionType) && !(extra_tools & kVisionToolOn))
+        pending.error = "Vision models can only be changed when you ask about them in chat.";
       if (!pending.error.empty()) return action_done("Error: " + pending.error);
+      if (call.name == kClick) return find_target(false);
       // These changes always need confirmation.
       confirm_id++;
       confirming = true;
@@ -1113,6 +1126,343 @@ struct App {
     confirming = true;
     panel_off = 0;
     confirm_at = time_s;
+  }
+
+  // ---------- Vision and mouse control ----------
+
+  Vision vision;
+  VisionEngine eye;
+  VisionType new_type;
+  bool looking = false, click_direct = false;
+  int click_x = 0, click_y = 0;
+  std::string click_target;
+  Window marker = 0;
+  std::vector<std::pair<std::string, std::string>> vision_dl;  // url and destination still to fetch
+  std::string vision_dl_model, vision_dl_proj;
+
+  static std::string arg_of(const ToolCall &call, const char *k) {
+    auto it = call.args.find(k);
+    return it == call.args.end() ? "" : trim(it->second);
+  }
+
+  bool vision_ready() {
+    if (!vision.model.empty() && file_exists(vision.model) && file_exists(vision.mmproj)) return true;
+    auto list = vision.list();
+    if (list.empty()) return false;
+    use_vision(list[0].path, list[0].mmproj);
+    return true;
+  }
+
+  void use_vision(const std::string &model, const std::string &proj) {
+    if (model != vision.model || proj != vision.mmproj) eye.unload();
+    vision.model = real_path(model);
+    vision.mmproj = real_path(proj);
+    vision.save();
+  }
+
+  int offer_extra_tools(std::string &text) {
+    std::string ask = text;
+    int flags = 0;
+    if (asks_vision(ask)) {
+      flags |= kVisionToolOn;
+      std::string o = "\n\n[Installed vision models:\n";
+      auto list = vision.list();
+      for (size_t i = 0; i < list.size() && i < 20; i++)
+        o += std::to_string(i + 1) + ". " + base_name(list[i].path) + (list[i].path == vision.model ? " (in use)" : "") + "\n";
+      if (list.empty()) o += "none\n";
+      o += "Vision model types:";
+      for (auto &t : vision.types) o += " " + t.name;
+      text += o + "\nTo switch vision models call switch_vision_model. To add a new vision model type call add_vision_type.]";
+    } else if (asks_click(ask)) {
+      flags |= kClickToolOn;
+      text += "\n\n[If the user asks to click something on the screen, call click_screen with what to click.]";
+    }
+    return flags;
+  }
+
+  Action plan_click(const ToolCall &call, bool direct = false) {
+    Action act;
+    act.tool = kClick;
+    act.a = arg_of(call, "target");
+    std::string b = lower(arg_of(call, "button"));
+    std::string ask = lower(last_ask(chat_ctx));
+    if (!direct && (b.empty() || b == "left")) {
+      if (ask.find("double") != std::string::npos && ask.find(lower(act.a)) != std::string::npos) b = "double";
+      else if (ask.find("right click") != std::string::npos || ask.find("right-click") != std::string::npos) b = "right";
+    }
+    act.b = b.find("double") != std::string::npos ? "double" : b.find("right") != std::string::npos ? "right" : "left";
+    if (act.a.empty() || act.a.size() > 200) act.error = "Say what to click in a few words.";
+    else if (!vision_ready()) act.error = "No vision model is installed. Type /vision download to get LFM3-VL-2B.";
+    act.summary = "Click " + act.a;
+    return act;
+  }
+
+  Action plan_vision_switch(const ToolCall &call) {
+    Action act;
+    act.tool = kSwitchVision;
+    auto list = vision.list();
+    std::vector<std::string> paths;
+    for (auto &m : list) paths.push_back(m.path);
+    if (paths.empty()) {
+      act.error = "No vision models are installed. Type /vision download to get one.";
+      return act;
+    }
+    std::string err;
+    int i = find_model(paths, arg_of(call, "model"), err);
+    int named = mentioned_model(paths, last_ask(chat_ctx), vision.model);
+    if (named >= 0) i = named;
+    if (i < 0) act.error = err;
+    else if (paths[i] == vision.model) act.error = "Already using " + base_name(vision.model) + ".";
+    else {
+      act.a = list[i].path;
+      act.b = list[i].mmproj;
+      act.summary = "Switch vision models.\n\nCurrent: " + (vision.model.empty() ? "none" : base_name(vision.model)) +
+                    "\nNew: " + base_name(act.a) + "  (" + file_size(act.a) + ")";
+    }
+    return act;
+  }
+
+  Action plan_vision_type(const ToolCall &call) {
+    Action act;
+    act.tool = kAddVisionType;
+    VisionType t;
+    t.name = arg_of(call, "name");
+    t.match = arg_of(call, "match");
+    t.prompt = arg_of(call, "prompt");
+    t.coords = arg_of(call, "coordinates");
+    std::string c = lower(t.coords);
+    if (c.find("1000") != std::string::npos) t.coords = "1000";
+    else if (c.find("pixel") != std::string::npos) t.coords = "pixels";
+    else if (c.find("0-1") != std::string::npos || c.find("0 to 1") != std::string::npos || c.find("normal") != std::string::npos) t.coords = "1";
+    if (t.prompt.size() < 24 || t.prompt.find(' ') == std::string::npos) {
+      t.prompt = "Find {target} in this screenshot. Answer only with its bounding box as [x1, y1, x2, y2]" +
+                 std::string(t.coords == "pixels" ? " in pixels of this {width}x{height} image."
+                             : t.coords == "1"    ? ", using coordinates from 0 to 1."
+                                                  : ", using coordinates from 0 to 1000.");
+    }
+    act.error = vision.check_type(t);
+    if (!act.error.empty()) return act;
+    new_type = t;
+    act.a = t.name;
+    act.summary = std::string(vision.find_type(t.name) ? "Replace" : "Add") + " the vision model type " + t.name +
+                  ".\n\nUsed for files named like: " + t.match + "\nCoordinates: " +
+                  (t.coords == "pixels" ? "pixels" : "0 to " + t.coords) + "\nPrompt: " + t.prompt;
+    return act;
+  }
+
+  void hide_window() {
+    was_full = maximized && wm_max;
+    XUnmapWindow(dpy, win);
+    XSync(dpy, False);
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  }
+  bool was_full = false;
+
+  void show_window() {
+    XMapRaised(dpy, win);
+    XSync(dpy, False);
+    if (was_full) {
+      XEvent e{};
+      e.xclient.type = ClientMessage;
+      e.xclient.window = win;
+      e.xclient.message_type = wm_state;
+      e.xclient.format = 32;
+      e.xclient.data.l[0] = 1;
+      e.xclient.data.l[1] = fullscreen;
+      e.xclient.data.l[3] = 1;
+      XSendEvent(dpy, DefaultRootWindow(dpy), False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+      XFlush(dpy);
+    }
+  }
+
+  void show_marker(int x, int y) {
+    hide_marker();
+    XSetWindowAttributes wa{};
+    wa.override_redirect = True;
+    wa.background_pixel = 0x33ff66;
+    const int n = 22;
+    marker = XCreateWindow(dpy, DefaultRootWindow(dpy), x - n / 2, y - n / 2, n, n, 0, CopyFromParent, InputOutput,
+                           CopyFromParent, CWOverrideRedirect | CWBackPixel, &wa);
+    XMapRaised(dpy, marker);
+    XSync(dpy, False);
+    GC g = XCreateGC(dpy, marker, 0, nullptr);
+    XSetForeground(dpy, g, 0);
+    XFillRectangle(dpy, marker, g, 4, 4, n - 8, n - 8);
+    XSetForeground(dpy, g, 0xff3355);
+    XFillRectangle(dpy, marker, g, n / 2 - 2, n / 2 - 2, 4, 4);
+    XFreeGC(dpy, g);
+    XFlush(dpy);
+  }
+
+  void hide_marker() {
+    if (!marker) return;
+    XDestroyWindow(dpy, marker);
+    XFlush(dpy);
+    marker = 0;
+  }
+
+  void find_target(bool direct) {
+    click_direct = direct;
+    click_target = pending.a;
+    Image shot;
+    hide_window();
+    bool ok = capture_screen(dpy, shot);
+    show_window();
+    if (!ok) return click_failed("Could not capture the screen.");
+    int sw = shot.w, sh = shot.h;
+    VisionType t = vision.current_type();
+    std::string model = vision.model, proj = vision.mmproj, target = click_target;
+    int threads = store.cfg.threads;
+    looking = working = true;
+    worker_done = false;
+    eye.cancel = false;
+    worker = std::thread([this, shot = std::move(shot), sw, sh, t, model, proj, target, threads]() mutable {
+      Image img = shrink(shot, 1024);
+      shot = Image();
+      std::string answer, err;
+      double x = 0, y = 0;
+      if (!eye.ask(model, proj, img, vision_prompt(t, target, img.w, img.h), t.think, threads, answer, err)) {
+        worker_result = err;
+      } else if (!parse_point(answer, t, img.w, img.h, x, y)) {
+        worker_result = "Could not find " + target + " on the screen.";
+      } else {
+        click_x = std::clamp((int)(x * sw), 0, sw - 1);
+        click_y = std::clamp((int)(y * sh), 0, sh - 1);
+        worker_result.clear();
+      }
+      worker_done = true;
+    });
+  }
+
+  void click_failed(const std::string &why) {
+    bool direct = click_direct;
+    click_direct = false;
+    if (direct) notice(why);
+    else action_done("Error: " + why);
+  }
+
+  void target_found() {
+    if (!worker_result.empty()) return click_failed(worker_result);
+    std::string how = pending.b == "double" ? "Double-click" : pending.b == "right" ? "Right-click" : "Click";
+    pending.summary = how + " " + click_target + " at (" + std::to_string(click_x) + ", " + std::to_string(click_y) +
+                      ").\n\nThe green marker on screen shows the spot.";
+    confirm_id++;
+    confirming = true;
+    panel_off = 0;
+    confirm_at = time_s;
+    show_marker(click_x, click_y);
+  }
+
+  std::string do_click() {
+    hide_window();
+    std::string err = xtest_click(dpy, click_x, click_y, pending.b == "right" ? 3 : 1, pending.b == "double" ? 2 : 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    show_window();
+    if (!err.empty()) return err;
+    return "Clicked " + click_target + " at (" + std::to_string(click_x) + ", " + std::to_string(click_y) + ").";
+  }
+
+  void download_vision(const std::string &model_url, const std::string &proj_url, const std::string &folder) {
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    std::string mn = url_model_name(model_url), pn = url_model_name(proj_url);
+    if (mn.empty() || pn.empty() || mn == pn) return notice("Give two https:// links that end in .gguf.");
+    std::string d = vision.dir() + "/" + folder;
+    std::error_code ec;
+    std::filesystem::create_directories(d, ec);
+    vision_dl_model = d + "/" + mn;
+    vision_dl_proj = d + "/" + pn;
+    vision_dl.clear();
+    if (!file_exists(vision_dl_model)) vision_dl.push_back({model_url, vision_dl_model});
+    if (!file_exists(vision_dl_proj)) vision_dl.push_back({proj_url, vision_dl_proj});
+    if (vision_dl.empty()) {
+      use_vision(vision_dl_model, vision_dl_proj);
+      return notice("Using the vision model " + mn + ".");
+    }
+    dl.start(vision_dl[0].first, vision_dl[0].second);
+    notice("Downloading " + base_name(vision_dl[0].second) + "...");
+  }
+
+  void vision_downloaded(const std::string &path, const std::string &err) {
+    vision_dl.erase(vision_dl.begin());
+    if (path.empty()) {
+      vision_dl.clear();
+      return notice(err);
+    }
+    if (!vision_dl.empty()) {
+      dl.start(vision_dl[0].first, vision_dl[0].second);
+      return notice("Downloading " + base_name(vision_dl[0].second) + "...");
+    }
+    use_vision(vision_dl_model, vision_dl_proj);
+    notice("Downloaded and now using the vision model " + base_name(vision_dl_model) + ".");
+  }
+
+  void vision_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp));
+    std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    auto list = vision.list();
+    if (arg.empty()) {
+      std::string o = list.empty() ? "No vision models installed." : "Vision models:";
+      for (size_t i = 0; i < list.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i].path) + "  " + file_size(list[i].path) +
+             (list[i].path == vision.model ? "  (in use)" : "");
+      if (!vision.model.empty()) o += "\nType: " + vision.current_type().name;
+      return notice(o + "\n/vision <n> switches, /vision <model.gguf> <mmproj.gguf> adds files, /vision download gets "
+                        "LFM3-VL-2B, /vision types lists types, /vision off unloads it.");
+    }
+    if (sub == "download") {
+      if (rest.empty()) return download_vision(kVisionModelUrl, kVisionProjUrl, "LFM3-VL-2B");
+      size_t k = rest.find(' ');
+      if (k == std::string::npos) return notice("Usage: /vision download <model url> <mmproj url>");
+      std::string m = rest.substr(0, k), p = trim(rest.substr(k + 1));
+      std::string folder = url_model_name(m);
+      if (folder.empty()) return notice("Give https:// links that end in .gguf.");
+      return download_vision(m, p, folder.substr(0, folder.size() - 5));
+    }
+    if (sub == "off") {
+      eye.unload();
+      return notice("Unloaded the vision model. It loads again on the next click.");
+    }
+    if (sub == "types") {
+      std::string o = "Vision model types:";
+      for (auto &t : vision.types)
+        o += "\n- " + t.name + (t.custom ? " (custom)" : "") + "  coordinates " +
+             (t.coords == "pixels" ? "in pixels" : "0-" + t.coords) + (t.match.empty() ? "" : "  files like " + t.match);
+      return notice(o + "\n/vision type <name|auto> picks one. Ask in chat to add a new type.");
+    }
+    if (sub == "type") {
+      std::string n = lower(rest);
+      if (n == "auto" || n.empty()) vision.type.clear();
+      else if (vision.find_type(n)) vision.type = n;
+      else return notice("No vision model type named " + rest + ".");
+      vision.save();
+      return notice("Vision model type: " + vision.current_type().name + (vision.type.empty() ? " (auto)" : ""));
+    }
+    if (sub == "remove-type") {
+      if (!vision.remove_type(rest)) return notice("No custom vision model type named " + rest + ".");
+      vision.save();
+      return notice("Removed the vision model type " + rest + ".");
+    }
+    int i = index_arg(arg, list.size());
+    if (i >= 0) {
+      use_vision(list[i].path, list[i].mmproj);
+      return notice("Using the vision model " + base_name(vision.model) + ".");
+    }
+    std::string m = expand_path(arg.substr(0, sp)), p = expand_path(rest);
+    if (rest.empty()) {
+      std::vector<std::string> paths;
+      for (auto &v : list) paths.push_back(v.path);
+      std::string err;
+      int k = find_model(paths, arg, err);
+      if (k >= 0) {
+        use_vision(list[k].path, list[k].mmproj);
+        return notice("Using the vision model " + base_name(vision.model) + ".");
+      }
+      return notice("Usage: /vision <n> or /vision <model.gguf> <mmproj.gguf>");
+    }
+    if (!is_gguf(m) || !is_gguf(p)) return notice("Both files must be GGUF files.");
+    use_vision(m, p);
+    notice("Using the vision model " + base_name(vision.model) + ".");
   }
 
   // ---------- Remote access ----------
@@ -1167,7 +1517,8 @@ struct App {
   }
 
   bool remote_confirming() const {
-    return confirming && chat_remote && !review_task && delete_target.empty() && !saving && !task_id;
+    // A click's target is only visible on the desktop.
+    return confirming && chat_remote && !click_direct && pending.tool != kClick && !review_task && delete_target.empty() && !saving && !task_id;
   }
 
   HttpReply remote_handle(const HttpRequest &q) {
@@ -1350,6 +1701,18 @@ struct App {
     if (!confirming) return;
     if (yes && !from_remote && time_s - confirm_at < 0.4f) return;  // ignore keys already being pressed
     confirming = false;
+    hide_marker();
+    if (pending.tool == kClick && !review_task && delete_target.empty()) {
+      bool direct = click_direct;
+      click_direct = false;
+      if (!yes) {
+        if (direct) return notice("Click cancelled.");
+        return finish_action("The user declined this click: " + brief(pending.summary), false);
+      }
+      std::string res = do_click();
+      if (direct) return notice(res);
+      return action_done(res);
+    }
     if (review_task) {
       int id = review_task;
       review_task = 0;
@@ -1388,6 +1751,19 @@ struct App {
         finish_action("The user declined this action: " + brief(pending.summary), false);
       }
       return;
+    }
+    if (pending.tool == kSwitchVision) {
+      if (!is_gguf(pending.a) || !is_gguf(pending.b)) return action_done("Error: that vision model is no longer installed.");
+      use_vision(pending.a, pending.b);
+      return action_done("Now using the vision model " + base_name(pending.a) + ".");
+    }
+    if (pending.tool == kAddVisionType) {
+      VisionType t = new_type;
+      std::string err = vision.check_type(t);
+      if (!err.empty()) return action_done("Error: " + err);
+      vision.add_type(t);
+      vision.save();
+      return action_done("Added the vision model type " + t.name + ".");
     }
     if (pending.tool == kSwitchModel) {
       auto list = known_models();
@@ -1843,7 +2219,9 @@ struct App {
 
     if (dl.active() && dl.finished() && !busy() && !task_id && llm->state() != LlmState::Loading) {
       std::string err, path = dl.finish(err);
-      if (path.empty()) notice(err);
+      if (!vision_dl.empty()) {
+        vision_downloaded(path, err);
+      } else if (path.empty()) notice(err);
       else {
         notice("Downloaded " + base_name(path) + ".");
         switch_model(path);
@@ -1869,7 +2247,10 @@ struct App {
     if (working && worker_done) {
       worker.join();
       working = false;
-      if (task_id) {
+      if (looking) {
+        looking = false;
+        target_found();
+      } else if (task_id) {
         task_result(worker_result);
       } else if (reviewed) {
         std::string r = worker_result.empty() ? "Done." : worker_result;
@@ -2330,7 +2711,7 @@ struct App {
       case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
-    if (working) status = "running action...";
+    if (working) status = looking ? "looking at the screen...  (Esc to stop)" : "running action...";
     if (active >= 0) {
       std::string p = action_progress(msgs[active].text);
       if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
@@ -2425,6 +2806,9 @@ struct App {
     cv.text(small, review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
                    : !delete_target.empty() ? "Delete this model?"
                    : pending.tool == kSwitchModel ? "Switch to this model?"
+                   : pending.tool == kClick ? "Click here?"
+                   : pending.tool == kSwitchVision ? "Switch to this vision model?"
+                   : pending.tool == kAddVisionType ? "Add this vision model type?"
                    : pending.tool == kEditTask ? (panel_max ? "Change this task? (scroll to read all)" : "Change this task?")
                    : panel_max            ? "Allow this action? (scroll to read all)"
                                           : "Allow this action on your PC?",
@@ -2442,7 +2826,7 @@ struct App {
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
-    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel ? "[Y] Switch" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
     cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
     cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
@@ -2903,6 +3287,8 @@ struct App {
           "/retry             send your last message again\n"
           "/update [rollback] install the latest version of this app\n"
           "/queue [clear]     show or clear queued messages and tasks\n"
+          "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
+          "/vision [n|path]   list or switch vision models\n"
           "/remote local|tailscale|off  browser access from another machine\n"
           "/remote key <key>  set your own remote access key\n"
           "/remote history    list recent remote sign-ins\n"
@@ -3031,6 +3417,16 @@ struct App {
       permission_command(arg);
     } else if (cmd == "/now") {
       notice("Usage: /now <message or command> runs it ahead of the current work.");
+    } else if (cmd == "/vision") {
+      vision_command(arg);
+    } else if (cmd == "/click" || cmd == "/rightclick" || cmd == "/doubleclick") {
+      if (arg.empty()) notice("Usage: " + cmd + " <what to click>");
+      else if (!store.cfg.tools) notice("PC actions are off. /tools on turns them on.");
+      else {
+        pending = plan_click({kClick, {{"target", arg}, {"button", cmd == "/rightclick" ? "right" : cmd == "/doubleclick" ? "double" : "left"}}}, true);
+        if (!pending.error.empty()) notice(pending.error);
+        else find_target(true);
+      }
     } else if (cmd == "/remote") {
       remote_command(arg);
     } else if (cmd == "/queue") {
@@ -3241,9 +3637,9 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/clear", "/copy", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/now", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/save", "/task", "/tasks", "/template",
-        "/tools", "/update"};
+        "/backups", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/now", "/permissions",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/task", "/tasks", "/template",
+        "/tools", "/update", "/vision"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
@@ -3251,6 +3647,7 @@ struct App {
         {"/tools", {"off", "on"}},
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
+        {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
         {"/memory", {"clear"}},
@@ -3411,6 +3808,7 @@ struct App {
         case XK_c:
           if (has_sel()) copy_text(selected_text());
           else if (active >= 0) stop_reply();
+          else if (looking) eye.cancel = true;
           else if (!input.empty()) copy_text(input);
           else copy_reply("");
           return;
@@ -3455,6 +3853,7 @@ struct App {
       case XK_Escape:
         if (has_sel()) clear_sel();
         else if (active >= 0) stop_reply();
+        else if (looking) eye.cancel = true;
         else if (task_id) abort_task();
         else if (dl.active()) dl.cancel();
         return;
@@ -3555,6 +3954,7 @@ struct App {
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
     remote.load(store.config_dir, store.data_dir);
+    vision.load(store.config_dir, store.data_dir);
     msgs = store.load_history();
     for (auto &m : msgs) {
       refresh_view(m, false);
@@ -3664,6 +4064,12 @@ struct App {
       for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
       poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, frame_ms() - spent));
     }
+    if (working && looking) {
+      eye.cancel = true;
+      worker.join();
+      working = looking = false;
+    }
+    hide_marker();
     if (working) {
       worker.join();
       std::string r = worker_result.empty() ? "Done." : worker_result;

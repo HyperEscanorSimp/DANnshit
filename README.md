@@ -168,6 +168,19 @@ Download progress appears above the input box, and Esc cancels a download. Model
 
 Each model uses the chat template stored in its GGUF file. Older models without one get a format guessed from the file name. To choose a format yourself, use `/template alpaca`, `/template vicuna`, `/template chatml`, `/template llama2`, `/template mistral` or `/template zephyr`. `/template auto` goes back to the default.
 
+## Mouse control
+
+DAN can find something on your screen and click it. This uses a separate vision model, which is not installed by default.
+
+- `/vision download` downloads LFM3-VL-2B (QAD-Q4_0 with its Q8_0 projector, about 1.3 GB). `/vision download <model url> <mmproj url>` downloads another pair.
+- `/click the Save button` hides DAN's window, captures the screen, finds the target, and marks the spot. DAN clicks only after you confirm. `/rightclick` and `/doubleclick` work the same way. You can also ask in chat, such as "click the Save button."
+- `/vision` lists vision models and `/vision 2` switches to one. `/vision <model.gguf> <mmproj.gguf>` uses files you already have. You can also ask in chat, such as "switch the vision model to Qwen."
+- `/vision types` lists the vision model types, which describe how a family of models is asked for a point and how it answers. `/vision type <name>` picks one and `/vision type auto` chooses by file name.
+- To add a new type, describe it in chat, such as "add a new vision model type called ui-tars for files named ui-tars that returns coordinates from 0 to 1000." DAN shows the type and saves it after you confirm. `/vision remove-type <name>` deletes a custom type.
+- `/vision off` unloads the vision model to free memory.
+
+Vision models are stored in `~/.local/share/matrixchat/vision/`. Background tasks cannot click or change vision models. A click requested remotely must be confirmed on the desktop.
+
 ## Remote access
 
 Remote access lets you chat with DAN from a browser on another machine. It is off by default, and the desktop app must be running.
