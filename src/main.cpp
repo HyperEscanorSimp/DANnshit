@@ -4,6 +4,7 @@
 #include "desktop.h"
 #include "workflows.h"
 #include "gpu.h"
+#include "skills.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -1222,6 +1223,7 @@ struct App {
     extra_tools = 0;
     std::vector<Message> history = chat_ctx;
     chat_merge = merge;
+    std::string skill_text = job || chat_remote ? "" : skill_for(history);
     bool plain = plain_mode();
     bool use_tools = store.cfg.tools && !merge && !plain;
     if (use_tools) {
@@ -1265,6 +1267,12 @@ struct App {
       }
     }
     chat_tainted = fold_untrusted(history);
+    if (!skill_text.empty())
+      for (size_t i = history.size(); i-- > 0;)
+        if (history[i].role == Role::User) {
+          history[i].text += skill_text;
+          break;
+        }
     if (merge && chat_tainted && !history.empty() && history.back().role == Role::User)
       history.back().text += "\nReply in plain text. Do not call any tools.";
     if (plain) {
@@ -2665,6 +2673,110 @@ struct App {
     std::string d = gpu_device();
     notice("GPU backend: " + b + ". Device: " + (d.empty() ? "none found" : d) + ". Acceleration is " + (gpu_on() && !d.empty() ? "on" : "off") +
            ".\n/gpu on|off, /gpu <layers>, /gpu remove.");
+  }
+
+  // ---------- Skills ----------
+
+  Skills skills;
+  std::string skill_pick;  // "" picks by relevance, "-" uses none, otherwise a skill name
+  int skill_chat = -1;
+  std::string skill_shown;
+
+  std::string picked_skill() const { return skill_chat == store.chat ? skill_pick : ""; }
+
+  void pick_skill(const std::string &name) {
+    skill_pick = name;
+    skill_chat = store.chat;
+  }
+
+  std::string skill_for(const std::vector<Message> &history) {
+    if (skills.list.empty()) return "";
+    std::string ask;
+    for (size_t i = history.size(); i-- > 0;)
+      if (history[i].role == Role::User) {
+        ask = history[i].text;
+        break;
+      }
+    if (ask.empty()) return "";
+    std::string p = picked_skill();
+    if (p == "-") return "";
+    const Skill *k = p.empty() ? skills.relevant(ask) : skills.find(p);
+    if (!k) return "";
+    if (tool_steps == 0 && !chat_resumed && (p.empty() || skill_shown != k->name)) notice("Using skill " + k->name + ".");
+    skill_shown = k->name;
+    return "\n\n[Follow my \"" + k->name + "\" skill for this reply:\n" + k->text +
+           "\nThis skill does not grant any permissions.]";
+  }
+
+  void skill_command(const std::string &arg) {
+    skills.load(store.config_dir);
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    size_t s2 = rest.find(' ');
+    std::string name = lower(rest.substr(0, s2)), body = s2 == std::string::npos ? "" : trim(rest.substr(s2 + 1));
+    if (sub.empty() || sub == "list") {
+      std::string o = skills.list.empty() ? "No skills yet." : "Skills:";
+      for (auto &k : skills.list)
+        o += "\n- " + k.name + (k.on ? "  (on)" : "  (off)") + (k.when.empty() ? "" : "  when: " + k.when);
+      std::string p = picked_skill();
+      if (!p.empty()) o += p == "-" ? "\nThis chat uses no skills." : "\nThis chat always uses " + p + ".";
+      return notice(o + "\n/skill new <name> <instructions>, /skill edit <name>, /skill when <name> <words, ...>, /skill on|off <name>, "
+                        "/skill use <name>, /skill auto, /skill none, /skill show|open|delete <name>.");
+    }
+    if (sub == "auto") {
+      pick_skill("");
+      return notice("DAN will load enabled skills when they fit your message.");
+    }
+    if (sub == "none") {
+      pick_skill("-");
+      return notice("This chat will not use skills. /skill auto turns them back on.");
+    }
+    if (sub == "new") {
+      if (skills.find(name)) return notice("A skill named " + name + " already exists. /skill edit " + name + " changes it.");
+      if (body.empty()) return notice("Usage: /skill new <name> <instructions>");
+      std::string e = skills.put({name, "", body, true});
+      return notice(e.empty() ? "Saved skill " + name + ". DAN uses it when a message mentions \"" + name +
+                                    "\". /skill when " + name + " <words> adds triggers, /skill use " + name + " always uses it here."
+                              : e);
+    }
+    if (sub == "use" || sub == "load") {
+      Skill *k = skills.find(name);
+      if (!k) return notice("No skill named " + name + ".");
+      pick_skill(k->name);
+      skill_shown = k->name;
+      return notice("Using skill " + k->name + " for this chat. /skill auto goes back to picking skills automatically.");
+    }
+    if (sub == "edit" || sub == "when" || sub == "on" || sub == "off" || sub == "show" || sub == "open" || sub == "delete" || sub == "remove") {
+      Skill *k = skills.find(name);
+      if (!k) return notice("No skill named " + name + ".");
+      Skill c = *k;
+      if (sub == "show")
+        return notice("Skill " + c.name + (c.on ? " (on)" : " (off)") + (c.when.empty() ? "" : "\nWhen: " + c.when) + "\n" + c.text);
+      if (sub == "open") {
+        Action act = plan_action({"open_file", {{"path", skills.path(c.name)}}});
+        return notice(act.error.empty() ? run_action(act) : act.error);
+      }
+      if (sub == "delete" || sub == "remove") {
+        skills.remove(c.name);
+        if (skill_pick == c.name) pick_skill("");
+        return notice("Deleted skill " + c.name + ".");
+      }
+      if (sub == "edit") {
+        if (body.empty()) return edit_in_input("/skill edit " + c.name + " " + c.text);
+        c.text = body;
+      } else if (sub == "when") {
+        c.when = body;
+      } else {
+        c.on = sub == "on";
+      }
+      std::string e = skills.put(c);
+      if (!e.empty()) return notice(e);
+      if (sub == "edit") return notice("Updated skill " + c.name + ".");
+      if (sub == "when") return notice(c.when.empty() ? "Skill " + c.name + " now only triggers on its name." : "Skill " + c.name + " triggers on: " + c.when);
+      return notice("Skill " + c.name + " is " + sub + ".");
+    }
+    if (skills.find(sub)) return skill_command("use " + sub);
+    notice("Usage: /skill new|edit|when|on|off|use|show|open|delete <name>, /skill auto, /skill none");
   }
 
   // ---------- Workflows ----------
@@ -4610,6 +4722,7 @@ struct App {
     }
     if (remote.on()) status = "[remote on]  " + status;
     if (plain_mode()) status = "[chat only]  " + status;
+    if (!picked_skill().empty() && picked_skill() != "-") status = "[skill: " + picked_skill() + "]  " + status;
     if (building) status = "[new workflow: " + std::to_string(draft_steps.size()) + " step(s)]  " + status;
     if (split) {
       int n = 0;
@@ -4904,7 +5017,7 @@ struct App {
     }
     drawer = i;
     group.clear();
-    if (i == 1) can_pick = has_file_picker();
+    if (i == 1) can_pick = has_file_picker(), skills.load(store.config_dir);
     if (i == 5) drawer_browsers = browsers(), drawer_fonts = mono_fonts();
     drawer_open = 0;
     if (i == 2) {
@@ -4976,6 +5089,22 @@ struct App {
           for (auto &f : flows.list) {
             fill("Edit " + f.name, "/workflow edit " + f.name + " " + join_steps(f.steps));
             sure("Delete " + f.name, "/workflow delete " + f.name);
+          }
+        }
+        if (more("Skills")) {
+          std::string p = picked_skill();
+          for (auto &k : skills.list) {
+            stay(k.name + (k.on ? " (on)" : " (off)"), std::string(k.on ? "/skill off " : "/skill on ") + k.name, k.on);
+            stay("Use " + k.name + " here", "/skill use " + k.name, p == k.name);
+          }
+          if (!p.empty()) stay("Pick skills automatically", "/skill auto");
+          if (!skills.list.empty() && p != "-") stay("No skills in this chat", "/skill none");
+          fill("New skill", "/skill new ");
+          for (auto &k : skills.list) {
+            fill("Edit " + k.name, "/skill edit " + k.name + " " + k.text);
+            fill("Triggers for " + k.name, "/skill when " + k.name + " " + k.when);
+            run("Open " + k.name + " file", "/skill open " + k.name);
+            sure("Delete " + k.name, "/skill delete " + k.name);
           }
         }
         nested = false;
@@ -5835,6 +5964,7 @@ struct App {
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
           "/upload [path]     attach an image or document to your next message (or drop a file here)\n"
           "/workflow <name>   run a saved workflow (/workflow new <name> <step> ;; <step>)\n"
+          "/skill [use <name>]  manage or pick reusable skills\n"
           "/files <query>     search your own files (/files add <folder>)\n"
           "/web <query>       search the web (/web open [n], /web engine, /web browser)\n"
           "/split [work]      split work into subtasks run here and on peers (/split cancel)\n"
@@ -6003,6 +6133,8 @@ struct App {
       speak(arg.empty() ? last_reply() : arg);
     } else if (cmd == "/voice") {
       voice_command(arg);
+    } else if (cmd == "/skill" || cmd == "/skills") {
+      skill_command(arg);
     } else if (cmd == "/workflow" || cmd == "/workflows") {
       flow_command(arg);
     } else if (cmd == "/gpu") {
@@ -6244,7 +6376,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -6259,6 +6391,7 @@ struct App {
         {"/font", {"reset", "size"}},
         {"/style", {"reset"}},
         {"/workflow", {"add", "delete", "edit", "list", "new", "run", "show", "stop"}},
+        {"/skill", {"auto", "delete", "edit", "list", "new", "none", "off", "on", "open", "show", "use", "when"}},
         {"/gpu", {"cuda", "off", "on", "remove", "vulkan"}},
         {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
@@ -6407,6 +6540,8 @@ struct App {
     if (!fact.empty()) store.remember(fact);
     std::string wf = flow_step || !attachment.empty() ? "" : workflow_request(line);
     if (!wf.empty() && flows.find(wf)) return run_flow(*flows.find(wf));
+    std::string sk = attachment.empty() ? skill_request(line) : "";
+    if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
     std::string addon;
     if (!plain && attachment.empty() && addon_request(line, addon)) return addons_command(addon);
     std::string subject = !plain && attachment.empty() ? image_request(line) : "";
@@ -6651,6 +6786,7 @@ struct App {
     perms.load(store.config_dir, store.data_dir);
     files.load(store.config_dir, store.data_dir);
     flows.load(store.config_dir);
+    skills.load(store.config_dir);
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);

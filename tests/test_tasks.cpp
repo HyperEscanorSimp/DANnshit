@@ -1,4 +1,5 @@
 #include "workflows.h"
+#include "skills.h"
 #include "filesearch.h"
 #include "style.h"
 #include "peers.h"
@@ -495,6 +496,29 @@ static void test_workflows() {
   std::filesystem::remove_all(root);
 }
 
+static void test_skills() {
+  char tmpl[] = "/tmp/danskXXXXXX";
+  std::string root = mkdtemp(tmpl);
+  Skills k;
+  k.load(root);
+  CHECK(k.put({"Email", "mail, inbox", "Write short, polite emails.", true}).empty());
+  CHECK(k.put({"poem", "", "Rhyme every line.", false}).empty());
+  CHECK(!k.put({"../x", "", "hi", true}).empty());
+  CHECK(!k.put({"empty", "", " ", true}).empty());
+  Skills v;
+  v.load(root);
+  CHECK(v.list.size() == 2 && v.find("email") && v.find("email")->on);
+  CHECK(v.relevant("Check my inbox please") && v.relevant("Check my inbox please")->name == "email");
+  CHECK(v.relevant("Write two emails") != nullptr);
+  CHECK(v.relevant("Write a poem") == nullptr);
+  CHECK(skill_request("Use the email skill.") == "email");
+  CHECK(skill_request("use skill poem") == "poem");
+  CHECK(skill_request("what is a skill").empty());
+  CHECK(bad_step("/skill use email").empty() && !bad_step("/skill delete email").empty());
+  CHECK(v.remove("email") && v.list.size() == 1);
+  std::filesystem::remove_all(root);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -707,6 +731,7 @@ int main() {
   test_style();
   test_filesearch();
   test_workflows();
+  test_skills();
   test_specs();
   test_vision(dir);
   {

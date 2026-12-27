@@ -281,6 +281,14 @@ To build one without commands, click **New workflow** under **Workflows** in the
 
 Run a workflow from **Workflows** in the Actions drawer, with `/workflow morning`, or by saying "run the morning workflow". Each step goes through the normal chat path, so PC actions still need confirmation. Esc, cancelling a confirmation, or `/workflow stop` stops the remaining steps. `/workflow edit morning` edits one and `/workflow delete morning` removes it.
 
+## Skills
+
+Skills are reusable instruction files stored in `~/.config/matrixchat/skills/`. Create one with `/skill new email Write short, polite emails.` and change it with `/skill edit email` or by opening the file with `/skill open email`.
+
+Enabled skills load automatically when a message mentions the skill's name or one of the triggers set with `/skill when email mail, inbox`. `/skill on|off email` enables or disables a skill. `/skill use email` or "use the email skill" applies it to every message in the current chat, `/skill auto` goes back to automatic loading, and `/skill none` turns skills off for that chat. The same controls are under **Skills** in the Actions drawer.
+
+A skill only adds instructions to the reply. PC actions still go through the usual permission checks and confirmations. Skills apply to your local chats and are not used by background tasks, peers or remote requests.
+
 ## GPU acceleration
 
 DAN runs on the CPU by default. `/gpu on` or **Enable GPU acceleration** in the Settings drawer rebuilds DAN with Vulkan GPU support after you confirm. Install the Vulkan development files first with `sudo apt install libvulkan-dev`, or run `GPU=vulkan ./setup.sh`. `/gpu cuda` uses NVIDIA CUDA if the CUDA toolkit is installed.

@@ -48,6 +48,10 @@ string bad_step(const string &step) {
   string l = lower(s);
   size_t sp = l.find(' ');
   string cmd = l.substr(0, sp), arg = sp == string::npos ? "" : trim(l.substr(sp + 1));
+  if (cmd == "/skill" || cmd == "/skills") {
+    string sub = arg.substr(0, arg.find(' '));
+    if (sub == "use" || sub == "auto" || sub == "none") return "";
+  }
   for (const char *ok : {"/web", "/files", "/draw", "/image", "/speak", "/upload", "/attach", "/split", "/click", "/rightclick",
                          "/doubleclick", "/save", "/copy", "/remember", "/find", "/memory", "/tasks"})
     if (cmd == ok) {
