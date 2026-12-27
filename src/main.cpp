@@ -1,6 +1,7 @@
 #include "llm.h"
 #include "models.h"
 #include "json.h"
+#include "peers.h"
 #include "permissions.h"
 #include "remote.h"
 #include "specs.h"
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <functional>
 #include <sstream>
 #include <cstdlib>
@@ -344,6 +346,7 @@ struct App {
     TodoItem item;
     DoneActions done;
     int chat = 0;  // the chat this belongs to
+    std::string job;  // an isolated job
   };
   std::vector<Waiting> waiting;
   std::string urgent;     // priority input to run as soon as the current operation pauses
@@ -506,6 +509,7 @@ struct App {
     Waiting w;
     w.kind = Waiting::Chat;
     w.chat = store.chat;
+    if (job) w.job = job->id;
     w.msgs = std::move(chat_ctx);
     chat_ctx.clear();
     w.steps = tool_steps;
@@ -514,6 +518,7 @@ struct App {
     w.done = std::move(chat_done);
     chat_done = DoneActions();
     pausing = false;
+    leave_job();
     notice("Paused: " + brief(last_ask(w.msgs)) + "\nIt will continue after this.");
     waiting.insert(waiting.begin(), std::move(w));
   }
@@ -543,6 +548,11 @@ struct App {
 
   void resume(Waiting w) {
     if (w.kind == Waiting::Chat) {
+      if (!w.job.empty()) {
+        auto j = find_job(w.job);
+        if (!j) return;
+        enter_job(j);
+      }
       chat_ctx = std::move(w.msgs);
       tool_steps = w.steps;
       chat_edit_retried = w.retried;
@@ -613,6 +623,7 @@ struct App {
   void drain_queue() {
     if (task_id || busy() || llm->state() == LlmState::Loading || llm->state() == LlmState::Busy) return;
     pausing = false;
+    if (job) end_job();
     if (!urgent.empty()) {
       std::string d;
       d.swap(urgent);
@@ -624,6 +635,15 @@ struct App {
     while (!waiting.empty()) {
       Waiting w = std::move(waiting.front());
       waiting.erase(waiting.begin());
+      if (w.kind == Waiting::Input && !w.job.empty()) {
+        if (llm->state() != LlmState::Ready) {
+          waiting.insert(waiting.begin(), std::move(w));
+          return;
+        }
+        auto j = find_job(w.job);
+        if (!j) continue;
+        return start_job(j);
+      }
       if (w.kind == Waiting::Input && w.remote) {
         if (llm->state() != LlmState::Ready) {
           waiting.insert(waiting.begin(), std::move(w));
@@ -644,7 +664,7 @@ struct App {
         if (Task *t = tasks.find(w.task)) return start_task(*t);
         continue;
       }
-      if (w.kind == Waiting::Chat) go_chat(w.chat);
+      if (w.kind == Waiting::Chat && w.job.empty()) go_chat(w.chat);
       resume(std::move(w));
       return;
     }
@@ -1553,14 +1573,14 @@ struct App {
 
   struct Prompt {
     std::string title, yes;
-    std::function<void()> accept;
+    std::function<void()> accept, reject;
     bool on = false;
   } prompt;
 
   void ask_prompt(const std::string &title, const std::string &body, const std::string &yes, std::function<void()> accept) {
     pending = Action();
     pending.summary = body;
-    prompt = {title, yes, std::move(accept), true};
+    prompt = {title, yes, std::move(accept), nullptr, true};
     ask_confirm();
   }
 
@@ -1595,6 +1615,425 @@ struct App {
       if (vis) download_vision(c.url, c.proj, folder);
       else download_model(c.url);
     });
+  }
+
+  // ---------- Isolated jobs ----------
+
+  // Work that runs in its own conversation, such as a request from a peer.
+  struct Job {
+    std::string id, from, text, result;
+    bool done = false, remote = true;
+    std::vector<Message> shown;
+    std::function<void(const std::string &)> after;
+  };
+  std::vector<std::shared_ptr<Job>> jobs;
+  std::shared_ptr<Job> job;  // the job on screen
+  std::vector<Message> stash;
+  bool to_stash = false;
+
+  std::shared_ptr<Job> find_job(const std::string &id) {
+    for (auto &j : jobs)
+      if (j->id == id) return j;
+    return nullptr;
+  }
+
+  void queue_job(std::shared_ptr<Job> j) {
+    jobs.push_back(j);
+    while (jobs.size() > 20) {
+      auto it = std::find_if(jobs.begin(), jobs.end(), [](const std::shared_ptr<Job> &x) { return x->done; });
+      if (it == jobs.end()) break;
+      jobs.erase(it);
+    }
+    Waiting w;
+    w.input = j->text;
+    w.remote = j->remote;
+    w.job = j->id;
+    waiting.push_back(std::move(w));
+  }
+
+  void enter_job(std::shared_ptr<Job> j) {
+    clear_sel();
+    stash = std::move(msgs);
+    msgs = std::move(j->shown);
+    j->shown.clear();
+    job = j;
+    store.quiet = true;
+    relayout();
+    follow = true;
+    scroll = bottom_target();
+  }
+
+  void leave_job() {
+    if (!job) return;
+    clear_sel();
+    job->shown = std::move(msgs);
+    msgs = std::move(stash);
+    stash.clear();
+    job.reset();
+    store.quiet = false;
+    relayout();
+    follow = true;
+    scroll = bottom_target();
+  }
+
+  void start_job(std::shared_ptr<Job> j) {
+    j->shown.clear();
+    std::string n = "Request from " + j->from + ":";
+    j->shown.push_back({Role::Notice, n, n.size(), n});
+    j->shown.push_back({Role::User, j->text, j->text.size(), j->text});
+    enter_job(j);
+    begin_chat(j->remote);
+  }
+
+  void end_job() {
+    std::shared_ptr<Job> j = job;
+    std::string r;
+    for (auto &m : msgs) {
+      if (m.role == Role::User) continue;
+      if (m.role == Role::Notice && m.text.rfind("Request from ", 0) == 0) continue;
+      if (m.role == Role::Notice && (m.text.rfind("Paused", 0) == 0 || m.text.rfind("Continuing", 0) == 0 ||
+                                     m.text.rfind("Queued", 0) == 0))
+        continue;
+      std::string t = trim(m.view);
+      if (t.empty()) continue;
+      if (!r.empty()) r += "\n";
+      r += t;
+    }
+    if (r.size() > 16000) r = r.substr(0, 16000) + "...";
+    j->result = r.empty() ? "(no reply)" : r;
+    j->done = true;
+    leave_job();
+    j->shown.clear();
+    chat_ctx.clear();
+    chat_remote = false;
+    if (j->after) j->after(j->result);
+    else notice("Finished a request from " + j->from + ".");
+  }
+
+  // ---------- Peers ----------
+
+  Peers peers;
+
+  struct Outgoing {
+    Peer peer;
+    std::string id, text, state, confirm;
+    int confirm_id = 0, asked = 0, misses = 0;
+    bool polling = false, done = false;
+    time_t next = 0;
+    std::function<void(const std::string &, bool)> after;
+  };
+  std::vector<std::shared_ptr<Outgoing>> outgoing;
+  time_t peer_scan = 0;
+
+  void call_peer(const Peer &p, const common_json &req, std::function<void(const common_json &, const std::string &)> done) {
+    struct R {
+      std::string rep, err;
+    };
+    auto r = std::make_shared<R>();
+    std::string k = peers.key, body = req.dump_safe();
+    peers.async([r, k, p, body] { peer_call(k, p.addr, p.port, body, r->rep, r->err); }, [r, done] {
+      common_json j = common_json::object();
+      std::string err = r->err;
+      if (err.empty()) {
+        try {
+          j = common_json::parse(r->rep);
+          if (!j.is_object()) err = "Bad reply from the peer.";
+          else if (j.contains("error") && j.at("error").is_string()) err = j.at("error").get<std::string>();
+        } catch (const std::exception &) {
+          err = "Bad reply from the peer.";
+        }
+      }
+      done(j, err);
+    });
+  }
+
+  static std::string jstr(const common_json &j, const char *k) {
+    return j.contains(k) && j.at(k).is_string() ? j.at(k).get<std::string>() : std::string();
+  }
+  static int jint(const common_json &j, const char *k) {
+    return j.contains(k) && j.at(k).is_number_integer() ? (int)j.at(k).get<long long>() : 0;
+  }
+  static bool jbool(const common_json &j, const char *k) {
+    return j.contains(k) && j.at(k).is_boolean() && j.at(k).get<bool>();
+  }
+
+  bool job_confirming() const {
+    return job && confirming && chat_remote && !prompt.on && !click_direct && pending.tool != kClick &&
+           pending.tool != kGetModel && !review_task && delete_target.empty() && !saving && !task_id;
+  }
+
+  std::string peer_handle(const std::string &raw, const std::string &from) {
+    using json = common_json;
+    auto fail = [](const std::string &e) { return json::object({{"error", e}}).dump_safe(); };
+    json q;
+    try {
+      q = json::parse(raw);
+    } catch (const std::exception &) {
+      return fail("Bad request.");
+    }
+    if (!q.is_object()) return fail("Bad request.");
+    std::string op = jstr(q, "op");
+    int port = jint(q, "port");
+    if (port >= 1024 && port <= 65535) {
+      bool known = false;
+      for (auto &p : peers.list)
+        if (p.addr == from && p.port == port) known = p.up = true;
+      if (!known) {
+        Peer p;
+        p.addr = from, p.port = port, p.name = jstr(q, "name"), p.up = true;
+        peers.remember(p);
+        peers.save();
+      }
+    }
+    if (op == "hello")
+      return json::object({{"name", peers.name}, {"busy", busy() || task_id != 0 || !waiting.empty()},
+                           {"model", base_name(model_path)}})
+          .dump_safe();
+    if (op == "ask") {
+      std::string text = trim(jstr(q, "text"));
+      if (text.empty()) return fail("Nothing to ask.");
+      if (text.size() > 8000) return fail("That message is too long.");
+      for (unsigned char c : text)
+        if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f) return fail("That message has unsupported characters.");
+      if (text[0] == '/') return fail("Commands can only be used in the desktop app.");
+      if (llm->state() == LlmState::Empty) return fail("No model is loaded on " + peers.name + ".");
+      if (waiting.size() >= 20) return fail("The queue on " + peers.name + " is full.");
+      auto j = std::make_shared<Job>();
+      j->id = random_hex(8);
+      j->text = text;
+      j->from = from;
+      for (auto &p : peers.list)
+        if (p.addr == from && p.port == port) j->from = p.name;
+      queue_job(j);
+      drain_queue();
+      return json::object({{"id", j->id}}).dump_safe();
+    }
+    auto j = find_job(jstr(q, "id"));
+    if (!j || !j->remote) return fail("That request is no longer known.");
+    bool live = job == j;
+    if (op == "result") {
+      json o = json::object({{"done", j->done}});
+      if (j->done) o["text"] = j->result;
+      else {
+        bool queued = false;
+        for (auto &w : waiting) queued |= w.job == j->id;
+        if (!live && !queued) {
+          j->done = true;
+          j->result = "The request was cancelled.";
+          return json::object({{"done", true}, {"text", j->result}}).dump_safe();
+        }
+        o["state"] = !live ? "queued" : confirming ? "waiting for confirmation" : "working";
+        if (live && job_confirming()) o["confirm"] = pending.summary, o["cid"] = confirm_id;
+      }
+      return o.dump_safe();
+    }
+    if (op == "confirm") {
+      if (!live || !job_confirming() || jint(q, "cid") != confirm_id) return fail("That action is no longer waiting.");
+      decide(jbool(q, "yes"), false, true);
+      return "{}";
+    }
+    return fail("Unknown request.");
+  }
+
+  common_json peer_req(const char *op) {
+    return common_json::object({{"op", op}, {"name", peers.name}, {"port", peers.port}});
+  }
+
+  void ask_peer(const Peer &p, const std::string &text, std::function<void(const std::string &, bool)> after = nullptr) {
+    auto o = std::make_shared<Outgoing>();
+    o->peer = p, o->text = text, o->after = std::move(after), o->polling = true;
+    outgoing.push_back(o);
+    auto q = peer_req("ask");
+    q["text"] = text;
+    call_peer(p, q, [this, o](const common_json &j, const std::string &err) {
+      o->polling = false;
+      o->id = jstr(j, "id");
+      if (!err.empty() || o->id.empty()) return finish_out(o, err.empty() ? "No answer." : err, false);
+      o->next = time(nullptr) + 1;
+    });
+  }
+
+  void finish_out(std::shared_ptr<Outgoing> o, const std::string &text, bool ok) {
+    o->done = true;
+    outgoing.erase(std::remove(outgoing.begin(), outgoing.end(), o), outgoing.end());
+    if (o->after) return o->after(text, ok);
+    std::string msg = o->peer.name + (ok ? " replied: " : " failed: ") + text;
+    notice(msg);
+  }
+
+  void answer_peer(std::shared_ptr<Outgoing> o, bool yes) {
+    auto q = peer_req("confirm");
+    q["id"] = o->id, q["cid"] = o->confirm_id, q["yes"] = yes;
+    o->asked = o->confirm_id;
+    o->confirm.clear();
+    call_peer(o->peer, q, [this](const common_json &, const std::string &err) {
+      if (!err.empty()) notice(err);
+    });
+  }
+
+  void review_peer(std::shared_ptr<Outgoing> o) {
+    o->asked = o->confirm_id;
+    std::string body = o->confirm;
+    ask_prompt(o->peer.name + " wants to run this action:", body, "[Y] Run", [this, o] { answer_peer(o, true); });
+    prompt.reject = [this, o] { answer_peer(o, false); };
+  }
+
+  void tick_peers() {
+    if (peers.on()) peers.poll([this](const std::string &r, const std::string &f) { return peer_handle(r, f); });
+    to_stash = true;
+    peers.finish();
+    to_stash = false;
+    if (!peers.on()) return;
+    time_t now = time(nullptr);
+    if (now - peer_scan >= 60 && !peers.discovering) {
+      peer_scan = now;
+      peers.discover(nullptr);
+    }
+    for (auto &o : outgoing) {
+      if (!o->confirm.empty() && o->asked != o->confirm_id && !busy() && !task_id && !job && urgent.empty()) {
+        review_peer(o);
+        break;
+      }
+      if (o->polling || now < o->next) continue;
+      o->polling = true;
+      auto q = peer_req("result");
+      q["id"] = o->id;
+      auto keep = o;
+      call_peer(o->peer, q, [this, keep](const common_json &j, const std::string &err) {
+        keep->polling = false;
+        keep->next = time(nullptr) + 1;
+        if (keep->done) return;
+        if (!err.empty()) {
+          if (++keep->misses >= 5) finish_out(keep, err, false);
+          return;
+        }
+        keep->misses = 0;
+        if (jbool(j, "done")) return finish_out(keep, jstr(j, "text"), true);
+        keep->state = jstr(j, "state");
+        keep->confirm = jstr(j, "confirm");
+        keep->confirm_id = jint(j, "cid");
+      });
+    }
+  }
+
+  void peer_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp));
+    std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    const std::string usage =
+        "/peer code <code> sets the access code all your DAN instances share.\n"
+        "/peer tailscale or /peer wired [interface] connects over that link, /peer off disconnects.\n"
+        "/peer find looks for peers, /peer add <address[:port]> adds one, /peer remove <n> forgets one.\n"
+        "/peer ask <n|name> <message> sends a request to a peer.";
+    if (sub.empty() || sub == "list") {
+      std::string o = peers.on() ? "Peers are on at " + peers.address() + " as " + peers.name + "." : "Peers are off.";
+      for (size_t i = 0; i < peers.list.size(); i++) {
+        const Peer &p = peers.list[i];
+        o += "\n" + std::to_string(i + 1) + ". " + p.name + "  " + p.addr + ":" + std::to_string(p.port) +
+             (p.up ? (p.busy ? "  busy" : "  ready") : "  offline");
+      }
+      for (auto &x : outgoing) o += "\nWaiting on " + x->peer.name + ": " + brief(x->text) + " (" + (x->state.empty() ? "sending" : x->state) + ")";
+      return notice(o + "\n" + usage);
+    }
+    if (sub == "code" || sub == "key") {
+      if (rest.empty()) return notice("Usage: /peer code <code>");
+      if (rest.size() > 512) return notice("That code is too long.");
+      peers.set_code(rest);
+      peers.save();
+      std::string o = "Access code saved. Use the same code on your other DAN instances.";
+      if (rest.size() < 16) o += "\nWarning: that code is short. Use at least 16 characters.";
+      return notice(o);
+    }
+    if (sub == "newcode") {
+      std::string k = random_hex(16);
+      peers.set_code(k);
+      peers.save();
+      return notice("New access code (shown only once). Enter it on your other DAN instances with /peer code:\n" + k);
+    }
+    if (sub == "name") {
+      std::string n;
+      for (unsigned char c : rest)
+        if (std::isalnum(c) || c == '-' || c == '_') n += (char)c;
+      if (n.empty() || n.size() > 40) return notice("Usage: /peer name <name>");
+      peers.name = n;
+      peers.save();
+      return notice("This DAN is now called " + n + ".");
+    }
+    if (sub == "off") {
+      peers.stop();
+      peers.mode = "off";
+      peers.save();
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return !w.job.empty() && w.remote; }),
+                    waiting.end());
+      auto out = outgoing;
+      for (auto &o : out) finish_out(o, "Peers were turned off.", false);
+      return notice("Peers are off.");
+    }
+    if (sub == "tailscale" || sub == "wired" || sub == "local" || sub == "on") {
+      std::string mode = sub == "on" ? (tailscale_address().empty() ? "wired" : "tailscale") : sub;
+      int port = peers.port;
+      std::istringstream in(rest);
+      std::string w;
+      while (in >> w) {
+        if (w.size() <= 5 && w.find_first_not_of("0123456789") == std::string::npos) port = std::atoi(w.c_str());
+        else if (sub == "wired") mode = w;
+        else return notice("Usage: /peer " + sub + " [port]");
+      }
+      std::string err = peers.start(mode, port);
+      if (!err.empty()) return notice(err);
+      peers.save();
+      peer_scan = time(nullptr);
+      peers.discover([this](int n) { notice("Found " + std::to_string(n) + " peer(s). /peer lists them."); });
+      return notice("Peers are on at " + peers.address() + ". Looking for other DAN instances...");
+    }
+    if (sub == "remove") {
+      Peer *p = peers.find(rest);
+      if (!p) return notice("No such peer.");
+      peers.list.erase(peers.list.begin() + (p - peers.list.data()));
+      peers.save();
+      return notice("Removed that peer.");
+    }
+    if (!peers.on()) return notice("Peers are off.\n" + usage);
+    if (sub == "find") {
+      if (peers.discovering) return notice("Already looking for peers.");
+      peer_scan = time(nullptr);
+      peers.discover([this](int) { peer_command(""); });
+      return notice("Looking for peers...");
+    }
+    if (sub == "add") {
+      Peer p;
+      size_t c = rest.find(':');
+      p.addr = rest.substr(0, c);
+      p.port = c == std::string::npos ? peers.port : std::atoi(rest.c_str() + c + 1);
+      if (!peers.allowed(p.addr) || p.port < 1024 || p.port > 65535)
+        return notice("Give an IPv4 address on the same link as " + peers.address() + ".");
+      call_peer(p, peer_req("hello"), [this, p](const common_json &j, const std::string &err) mutable {
+        if (!err.empty()) return notice(err);
+        p.name = jstr(j, "name"), p.up = true, p.busy = jbool(j, "busy");
+        peers.remember(p);
+        peers.save();
+        notice("Connected to " + p.name + ".");
+      });
+      return notice("Connecting to " + p.addr + "...");
+    }
+    if (sub == "ask") {
+      size_t k = rest.find(' ');
+      Peer *p = peers.find(rest.substr(0, k));
+      std::string text = k == std::string::npos ? "" : trim(rest.substr(k + 1));
+      if (!p || text.empty()) return notice("Usage: /peer ask <n|name> <message>");
+      if (!peers.allowed(p->addr)) return notice(p->name + " is not on this link.");
+      ask_peer(*p, text);
+      return notice("Sent to " + p->name + ".");
+    }
+    if (sub == "confirm") {
+      for (auto &o : outgoing)
+        if (!o->confirm.empty()) {
+          if (busy() || task_id) return notice("Wait for the current work to finish.");
+          return review_peer(o);
+        }
+      return notice("No peer is waiting for confirmation.");
+    }
+    notice(usage);
   }
 
   // ---------- Remote access ----------
@@ -1650,7 +2089,7 @@ struct App {
 
   bool remote_confirming() const {
     // A click's target is only visible on the desktop.
-    return confirming && chat_remote && !prompt.on && !click_direct && pending.tool != kClick && pending.tool != kGetModel && !review_task && delete_target.empty() && !saving && !task_id;
+    return confirming && chat_remote && !job && !prompt.on && !click_direct && pending.tool != kClick && pending.tool != kGetModel && !review_task && delete_target.empty() && !saving && !task_id;
   }
 
   HttpReply remote_handle(const HttpRequest &q) {
@@ -1836,9 +2275,10 @@ struct App {
     confirming = false;
     hide_marker();
     if (prompt.on) {
-      auto accept = std::move(prompt.accept);
+      auto accept = std::move(prompt.accept), reject = std::move(prompt.reject);
       prompt = Prompt();
       if (yes) accept();
+      else if (reject) reject();
       else notice("Cancelled.");
       return;
     }
@@ -2051,6 +2491,10 @@ struct App {
   float active_until = 0;
 
   void notice(const std::string &t) {
+    if (job && to_stash) {
+      stash.push_back({Role::Notice, t, t.size(), t});
+      return;
+    }
     msgs.push_back({Role::Notice, t, t.size(), t});
     dirty = true;
     follow = true;
@@ -2292,6 +2736,7 @@ struct App {
     time_s += dt;
     if (drawer >= 0 && drawer_open < 1) drawer_open = std::min(1.0f, drawer_open + dt * 6);
     if (remote.on()) remote.poll([this](const HttpRequest &q) { return remote_handle(q); });
+    tick_peers();
     for (auto &e : llm->poll()) {
       switch (e.kind) {
         case LlmEvent::Loaded:
@@ -2875,6 +3320,8 @@ struct App {
                (task_gen ? eta_text() : "") + "  (Esc to stop)";
     }
     if (remote.on()) status = "[remote on]  " + status;
+    if (!outgoing.empty()) status = "[" + std::to_string(outgoing.size()) + " on peers]  " + status;
+    if (job) status = "[" + job->from + "]  " + status;
     if (!waiting.empty()) status = "[" + std::to_string(waiting.size()) + " queued]  " + status;
     if (!urgent.empty()) status = "[pausing for your priority command]  " + status;
     if (!tasks.queue.empty() && !confirming)
@@ -2942,6 +3389,7 @@ struct App {
     std::string body = pending.summary;
     if (review_task) body += "\n\nAlways lets this task repeat exactly this action without asking.";
     else if (remote_confirming()) body = "Requested from the remote page:\n" + body;
+    else if (job_confirming()) body = "Requested by " + job->from + ":\n" + body;
     Message tmp{Role::Assistant, body, 0, body};
     std::vector<Line> ls;
     wrap(tmp, 0, pcols, false, ls);
@@ -3239,6 +3687,23 @@ struct App {
           fill("Set key", "/remote key ");
           sure("New key", "/remote newkey");
           run("Sign-in history", "/remote history");
+        }
+        if (more("Peers")) {
+          if (!peers.has_code()) {
+            fill("Set access code", "/peer code ");
+            run("Generate access code", "/peer newcode");
+          } else {
+            stay("Off", "/peer off", !peers.on());
+            run("Tailscale", "/peer tailscale", peers.on() && peers.mode == "tailscale");
+            run("Wired", "/peer wired", peers.on() && peers.mode != "tailscale" && peers.mode != "local");
+            fill("Change access code", "/peer code ");
+          }
+          if (peers.on()) {
+            run("Find peers", "/peer find");
+            fill("Add peer", "/peer add ");
+            for (size_t i = 0; i < peers.list.size(); i++)
+              fill("Ask " + peers.list[i].name, "/peer ask " + num(i) + " ");
+          }
         }
         if (more("App")) {
           run("Update DAN", "/update");
@@ -3876,6 +4341,9 @@ struct App {
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
           "/upgrade chat|vision  offer a better model that fits this computer\n"
+          "/peer tailscale|wired|off  link DAN instances that share an access code\n"
+          "/peer code <code>  set the shared access code\n"
+          "/peer ask <n> <message>  send a request to a peer\n"
           "/remote local|tailscale|off  browser access from another machine\n"
           "/remote key <key>  set your own remote access key\n"
           "/remote history    list recent remote sign-ins\n"
@@ -4018,6 +4486,8 @@ struct App {
         if (!pending.error.empty()) notice(pending.error);
         else find_target(true);
       }
+    } else if (cmd == "/peer" || cmd == "/peers") {
+      peer_command(arg);
     } else if (cmd == "/remote") {
       remote_command(arg);
     } else if (cmd == "/queue") {
@@ -4118,7 +4588,7 @@ struct App {
       task_command(arg);
     } else if (cmd == "/clear") {
       clear_sel();
-      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [this](const Waiting &w) { return w.kind == Waiting::Chat && w.chat == store.chat; }),
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [this](const Waiting &w) { return w.kind == Waiting::Chat && w.job.empty() && w.chat == store.chat; }),
                     waiting.end());
       msgs.clear();
       store.clear_history();
@@ -4142,6 +4612,13 @@ struct App {
     size_t i = l.find_first_not_of(' ');
     if (i == std::string::npos) return i;
     if (l.compare(i, 5, "/now ") == 0) i = l.find_first_not_of(' ', i + 5);
+    if (i != std::string::npos && l.compare(i, 6, "/peer ") == 0) {
+      i = l.find_first_not_of(' ', i + 6);
+      if (i == std::string::npos) return i;
+      if (l.compare(i, 5, "code ") == 0) return i + 5;
+      if (l.compare(i, 4, "key ") == 0) return i + 4;
+      return std::string::npos;
+    }
     if (i == std::string::npos || l.compare(i, 8, "/remote ") != 0) return std::string::npos;
     i = l.find_first_not_of(' ', i + 8);
     if (i == std::string::npos || l.compare(i, 4, "key ") != 0) return std::string::npos;
@@ -4232,7 +4709,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/permissions",
+        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/vision"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -4242,6 +4719,7 @@ struct App {
         {"/tools", {"off", "on"}},
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
+        {"/peer", {"add", "ask", "code", "confirm", "find", "name", "newcode", "off", "remove", "tailscale", "wired"}},
         {"/upgrade", {"chat", "vision"}},
         {"/chat", {"delete", "new"}},
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
@@ -4298,17 +4776,21 @@ struct App {
         return;
       }
       bool chat_cmd = c == "/chat" || c == "/chats" || c == "/new";
-      if (c == "/remote" || c == "/profile" || (chat_cmd && !busy() && !priority && urgent.empty())) {
+      if (c == "/remote" || c == "/profile" || c == "/peer" || c == "/peers" || (chat_cmd && !busy() && !priority && urgent.empty())) {
         input.clear();
         cursor = 0;
+        to_stash = true;
         command(line);
+        to_stash = false;
         return;
       }
       if (priority) {
         input.clear();
         cursor = 0;
         if (c == "/queue" || c == "/help" || c == "/tasks" || c == "/copy") {
+          to_stash = true;
           command(line);
+          to_stash = false;
           return;
         }
         interrupt(line);
@@ -4317,7 +4799,9 @@ struct App {
       if (c == "/task" || c == "/tasks" || c == "/help" || c == "/queue" || c == "/update" || c == "/copy") {
         input.clear();
         cursor = 0;
+        to_stash = true;
         command(line);
+        to_stash = false;
         return;
       }
       Waiting w;
@@ -4330,7 +4814,9 @@ struct App {
         notice(line.rfind("/chat delete", 0) == 0 ? "Queued: delete this chat." : "Queued: switching chats after the current reply.");
         return;
       }
+      to_stash = true;
       notice("Queued: " + brief(line));
+      to_stash = false;
       return;
     }
     if (!confirming && (lower(line) == "/quit" || lower(line) == "/exit")) {
@@ -4561,6 +5047,7 @@ struct App {
     perms.load(store.config_dir, store.data_dir);
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
+    peers.load(store.config_dir);
     msgs = store.load_history();
     for (auto &m : msgs) {
       refresh_view(m, false);
@@ -4574,6 +5061,10 @@ struct App {
     if (remote.mode != "off") {
       std::string e = remote.start(remote.mode, remote.port);
       notice(e.empty() ? "Remote access is on at " + remote.url() : "Remote access did not start: " + e);
+    }
+    if (peers.mode != "off") {
+      std::string e = peers.start(peers.mode, peers.port);
+      notice(e.empty() ? "Peers are on at " + peers.address() : "Peers did not start: " + e);
     }
     relayout();
     scroll = bottom_target();
@@ -4671,6 +5162,7 @@ struct App {
       auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - now).count();
       std::vector<pollfd> pfd{{ConnectionNumber(dpy), POLLIN, 0}};
       for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
+      for (int f : peers.fds()) pfd.push_back({f, POLLIN, 0});
       poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, frame_ms() - spent));
     }
     if (working && looking) {
@@ -4722,6 +5214,7 @@ struct App {
       if (!m.text.empty()) store.append_history(m);
     }
     remote.stop();
+    peers.stop();
     XDestroyImage(img);
     XCloseDisplay(dpy);
     if (picking || listing) {

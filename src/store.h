@@ -43,6 +43,7 @@ struct Store {
   void set_user_profile(const std::string &p);
   std::vector<Message> load_history();
   void append_history(const Message &m);
+  bool quiet = false;  // skip saving history
   void clear_history();
   std::vector<ChatInfo> chats;
   int chat = 1;  // the chat in use

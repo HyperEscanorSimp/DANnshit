@@ -19,6 +19,12 @@ std::string random_hex(size_t bytes);
 // Salted PBKDF2-SHA256 hash of a key.
 std::string hash_key(const std::string &key, int rounds = 100000);
 bool check_key(const std::string &key, const std::string &stored);
+std::string hmac_sha256(const std::string &key, const std::string &msg);
+std::string derive_key(const std::string &code, const std::string &salt, int rounds);
+std::string secure_bytes(size_t n);
+bool same_bytes(const std::string &a, const std::string &b);
+std::string to_hex(const std::string &s);
+std::string from_hex(const std::string &s);
 // The IPv4 address of the Tailscale interface, or "".
 std::string tailscale_address();
 

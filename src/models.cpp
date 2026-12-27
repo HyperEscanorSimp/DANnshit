@@ -154,6 +154,9 @@ int run(const std::vector<std::string> &args, std::string &out, std::atomic<int>
 
 }  // namespace
 
+std::string find_program(const char *name) { return find_exe(name); }
+int capture(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid) { return run(args, out, pid); }
+
 std::string hf_repo_id(const std::string &in) {
   std::string s = trim(in);
   for (const char *p : {"https://huggingface.co/", "http://huggingface.co/", "huggingface.co/", "hf.co/"})

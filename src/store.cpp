@@ -338,7 +338,7 @@ std::string Store::current_title() const {
 }
 
 void Store::append_history(const Message &m) {
-  if (m.role == Role::Notice) return;
+  if (m.role == Role::Notice || quiet) return;
   std::ofstream f(chat_path(chat), std::ios::app);
   f << (m.role == Role::User ? 'U' : m.role == Role::Tool ? 'T' : 'A') << '\t' << escape(m.text) << '\n';
   if (m.role == Role::User)

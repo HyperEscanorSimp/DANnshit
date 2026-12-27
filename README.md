@@ -221,6 +221,18 @@ Remote messages go into the same queue as messages typed in the desktop app. Any
 
 Tailscale encrypts the connection between your devices. DAN listens only on the Tailscale interface, so the page is not reachable from your local network or the internet. If Tailscale was not running when DAN started, start Tailscale and type `/remote tailscale` again.
 
+## Linking DAN instances
+
+DAN instances on different machines can work together when they share an access code. This is off by default.
+
+- `/peer newcode` generates an access code on one machine. Enter the same code on each other machine with `/peer code <code>`.
+- `/peer tailscale` connects over your Tailscale network. `/peer wired [interface]` connects over a wired Ethernet link, such as a cable between two computers. Add a port number to change the default of 8766.
+- `/peer` lists peers and `/peer find` looks for them again. `/peer add <address[:port]>` connects to one directly.
+- `/peer ask <n|name> <message>` sends a request to a peer and shows its reply.
+- `/peer name <name>` renames this instance. `/peer off` disconnects.
+
+Peer traffic is encrypted and authenticated with a key derived from the access code, and only machines on the same link can connect. A peer's request runs in its own conversation through the same queue and follows the same rules as a remote request: every PC action needs confirmation, which you can give on either machine, and peers cannot run commands.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.

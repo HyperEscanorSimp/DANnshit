@@ -1,3 +1,5 @@
+#include "peers.h"
+#include "remote.h"
 #include "specs.h"
 #include "vision.h"
 #include "chat.h"
@@ -303,6 +305,46 @@ static void test_edit_tool(const std::string &dir) {
   CHECK(c.name == kEditTask && c.args["task"] == "1");
 }
 
+static void test_peers(const std::string &dir) {
+  std::string key;
+  for (int i = 0; i < 32; i++) key += (char)i;
+  std::string nonce = from_hex("000000000000004a00000000");
+  std::string plain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+  CHECK(to_hex(chacha20(key, nonce, 1, plain)).rfind("6e2e359a2568f98041ba0728dd0d6981", 0) == 0);
+  std::string box = seal(key, "hello"), out;
+  CHECK(box.find("hello") == std::string::npos);
+  CHECK(unseal(key, box, out) && out == "hello");
+  box[20] ^= 1;
+  CHECK(!unseal(key, box, out));
+
+  std::filesystem::create_directories(dir + "/p1");
+  Peers a;
+  a.load(dir + "/p1");
+  CHECK(!a.start("local", 18766).empty());
+  a.set_code("shared-access-code-123");
+  CHECK(a.start("local", 18766).empty());
+  CHECK(a.allowed("127.0.0.1") && !a.allowed("10.0.0.1"));
+  std::atomic<bool> fin{false};
+  bool ok = false, bad = true;
+  std::string rep, err, rep2, err2;
+  std::thread t([&] {
+    ok = peer_call(a.key, "127.0.0.1", 18766, "ping", rep, err);
+    bad = peer_call(std::string(32, 'x'), "127.0.0.1", 18766, "ping", rep2, err2);
+    fin = true;
+  });
+  while (!fin) {
+    a.poll([](const std::string &r, const std::string &) { return "echo " + r; });
+    usleep(2000);
+  }
+  t.join();
+  CHECK(ok && rep == "echo ping");
+  CHECK(!bad && !err2.empty());
+  a.save();
+  Peers b;
+  b.load(dir + "/p1");
+  CHECK(b.key == a.key && b.port == 18766);
+}
+
 static void test_specs() {
   const int64_t mb = 1000000;
   Specs s;
@@ -497,6 +539,7 @@ int main() {
   test_done_actions();
   test_edit_tool(dir);
   test_update(dir);
+  test_peers(dir);
   test_specs();
   test_vision(dir);
   {

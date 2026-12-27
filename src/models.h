@@ -38,6 +38,10 @@ std::vector<RepoFile> hf_list(const std::string &repo, std::string &error);
 std::string hf_file_url(const std::string &repo, const std::string &path);
 std::string human_size(double bytes);
 
+// Finds a program on PATH, or "".
+std::string find_program(const char *name);
+// Runs a program and captures its output. Returns its exit code.
+int capture(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid = nullptr);
 // Opens a desktop file chooser; returns "" if cancelled or unavailable.
 bool has_file_picker();
 std::string pick_model_file();

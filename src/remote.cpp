@@ -191,6 +191,12 @@ HttpReply err(int s, const string &m) { return {s, "application/json", "{\"error
 }  // namespace
 
 string random_hex(size_t bytes) { return hex(random_bytes(bytes)); }
+string hmac_sha256(const string &key, const string &msg) { return Hmac(key).mac(msg); }
+string derive_key(const string &code, const string &salt, int rounds) { return pbkdf2(code, salt, rounds); }
+string secure_bytes(size_t n) { return random_bytes(n); }
+bool same_bytes(const string &a, const string &b) { return same(a, b); }
+string to_hex(const string &s) { return hex(s); }
+string from_hex(const string &s) { return unhex(s); }
 
 string hash_key(const string &key, int rounds) {
   string salt = random_bytes(16);
