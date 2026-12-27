@@ -45,7 +45,7 @@ target_include_directories(jinja SYSTEM PUBLIC ${LLAMA_COMMON})
 target_compile_options(jinja PRIVATE -Os -w -ffunction-sections -fdata-sections)
 target_link_libraries(jinja PUBLIC llama vendor::nlohmann)
 
-set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp)
+set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp)
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
@@ -53,12 +53,12 @@ target_link_options(matrixchat PRIVATE -Wl,--gc-sections -s)
 target_link_libraries(matrixchat PRIVATE jinja llama X11::X11 Freetype::Freetype Threads::Threads)
 set_target_properties(matrixchat PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-add_executable(test_tools EXCLUDE_FROM_ALL tests/test_tools.cpp src/tools.cpp src/store.cpp src/permissions.cpp)
+add_executable(test_tools EXCLUDE_FROM_ALL tests/test_tools.cpp src/tools.cpp src/store.cpp src/permissions.cpp src/remote.cpp)
 set_target_properties(test_tools PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(test_tools PRIVATE src)
 
 add_executable(test_tasks EXCLUDE_FROM_ALL tests/test_tasks.cpp src/tasks.cpp src/models.cpp src/chat.cpp
-               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp)
+               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp src/remote.cpp)
 set_target_properties(test_tasks PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(test_tasks PRIVATE src)
 target_link_libraries(test_tasks PRIVATE jinja Threads::Threads)

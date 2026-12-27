@@ -1,4 +1,5 @@
 #include "permissions.h"
+#include "remote.h"
 #include "tools.h"
 
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -436,6 +438,48 @@ int main() {
   test_exec(home);
   test_permissions(home);
   test_writes(home);
+  {
+    // PBKDF2-HMAC-SHA256 test vector.
+    CHECK(check_key("password", "pbkdf2$4096$30313233343536373839616263646566$615eeee652a9fe1cf9f427d6218526a937add018079854b2aa11875d759837ac"));
+    std::string h = hash_key("correct horse battery", 1000);
+    CHECK(h.find("correct") == string::npos);
+    CHECK(check_key("correct horse battery", h));
+    CHECK(!check_key("wrong", h));
+    CHECK(hash_key("x", 10) != hash_key("x", 10));
+    CHECK(random_hex(24).size() == 48 && random_hex(24) != random_hex(24));
+
+    Remote r;
+    r.load(home);
+    CHECK(r.mode == "off" && !r.on() && !r.has_key());
+    CHECK(!r.start("local", 18765).empty());
+    r.hash = h;
+    CHECK(!r.start("0.0.0.0", 18765).empty());
+    CHECK(!r.start("local", 80).empty());
+    r.save();
+    struct stat st;
+    CHECK(stat((home + "/remote").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+    Remote r2;
+    r2.load(home);
+    CHECK(r2.hash == h && r2.mode == "off");
+
+    string e;
+    int code = 0;
+    string s1 = r.login("correct horse battery", 1000, e, code);
+    CHECK(!s1.empty() && code == 200 && r.authorized("Bearer " + s1));
+    CHECK(!r.authorized("Bearer nope") && !r.authorized(""));
+    for (int i = 0; i < 5; i++) CHECK(r.login("bad", 1000, e, code).empty() && code == 401);
+    CHECK(r.login("correct horse battery", 1010, e, code).empty() && code == 429);
+    CHECK(r.login("bad", 1031, e, code).empty() && code == 401);
+    CHECK(r.login("correct horse battery", 1070, e, code).empty() && code == 429);
+    CHECK(!r.login("correct horse battery", 1092, e, code).empty());
+    r.logout("Bearer " + s1);
+    CHECK(!r.authorized("Bearer " + s1));
+    string s2 = r.login("correct horse battery", 1100, e, code);
+    r.set_key("another long access key");
+    CHECK(!r.authorized("Bearer " + s2));
+    CHECK(r.login("correct horse battery", 1101, e, code).empty());
+    CHECK(!r.login("another long access key", 1102, e, code).empty());
+  }
   fs::remove_all(home);
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

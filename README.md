@@ -166,10 +166,40 @@ Download progress appears above the input box, and Esc cancels a download. Model
 
 Each model uses the chat template stored in its GGUF file. Older models without one get a format guessed from the file name. To choose a format yourself, use `/template alpaca`, `/template vicuna`, `/template chatml`, `/template llama2`, `/template mistral` or `/template zephyr`. `/template auto` goes back to the default.
 
+## Remote access
+
+Remote access lets you chat with Matrix Chat from a browser on another machine. It is off by default, and the desktop app must be running.
+
+- `/remote tailscale` serves the page on your Tailscale network. `/remote local` serves it on this computer only (`127.0.0.1`). Add a port number to change the default of 8765, for example `/remote tailscale 9000`.
+- `/remote` shows whether it is on and the address to open.
+- `/remote off` turns it off and signs out every browser.
+
+The first time you turn it on, the app generates a strong access key and shows it once. To choose your own key, type `/remote key <your key>`. The key is hidden while you type it and is stored only as a salted hash. The app warns you if the key is shorter than 16 characters. `/remote newkey` generates a new one. Changing the key signs out every browser.
+
+After five wrong keys in a row, sign-in is blocked for 30 seconds, and the wait doubles with each further failure, up to 15 minutes.
+
+Remote messages go into the same queue as messages typed in the desktop app. Any PC action from a remote message needs confirmation, even in folders you granted with `/permissions`. You can confirm it on the remote page or in the desktop app. The remote page cannot run commands such as `/permissions`, `/update` or `/model delete`, and remote actions cannot touch the app's settings, data or model files.
+
+### Tailscale setup
+
+1. On the computer running Matrix Chat, install Tailscale and sign in:
+
+   ```sh
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
+   ```
+
+2. Install Tailscale on the other machine or phone and sign in to the same account.
+3. In Matrix Chat, type `/remote tailscale`.
+4. On the other machine, open the address the app shows, such as `http://100.x.y.z:8765/`, and enter your access key.
+
+Tailscale encrypts the connection between your devices. Matrix Chat listens only on the Tailscale interface, so the page is not reachable from your local network or the internet. If Tailscale was not running when Matrix Chat started, start Tailscale and type `/remote tailscale` again.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.
 - `~/.config/matrixchat/personality.txt`: the personality prompt.
+- `~/.config/matrixchat/remote`: remote access mode, port and the hashed access key.
 - `~/.local/share/matrixchat/`: conversation history, memory, recurring tasks and models.
 
 ## Building

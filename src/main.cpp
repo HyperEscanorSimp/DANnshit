@@ -1,6 +1,8 @@
 #include "llm.h"
 #include "models.h"
+#include "json.h"
 #include "permissions.h"
+#include "remote.h"
 #include "store.h"
 #include "tasks.h"
 #include "todo.h"
@@ -332,7 +334,7 @@ struct App {
     int task = 0;
     std::vector<Message> msgs;
     int steps = 0;
-    bool retried = false, acted = false, failed = false;
+    bool retried = false, acted = false, failed = false, remote = false;
     std::string log, system;
     int step = 0, budget = 0;
     TodoItem item;
@@ -345,6 +347,7 @@ struct App {
   ToolCall pending_call;  // the call behind `pending`
   DoneActions chat_done, task_done_actions;
   bool chat_resumed = false, task_resumed = false;
+  bool chat_remote = false;  // the current reply was requested from the remote page
   std::vector<Message> chat_ctx;  // conversation of the current reply
   std::string todo_system;
   int todo_budget = 0;
@@ -501,6 +504,7 @@ struct App {
     chat_ctx.clear();
     w.steps = tool_steps;
     w.retried = chat_edit_retried;
+    w.remote = chat_remote;
     w.done = std::move(chat_done);
     chat_done = DoneActions();
     pausing = false;
@@ -538,6 +542,7 @@ struct App {
       chat_edit_retried = w.retried;
       chat_done = std::move(w.done);
       chat_resumed = true;
+      chat_remote = w.remote;
       notice("Continuing: " + brief(last_ask(chat_ctx)));
       start_reply();
       return;
@@ -612,6 +617,13 @@ struct App {
     while (!waiting.empty()) {
       Waiting w = std::move(waiting.front());
       waiting.erase(waiting.begin());
+      if (w.kind == Waiting::Input && w.remote) {
+        if (llm->state() != LlmState::Ready) {
+          waiting.insert(waiting.begin(), std::move(w));
+          return;
+        }
+        return start_remote(w.input);
+      }
       if (w.kind == Waiting::Input) return send_line(w.input);
       if (llm->state() != LlmState::Ready) {
         waiting.insert(waiting.begin(), std::move(w));
@@ -976,7 +988,8 @@ struct App {
     return plan_action(call);
   }
 
-  void begin_chat() {
+  void begin_chat(bool remote_req = false) {
+    chat_remote = remote_req;
     chat_ctx.clear();
     for (auto &m : msgs)
       if (m.role != Role::Notice) chat_ctx.push_back({m.role, m.text, 0, ""});
@@ -1073,6 +1086,7 @@ struct App {
         pending.error = "Models can only be switched when you ask for it in chat.";
       if (!pending.error.empty()) return action_done("Error: " + pending.error);
       // These changes always need confirmation.
+      confirm_id++;
       confirming = true;
       panel_off = 0;
       confirm_at = time_s;
@@ -1083,21 +1097,246 @@ struct App {
       action_done("Error: " + pending.error);
       return;
     }
+    if (chat_remote) {
+      std::string why = remote_blocked(pending);
+      if (!why.empty()) return action_done("Error: " + why);
+    }
     Action permitted = pending;
-    if (perms.approve(permitted)) {
+    // Actions from the remote page always need confirmation.
+    if (!chat_remote && perms.approve(permitted)) {
       pending = permitted;
       notice("Auto-approved: " + brief(pending.summary));
       run_pending("chat");
       return;
     }
+    confirm_id++;
     confirming = true;
     panel_off = 0;
     confirm_at = time_s;
   }
 
-  void decide(bool yes, bool always = false) {
+  // ---------- Remote access ----------
+
+  Remote remote;
+  int confirm_id = 0;
+
+  void start_remote(const std::string &text) {
+    msgs.push_back({Role::User, text, text.size(), text});
+    store.append_history(msgs.back());
+    dirty = true;
+    begin_chat(true);
+  }
+
+  // Keeps remote requests away from the app's own settings, data and models.
+  std::string remote_blocked(const Action &act) {
+    std::string cfg = canonical_path(perms.config_dir), data = canonical_path(perms.data_dir);
+    if (act.tool == "run_command" || act.tool == "open_app") {
+      std::string l = lower(act.a);
+      for (auto &x : act.argv) l += " " + lower(x);
+      for (const std::string &w : {std::string("matrixchat"), std::string(".gguf"), lower(cfg), lower(data)})
+        if (!w.empty() && l.find(w) != std::string::npos)
+          return "Remote requests cannot change Matrix Chat itself or its models.";
+      return "";
+    }
+    if (act.a.empty() || act.a[0] != '/') return "";
+    std::vector<std::string> paths = {act.a};
+    if (act.tool == "copy_file" || act.tool == "move_file") paths.push_back(act.b);
+    auto inside = [](const std::string &p, const std::string &d) {
+      return d.empty() || p == "/" || p == d || p.rfind(d + "/", 0) == 0 || d.rfind(p + "/", 0) == 0;
+    };
+    bool reads = act.tool == "read_file" || act.tool == "list_files" || act.tool == "open_file";
+    std::string exe = canonical_path(self_exe());
+    auto models = known_models();
+    for (auto &raw : paths) {
+      std::string p = canonical_path(raw);
+      if (p.empty()) return "Remote requests cannot use that path.";
+      if (reads) {
+        for (auto &d : {cfg, data})
+          if (d.empty() || p == d || p.rfind(d + "/", 0) == 0) return "Remote requests cannot touch the app's settings or data.";
+        continue;
+      }
+      if (inside(p, cfg) || inside(p, data)) return "Remote requests cannot touch the app's settings or data.";
+      if (!exe.empty() && inside(p, exe)) return "Remote requests cannot change Matrix Chat itself.";
+      if (p.size() > 5 && lower(p.substr(p.size() - 5)) == ".gguf") return "Remote requests cannot touch model files.";
+      for (auto &m : models) {
+        std::string c = canonical_path(m);
+        if (!c.empty() && inside(p, c)) return "Remote requests cannot touch model files.";
+      }
+    }
+    return "";
+  }
+
+  bool remote_confirming() const {
+    return confirming && chat_remote && !review_task && delete_target.empty() && !saving && !task_id;
+  }
+
+  HttpReply remote_handle(const HttpRequest &q) {
+    using json = common_json;
+    auto reply = [](int st, const json &j) { return HttpReply{st, "application/json", j.dump_safe()}; };
+    auto fail = [&](int st, const std::string &e) { return reply(st, json::object({{"error", e}})); };
+    if (q.method == "GET" && q.path == "/") return {200, "text/html", kRemotePage};
+    if (q.path.rfind("/api/", 0) != 0) return fail(404, "Not found.");
+    json body = json::object();
+    if (q.method == "POST") {
+      try {
+        body = json::parse(q.body);
+      } catch (const std::exception &) {
+        return fail(400, "Bad request.");
+      }
+      if (!body.is_object()) return fail(400, "Bad request.");
+    }
+    auto str = [&](const char *k) {
+      return body.contains(k) && body.at(k).is_string() ? body.at(k).get<std::string>() : std::string();
+    };
+    if (q.method == "POST" && q.path == "/api/login") {
+      std::string e;
+      int st = 401;
+      std::string s = remote.login(str("key"), time(nullptr), e, st);
+      if (s.empty()) return fail(st, e);
+      return reply(200, json::object({{"session", s}}));
+    }
+    if (!remote.authorized(q.auth)) return fail(401, "Sign in first.");
+    if (q.method == "POST" && q.path == "/api/logout") {
+      remote.logout(q.auth);
+      return reply(200, json::object());
+    }
+    if (q.method == "GET" && q.path == "/api/state") {
+      json list = json::array();
+      size_t from = msgs.size() > 80 ? msgs.size() - 80 : 0;
+      for (size_t i = from; i < msgs.size(); i++) {
+        const Message &m = msgs[i];
+        const char *role = m.role == Role::User ? "u" : m.role == Role::Assistant ? "a" : m.role == Role::Tool ? "t" : "n";
+        if (m.role == Role::Notice) {
+          bool shown = false;
+          for (const char *p : {"Action failed", "Stopped after", "Paused", "Continuing:", "Loading ", "Now using ",
+                                "That message is too long", "Inference failed"})
+            if (m.text.rfind(p, 0) == 0) shown = true;
+          if (!shown) continue;
+        }
+        if (m.view.empty()) continue;
+        list.push_back(json::object({{"r", role}, {"t", m.view}}));
+      }
+      std::string status;
+      LlmState st = llm->state();
+      if (confirming) status = remote_confirming() ? "waiting for your confirmation" : "waiting for confirmation on the desktop";
+      else if (working) status = "running action...";
+      else if (task_id) status = "running task " + std::to_string(task_id) + " in the background" + (task_gen ? eta_text() : "");
+      else if (active >= 0) {
+        std::string p = action_progress(msgs[active].text);
+        status = (p.empty() ? "thinking..." : p) + eta_text();
+      } else if (st == LlmState::Loading) status = "loading model...";
+      else if (st == LlmState::Empty) status = "no model loaded";
+      else status = model_desc;
+    if (!waiting.empty()) status = "[" + std::to_string(waiting.size()) + " queued]  " + status;
+      json o = json::object({{"messages", list}, {"status", status},
+                             {"busy", busy() || task_id != 0 || !waiting.empty() || st == LlmState::Loading}});
+      if (remote_confirming()) o["confirm"] = json::object({{"id", confirm_id}, {"text", pending.summary}});
+      return reply(200, o);
+    }
+    if (q.method == "POST" && q.path == "/api/send") {
+      std::string text = trim(str("text"));
+      if (text.empty()) return fail(400, "Type a message first.");
+      if (text.size() > 8000) return fail(413, "That message is too long.");
+      for (unsigned char c : text)
+        if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f) return fail(400, "That message has unsupported characters.");
+      if (text[0] == '/') return fail(403, "Commands can only be used in the desktop app.");
+      if (llm->state() == LlmState::Empty) return fail(503, "No model is loaded in the desktop app.");
+      if (waiting.size() >= 20) return fail(429, "The queue is full.");
+      bool idle = !task_id && !busy() && waiting.empty() && urgent.empty() && llm->state() == LlmState::Ready;
+      Waiting w;
+      w.input = text;
+      w.remote = true;
+      waiting.push_back(std::move(w));
+      drain_queue();
+      return reply(200, json::object({{"queued", !idle}}));
+    }
+    if (q.method == "POST" && q.path == "/api/confirm") {
+      if (!body.contains("id") || !body.at("id").is_number_integer() || !body.contains("yes") ||
+          !body.at("yes").is_boolean())
+        return fail(400, "Bad request.");
+      if (!remote_confirming() || body.at("id").get<long long>() != confirm_id)
+        return fail(409, "That action is no longer waiting.");
+      decide(body.at("yes").get<bool>(), false, true);
+      return reply(200, json::object());
+    }
+    return fail(404, "Not found.");
+  }
+
+  void drop_remote_queue() {
+    waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return w.remote; }),
+                  waiting.end());
+  }
+
+  void remote_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp));
+    std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    const std::string usage =
+        "/remote local [port] listens on this computer only, /remote tailscale [port] on your Tailscale network, "
+        "/remote off stops it, /remote key <key> sets your own key, /remote newkey generates a new one.";
+    if (sub.empty()) {
+      if (!remote.on()) return notice("Remote access is off.\n" + usage);
+      return notice("Remote access is on at " + remote.url() + "\n" + usage);
+    }
+    if (sub == "off") {
+      remote.stop();
+      remote.mode = "off";
+      remote.save();
+      drop_remote_queue();
+      return notice("Remote access is off.");
+    }
+    if (sub == "key") {
+      if (rest.empty()) return notice("Usage: /remote key <your key>");
+      if (rest.size() > 512) return notice("That key is too long.");
+      remote.set_key(rest);
+      remote.save();
+      std::string o = "Remote access key saved. Signed-in browsers must sign in again.";
+      size_t chars = 0;
+      for (unsigned char c : rest) chars += (c & 0xC0) != 0x80;
+      if (chars < 16)
+        o += "\nWarning: that key is short (" + std::to_string(chars) +
+             " characters). Use at least 16 characters, or /remote newkey for a strong generated one.";
+      if (!remote.on()) o += "\nTurn remote access on with /remote local or /remote tailscale.";
+      return notice(o);
+    }
+    if (sub == "newkey") {
+      std::string k = random_hex(24);
+      remote.set_key(k);
+      remote.save();
+      return notice("New remote access key (shown only once):\n" + k);
+    }
+    if (sub == "local" || sub == "localhost" || sub == "on" || sub == "tailscale") {
+      std::string mode = sub == "tailscale" ? "tailscale" : "local";
+      int port = remote.port;
+      if (!rest.empty()) {
+        if (rest.size() > 5 || rest.find_first_not_of("0123456789") != std::string::npos)
+          return notice("Use a port from 1024 to 65535.");
+        port = std::atoi(rest.c_str());
+      }
+      std::string fresh;
+      if (!remote.has_key()) {
+        fresh = random_hex(24);
+        remote.set_key(fresh);
+      }
+      std::string err = remote.start(mode, port);
+      if (!err.empty()) {
+        if (!remote.on()) remote.mode = "off";
+        if (!fresh.empty()) remote.hash.clear();
+        remote.save();
+        return notice(err);
+      }
+      remote.save();
+      std::string o = "Remote access is on at " + remote.url();
+      if (!fresh.empty()) o += "\nAccess key (shown only once):\n" + fresh;
+      else o += "\nSign in with your remote access key.";
+      return notice(o);
+    }
+    notice(usage);
+  }
+
+  void decide(bool yes, bool always = false, bool from_remote = false) {
     if (!confirming) return;
-    if (yes && time_s - confirm_at < 0.4f) return;  // ignore keys already being pressed
+    if (yes && !from_remote && time_s - confirm_at < 0.4f) return;  // ignore keys already being pressed
     confirming = false;
     if (review_task) {
       int id = review_task;
@@ -1516,6 +1755,7 @@ struct App {
 
   void update(float dt) {
     time_s += dt;
+    if (remote.on()) remote.poll([this](const HttpRequest &q) { return remote_handle(q); });
     for (auto &e : llm->poll()) {
       switch (e.kind) {
         case LlmEvent::Loaded:
@@ -2089,6 +2329,7 @@ struct App {
                           : "task " + std::to_string(task_id) + ": " + p) +
                (task_gen ? eta_text() : "") + "  (Esc to stop)";
     }
+    if (remote.on()) status = "[remote on]  " + status;
     if (!waiting.empty()) status = "[" + std::to_string(waiting.size()) + " queued]  " + status;
     if (!urgent.empty()) status = "[pausing for your priority command]  " + status;
     if (!tasks.queue.empty() && !confirming)
@@ -2136,9 +2377,12 @@ struct App {
     }
     std::vector<uint32_t> cps;
     int ci = 0;
+    size_t secret = key_offset(input);
     for (size_t i = 0; i < input.size();) {
       if (i == cursor) ci = (int)cps.size();
-      cps.push_back(next_cp(input, i));
+      bool hide = i >= secret;
+      uint32_t cp = next_cp(input, i);
+      cps.push_back(hide ? '*' : cp);
     }
     if (cursor >= input.size()) ci = (int)cps.size();
     int start = std::max(0, ci - avail + 1);
@@ -2152,6 +2396,7 @@ struct App {
     int pcols = std::max(20, (pw - 40) / small.adv);
     std::string body = pending.summary;
     if (review_task) body += "\n\nAlways lets this task repeat exactly this action without asking.";
+    else if (remote_confirming()) body = "Requested from the remote page:\n" + body;
     Message tmp{Role::Assistant, body, 0, body};
     std::vector<Line> ls;
     wrap(tmp, 0, pcols, false, ls);
@@ -2582,6 +2827,8 @@ struct App {
           "/retry             send your last message again\n"
           "/update [rollback] install the latest version of this app\n"
           "/queue [clear]     show or clear queued messages and tasks\n"
+          "/remote local|tailscale|off  browser access from another machine\n"
+          "/remote key <key>  set your own remote access key\n"
           "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
           "/clear             erase conversation history\n"
           "/quit              exit\n"
@@ -2705,6 +2952,8 @@ struct App {
       permission_command(arg);
     } else if (cmd == "/now") {
       notice("Usage: /now <message or command> runs it ahead of the current work.");
+    } else if (cmd == "/remote") {
+      remote_command(arg);
     } else if (cmd == "/queue") {
       if (lower(arg) == "clear") {
         for (auto &w : waiting) {
@@ -2720,7 +2969,7 @@ struct App {
       } else {
         std::string o = "Queued:";
         for (auto &w : waiting) {
-          if (w.kind == Waiting::Input) o += "\n- " + brief(w.input);
+          if (w.kind == Waiting::Input) o += (w.remote ? "\n- remote: " : "\n- ") + brief(w.input);
           else if (w.kind == Waiting::Task) o += "\n- task " + std::to_string(w.task);
           else if (w.kind == Waiting::Chat) o += "\n- paused reply: " + brief(last_ask(w.msgs));
           else o += "\n- paused task " + std::to_string(w.task);
@@ -2816,8 +3065,21 @@ struct App {
     return true;
   }
 
+  // Where the secret starts in a "/remote key <key>" line, or npos.
+  static size_t key_offset(const std::string &line) {
+    std::string l = lower(line);
+    size_t i = l.find_first_not_of(' ');
+    if (i == std::string::npos) return i;
+    if (l.compare(i, 5, "/now ") == 0) i = l.find_first_not_of(' ', i + 5);
+    if (i == std::string::npos || l.compare(i, 8, "/remote ") != 0) return std::string::npos;
+    i = l.find_first_not_of(' ', i + 8);
+    if (i == std::string::npos || l.compare(i, 4, "key ") != 0) return std::string::npos;
+    return i + 4;
+  }
+
   void remember_input(const std::string &line) {
     recall = -1;
+    if (key_offset(line) != std::string::npos) return;
     if (inputs.empty() || inputs.back() != line) inputs.push_back(line);
     if (inputs.size() > 100) inputs.erase(inputs.begin());
   }
@@ -2896,7 +3158,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/backups", "/clear", "/copy", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/now", "/permissions",
-        "/personality", "/queue", "/quit", "/remember", "/retry", "/save", "/task", "/tasks", "/template",
+        "/personality", "/queue", "/quit", "/remember", "/remote", "/retry", "/save", "/task", "/tasks", "/template",
         "/tools", "/update"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -2905,6 +3167,7 @@ struct App {
         {"/tools", {"off", "on"}},
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
+        {"/remote", {"key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
@@ -2953,6 +3216,12 @@ struct App {
       std::string c = lower(line.substr(0, line.find(' ')));
       if (c == "/quit" || c == "/exit") {
         running = false;
+        return;
+      }
+      if (c == "/remote") {
+        input.clear();
+        cursor = 0;
+        command(line);
         return;
       }
       if (priority) {
@@ -3199,6 +3468,7 @@ struct App {
     updater.check();
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
+    remote.load(store.config_dir);
     msgs = store.load_history();
     for (auto &m : msgs) {
       refresh_view(m, false);
@@ -3209,6 +3479,10 @@ struct App {
       notice("Welcome to Matrix Chat. Everything runs locally on this machine. Type a message below, or /help.");
     if (model_path.empty()) prompt_for_model();
     else use_model(model_path);
+    if (remote.mode != "off") {
+      std::string e = remote.start(remote.mode, remote.port);
+      notice(e.empty() ? "Remote access is on at " + remote.url() : "Remote access did not start: " + e);
+    }
     relayout();
     scroll = bottom_target();
 
@@ -3300,8 +3574,9 @@ struct App {
       update(dt);
       draw();
       auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - now).count();
-      pollfd pfd{ConnectionNumber(dpy), POLLIN, 0};
-      poll(&pfd, 1, (int)std::max<long long>(1, frame_ms() - spent));
+      std::vector<pollfd> pfd{{ConnectionNumber(dpy), POLLIN, 0}};
+      for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
+      poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, frame_ms() - spent));
     }
     if (working) {
       worker.join();
@@ -3340,6 +3615,7 @@ struct App {
       m.text = trim(m.text);
       if (!m.text.empty()) store.append_history(m);
     }
+    remote.stop();
     XDestroyImage(img);
     XCloseDisplay(dpy);
     if (picking || listing) {
