@@ -436,6 +436,29 @@ static void test_mediagen() {
   CHECK(addon_request("add music generation", a) && a == "audio");
 }
 
+static void test_model_requests() {
+  ModelRequest r;
+  CHECK(model_request("switch the image model to SD-Turbo", r) && r.kind == "image" && r.target == "SD-Turbo" && !r.add);
+  CHECK(model_request("Can you add the voice model owner/repo-GGUF?", r) && r.kind == "voice" && r.target == "owner/repo-GGUF" && r.add);
+  CHECK(model_request("download a video model", r) && r.kind == "video" && r.target.empty());
+  CHECK(model_request("change my chat model", r) && r.kind == "text" && r.target.empty());
+  CHECK(model_request("switch models", r) && r.kind == "text" && r.target.empty());
+  CHECK(model_request("switch to the Qwen model", r) && r.kind == "text" && r.target == "Qwen");
+  CHECK(model_request("use https://example.com/x.gguf as the audio model", r) && r.kind == "audio" && r.target == "https://example.com/x.gguf");
+  CHECK(model_request("change the text model to owner/repo on Hugging Face and pick the one that best fits my system", r) && r.kind == "text" && r.target == "owner/repo");
+  CHECK(model_request("install a new vision model", r) && r.kind == "vision" && r.target.empty());
+  CHECK(model_request("download the music model Stable Audio", r) && r.kind == "audio" && r.target == "Stable Audio");
+  CHECK(!model_request("add a new vision model type", r));
+  CHECK(!model_request("use a model to predict the weather", r));
+  CHECK(!model_request("what model are you", r));
+  Specs s;
+  s.ram_total = 16000000000LL, s.ram_free = 12000000000LL, s.disk_free = 100000000000LL, s.cpus = 4, s.avx2 = true;
+  auto v = suggest_models(chat_ladder(), s);
+  CHECK(v.size() == 3 && v[0] == 2);
+  CHECK(suggest_models(image_ladder(), s).size() == 3);
+  CHECK(pick_projector({{"a.gguf", 1}, {"mmproj-f16.gguf", 1}, {"mmproj-Q8_0.gguf", 1}}) == 2);
+}
+
 static void test_addons() {
   std::string a;
   CHECK(addon_request("Add voice", a) && a == "voice");
@@ -757,6 +780,7 @@ int main() {
   test_imagegen();
   test_mediagen();
   test_addons();
+  test_model_requests();
   test_style();
   test_filesearch();
   test_workflows();

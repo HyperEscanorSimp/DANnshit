@@ -44,3 +44,17 @@ int suggest_model(const std::vector<Candidate> &ladder, const Specs &s);
 bool addon_request(const std::string &text, std::string &arg);
 // The best candidate that fits `s` and improves on the model at `current`. Returns -1 if none.
 int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const std::string &current, int64_t current_size);
+
+// A plain-text request to add or switch a model.
+struct ModelRequest {
+  std::string kind;    // text, vision, voice, image, video or audio
+  std::string target;  // a name, owner/repo, https link or local path, or "" for none
+  std::string extra;   // a second link or path, such as a projector
+  bool add = false;    // the user asked to add or download
+  bool typed = false;  // the user named the model type
+};
+bool model_request(const std::string &text, ModelRequest &r);
+// Up to `n` candidates of a ladder that fit `s`, best first.
+std::vector<int> suggest_models(const std::vector<Candidate> &ladder, const Specs &s, size_t n = 3);
+// The projector file that goes with a model in the same repository, or -1.
+int pick_projector(const std::vector<RepoFile> &files);

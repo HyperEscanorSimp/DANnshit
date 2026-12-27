@@ -172,7 +172,8 @@ The default model is LFM3 1.7B (Q4_K_M, 1.1 GB). It was the most reliable tool c
 - `/download https://example.com/model.gguf` downloads from any HTTPS link to a `.gguf` file.
 - `/hf owner/repository` lists the GGUF files in a Hugging Face repository, for example `/hf TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF`. `/hf 4` downloads and loads the fourth file.
 - You can also ask in chat, such as "change the text model to unsloth/Qwen3-1.7B-GGUF on Hugging Face and pick the one that best fits my system." DAN picks the GGUF file that fits your free RAM, CPU, and free disk space, shows it, and downloads and switches to it after you confirm. Background tasks cannot download models.
-- `/upgrade chat` or `/upgrade vision`, or the Upgrade buttons in the Models drawer, re-check your free RAM, CPU, and free disk space and offer the best recommended model that now fits and improves on the one in use. Nothing downloads until you confirm.
+- `/upgrade model` and `/upgrade chat|vision|voice|image|video|audio`, or the Upgrade buttons in the Models drawer, re-check your free RAM, CPU, and free disk space and list a few models that fit. Type a number or pick one in the Models drawer. Nothing downloads until you confirm.
+- Every model type can be added or switched in plain text, such as "switch the image model to SD-Turbo" or "add the voice model owner/repo". You can name a recommended model, a Hugging Face repository, an https:// link to a .gguf file, or a local .gguf path. If you don't name a model, as in "add a video model", DAN suggests a few that fit. Vision and voice models need an mmproj file, video models must be Wan GGUF files, and audio models must be audio.cpp GGUF files.
 - `/model delete 2` deletes a model file after you confirm. `/model delete` deletes the one in use.
 - From a terminal: `matrixchat /path/to/model.gguf`.
 

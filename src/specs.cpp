@@ -171,6 +171,10 @@ const std::vector<Candidate> &voice_ladder() {
        HF "ggml-org/Kokoro-82M-GGUF/resolve/main/mmproj-Kokoro-82M-F16.gguf", 270},
       {"LFM3-Audio 2B", HF "LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/LFM3-Audio-2B-Q4_K_M.gguf",
        HF "LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/mmproj-LFM3-Audio-2B-Q8_0.gguf", 1404},
+      {"Qwen3-ASR 0.6B (listens only)", HF "ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf",
+       HF "ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", 1018},
+      {"LFM2-Audio 1.5B", HF "ggml-org/LFM2-Audio-1.5B-GGUF/resolve/main/LFM2-Audio-1.5B-Q8_0.gguf",
+       HF "ggml-org/LFM2-Audio-1.5B-GGUF/resolve/main/mmproj-LFM2-Audio-1.5B-Q8_0.gguf", 1578},
   };
   return v;
 }
@@ -179,6 +183,8 @@ const std::vector<Candidate> &image_ladder() {
   static const std::vector<Candidate> v = {
       {"SDXS 512", HF "concedo/sdxs-512-tinySDdistilled-GGUF/resolve/main/sdxs-512-tinySDdistilled_Q8_0.gguf", nullptr, 683},
       {"SD-Turbo", HF "Green-Sky/SD-Turbo-GGUF/resolve/main/sd_turbo-f16-q8_0.gguf", nullptr, 2023},
+      {"Stable Diffusion 1.5", HF "second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf", nullptr, 1566},
+      {"SDXL-Turbo", HF "OlegSkutte/sdxl-turbo-GGUF/resolve/main/sd_xl_turbo_1.0.q8_0.gguf", nullptr, 4098},
   };
   return v;
 }
@@ -234,6 +240,10 @@ int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const str
 
 int suggest_model(const std::vector<Candidate> &ladder, const Specs &s) {
   if (&ladder == &image_ladder()) return suggest_image(s);
+  if (&ladder == &voice_ladder()) {
+    int64_t budget = model_budget(s);
+    return budget >= 1404000000LL ? 1 : budget >= 270000000LL ? 0 : -1;
+  }
   if (&ladder == &audio_ladder()) {
     int64_t budget = ladder_budget(ladder, s);
     if (budget >= 3582000000LL && s.cpus >= 12) return 2;
@@ -297,4 +307,169 @@ bool addon_request(const string &text, string &arg) {
     return true;
   }
   return false;
+}
+
+std::vector<int> suggest_models(const std::vector<Candidate> &ladder, const Specs &s, size_t n) {
+  std::vector<int> out;
+  int best = suggest_model(ladder, s);
+  int64_t budget = ladder_budget(ladder, s);
+  if (best >= 0) out.push_back(best);
+  std::vector<int> rest;
+  for (size_t i = 0; i < ladder.size(); i++)
+    if ((int)i != best && (int64_t)ladder[i].mb * 1000000 <= budget) rest.push_back((int)i);
+  std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return ladder[a].mb > ladder[b].mb; });
+  for (int i : rest)
+    if (out.size() < n) out.push_back(i);
+  return out;
+}
+
+int pick_projector(const std::vector<RepoFile> &files) {
+  int best = -1, top = -1;
+  for (size_t i = 0; i < files.size(); i++) {
+    string n = lower(base_name(files[i].path));
+    if (n.find("mmproj") == string::npos) continue;
+    int r = n.find("q8") != string::npos ? 3 : n.find("f16") != string::npos ? 2 : 1;
+    if (r > top) top = r, best = (int)i;
+  }
+  return best;
+}
+
+static string kind_word(const string &w) {
+  if (w == "chat" || w == "text" || w == "language" || w == "llm" || w == "main") return "text";
+  if (w == "vision" || w == "visual" || w == "vlm") return "vision";
+  if (w == "voice" || w == "speech" || w == "tts" || w == "asr") return "voice";
+  if (w == "image" || w == "images" || w == "picture" || w == "drawing" || w == "art") return "image";
+  if (w == "video" || w == "videos" || w == "animation") return "video";
+  if (w == "audio" || w == "music" || w == "sound" || w == "sfx" || w == "sounds") return "audio";
+  return "";
+}
+
+bool model_request(const string &text, ModelRequest &r) {
+  r = ModelRequest();
+  string t = trim(text);
+  if (t.empty() || t.size() > 400 || t.find('\n') != string::npos) return false;
+  while (!t.empty() && string(".?!").find(t.back()) != string::npos) t.pop_back();
+  for (const char *p : {"please ", "can you ", "could you ", "would you ", "dan, ", "hey dan, ", "i want to ", "i'd like to ", "i would like to ", "let's ", "lets "})
+    if (lower(t).rfind(p, 0) == 0) t = trim(t.substr(string(p).size()));
+  std::vector<string> tok;
+  std::istringstream in(t);
+  for (string w; in >> w;) {
+    while (!w.empty() && string(",;:\"'`()<>").find(w.back()) != string::npos) w.pop_back();
+    while (!w.empty() && string("\"'`(<").find(w.front()) != string::npos) w.erase(0, 1);
+    if (!w.empty()) tok.push_back(w);
+  }
+  if (tok.size() < 2 || tok.size() > 30) return false;
+  string verb = lower(tok[0]);
+  size_t start = 1;
+  if (verb == "set" && lower(tok[1]) == "up") verb = "setup", start = 2;
+  bool add = false;
+  if (verb == "add" || verb == "install" || verb == "download" || verb == "get" || verb == "fetch" || verb == "setup") add = true;
+  else if (!(verb == "switch" || verb == "change" || verb == "swap" || verb == "use" || verb == "load" || verb == "select" ||
+             verb == "choose" || verb == "pick" || verb == "set" || verb == "replace" || verb == "try" || verb == "upgrade"))
+    return false;
+
+  int model_at = -1;
+  string kind;
+  for (size_t i = start; i < tok.size(); i++) {
+    string w = lower(tok[i]);
+    if (w == "type" || w == "types" || w == "command" || w == "commands" || w == "how") return false;
+    if (w == "model" || w == "models" || w == "llm" || w == "vlm") {
+      if (model_at < 0) model_at = (int)i;
+      if (w == "vlm" && kind.empty()) kind = "vision";
+      if (w == "llm" && kind.empty()) kind = "text";
+    }
+  }
+  if (model_at < 0) return false;
+  // The kind is named just before "model", or after "for".
+  for (int i = model_at - 1; i >= (int)start && i >= model_at - 3 && kind.empty(); i--) kind = kind_word(lower(tok[i]));
+  int kind_end = -1;
+  if (kind.empty() && model_at + 2 < (int)tok.size() && lower(tok[model_at + 1]) == "for") {
+    kind = kind_word(lower(tok[model_at + 2]));
+    if (!kind.empty()) kind_end = model_at + 2;
+  }
+  for (size_t i = model_at + 1; i + 1 < tok.size() && kind.empty(); i++)
+    if (lower(tok[i]) == "as" || lower(tok[i]) == "for")
+      for (size_t j = i + 1; j < tok.size() && j <= i + 3; j++)
+        if (!kind_word(lower(tok[j])).empty()) {
+          kind = kind_word(lower(tok[j]));
+          break;
+        }
+  // "use X as the image model"
+  if (kind.empty())
+    for (size_t i = model_at + 1; i < tok.size(); i++)
+      if (lower(tok[i]) == "model" && i > 0) kind = kind_word(lower(tok[i - 1]));
+
+  for (size_t i = start; i < tok.size(); i++) {
+    const string &w = tok[i];
+    string lw = lower(w);
+    bool url = lw.rfind("https://", 0) == 0;
+    bool path = (w[0] == '/' || w.rfind("~/", 0) == 0 || w.rfind("./", 0) == 0) && lw.find(".gguf") != string::npos;
+    bool repo = !url && !path && w.find('/') != string::npos && w[0] != '/' && w[0] != '~' && w[0] != '.' && !hf_repo_id(w).empty() &&
+                (w.find('/', w.find('/') + 1) == string::npos || lw.find("huggingface.co/") != string::npos || lw.find("hf.co/") != string::npos);
+    if (url || path || repo) {
+      if (r.target.empty()) r.target = w;
+      else if (r.extra.empty()) r.extra = w;
+    }
+  }
+
+  if (r.target.empty()) {
+    // Words after "to"/"with", or the words between the verb and "model".
+    size_t from = tok.size(), to = tok.size();
+    for (size_t i = model_at + 1; i < tok.size(); i++) {
+      string w = lower(tok[i]);
+      if (w == "to" || w == "with" || w == "named" || w == "called") {
+        from = i + 1;
+        break;
+      }
+    }
+    if (from == tok.size()) {
+      if (model_at > (int)start) from = start, to = model_at;
+      else from = model_at + 1;
+      if (from == (size_t)model_at + 1 && kind_end > 0) from = kind_end + 1;
+    }
+    static const char *const filler[] = {"the", "a", "an", "my", "your", "to", "me", "new", "another", "different", "other",
+                                         "better", "best", "good", "some", "one", "please", "now", "generation", "generating",
+                                         "effect", "effects", "over", "back", "for", "of", "this", "that", "current", "model",
+                                         "models", "dan", "dan's", "compatible", "smaller", "bigger", "larger", "faster",
+                                         "smarter", "newer", "latest", "recommended", "suggested", "which", "what", "any",
+                                         "it", "as", "on", "in", "from", "and", "up", "into", "add-on", "addon", "i", "want",
+                                         "something", "else", "again", "here", "please.", "download", "install", "switch",
+                                         "change", "use", "load", "get", "add", "set", "next", "previous", "default", "old"};
+    string name;
+    for (size_t i = from; i < to; i++) {
+      string w = lower(tok[i]);
+      if (w == "and" || w == "please" || w == "for" || w == "that" || w == "which" || w == "so" || w == "because") break;
+      if (w == "on" || w == "from") break;
+      bool skip = !kind_word(w).empty() && (int)i < model_at && model_at - (int)i <= 3;
+      for (const char *f : filler) skip |= w == f;
+      if (!skip) name += (name.empty() ? "" : " ") + tok[i];
+    }
+    // "download the image model SD-Turbo"
+    if (name.empty() && to == (size_t)model_at && model_at + 1 < (int)tok.size() && kind_end < 0) {
+      string w = lower(tok[model_at + 1]);
+      bool skip = false;
+      for (const char *f : filler) skip |= w == f;
+      if (!skip && w != "that" && w != "which" && w != "with" && w != "is")
+        for (size_t i = model_at + 1; i < tok.size(); i++) {
+          string x = lower(tok[i]);
+          if (x == "and" || x == "please" || x == "for" || x == "from" || x == "on" || x == "that") break;
+          name += (name.empty() ? "" : " ") + tok[i];
+        }
+    }
+    r.target = name;
+  }
+  if (verb == "upgrade" && !r.target.empty()) return false;
+  if (r.target.find('/') == string::npos && model_at > (int)start && (lower(tok[model_at - 1]) == "a" || lower(tok[model_at - 1]) == "an") &&
+      model_at + 1 < (int)tok.size() && lower(tok[model_at + 1]) == "to")
+    return false;  // "use a model to predict ..."
+  if (kind.empty() && r.target.find('/') == string::npos) {
+    // Without a model type, only short requests clearly about switching models count.
+    if (tok.size() > 10 || verb == "try" || verb == "set" || verb == "replace") return false;
+    if (r.target.empty() && (verb == "use" || verb == "get" || verb == "add" || verb == "pick" || verb == "choose" || verb == "select")) return false;
+    if (r.target.empty() && (size_t)model_at + 1 < tok.size() && lower(tok.back()) != "please" && lower(tok.back()) != "now") return false;
+  }
+  r.kind = kind.empty() ? "text" : kind;
+  r.typed = !kind.empty();
+  r.add = add;
+  return true;
 }

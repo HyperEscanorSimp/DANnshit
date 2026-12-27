@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
@@ -1838,60 +1839,22 @@ struct App {
   }
 
   void upgrade_command(const std::string &arg) {
-    std::string a = lower(arg);
-    if (a == "audio" || a == "music" || a == "sound") {
-      auto list = audio_models(store.data_dir);
-      std::string cur = media_model("audio", list);
-      const auto &l = audio_ladder();
-      Specs sp = read_specs(store.data_dir);
-      int i = suggest_model(l, sp);
-      if (i >= 0 && !cur.empty() && best_upgrade(l, sp, cur, bytes_of(cur)) != i) i = -1;
-      if (i < 0) return notice("No better audio model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
-      return offer_audio_model(l[i], "");
-    }
-    if (a == "video" || a == "videos") {
-      std::string cur = video_model();
-      const auto &l = video_ladder();
-      Specs sp = read_specs(store.data_dir);
-      int i = suggest_model(l, sp);
-      if (i >= 0 && !cur.empty() && best_upgrade(l, sp, cur, bytes_of(cur) + bytes_of(video_encoder(store.data_dir))) != i) i = -1;
-      if (i < 0) return notice("No better video model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
-      return offer_video_model(l[i], "");
-    }
-    if (a == "voice" || a == "image" || a == "images") {
-      bool v = a == "voice";
-      std::string cur = v ? voice_for(true).path : image_model();
-      if (v && cur.empty()) cur = voice_for(false).path;
-      const auto &l = v ? voice_ladder() : image_ladder();
-      Specs sp = read_specs(store.data_dir);
-      int i = suggest_model(l, sp);
-      if (i >= 0 && !cur.empty() && best_upgrade(l, sp, cur, bytes_of(cur)) != i) i = -1;
-      if (i < 0) return notice("No better " + std::string(v ? "voice" : "image") + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
-      return v ? offer_voice_model(l[i], "") : offer_image_model(l[i], "");
-    }
-    bool vis = a == "vision";
-    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat|vision|voice|image|video|audio");
+    std::istringstream in(arg);
+    std::string a;
+    in >> a;
+    std::string rest = trim(arg.substr(std::min(arg.size(), a.size())));
+    a = lower(a);
+    if (a == "pick") return pick_choice(rest);
+    std::string kind = a.empty() ? "text" : addon_name(a);
+    if (kind.empty()) return notice("Usage: /upgrade model|chat|vision|voice|image|video|audio [model]");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
-    Specs sp = read_specs(store.data_dir);
-    std::string cur = vis ? (vision_ready() ? vision.model : "") : model_path;
-    int64_t size = cur.empty() ? 0 : bytes_of(cur) + (vis ? bytes_of(vision.mmproj) : 0);
-    const auto &ladder = vis ? vision_ladder() : chat_ladder();
-    int i = best_upgrade(ladder, sp, cur, size);
-    std::string kind = vis ? "vision" : "chat";
-    if (i < 0)
-      return notice("No better " + kind + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
-    Candidate c = ladder[i];
-    std::string name = url_model_name(c.url);
-    std::string folder = name.substr(0, name.size() - 5);
-    std::string dest = (vis ? vision.dir() + "/" + folder : models_dir(store.data_dir)) + "/" + name;
-    bool have = file_exists(dest) && (!vis || file_exists(vision.dir() + "/" + folder + "/" + url_model_name(c.proj)));
-    std::string body = std::string(have ? "Switch to " : "Download and switch to ") + c.name + "  (" +
-                       human_size(c.mb * 1e6) + ")\n\nCurrent: " + (cur.empty() ? "none" : base_name(cur)) +
-                       "\nNew: " + name + "\nChecked: " + describe_specs(sp) + ".";
-    ask_prompt("Upgrade the " + kind + " model?", body, have ? "[Y] Switch" : "[Y] Download", [this, c, vis, folder] {
-      if (vis) download_vision(c.url, c.proj, folder);
-      else download_model(c.url);
-    });
+    if (rest.empty()) return show_choices(kind, false);
+    ModelRequest r;
+    r.kind = kind, r.typed = true, r.add = true;
+    size_t sp = rest.find(' ');
+    if (sp != std::string::npos && rest.find('/') != std::string::npos) r.target = rest.substr(0, sp), r.extra = trim(rest.substr(sp + 1));
+    else r.target = rest;
+    handle_model_request(r, true);
   }
 
   // ---------- Isolated jobs ----------
@@ -3228,7 +3191,7 @@ struct App {
   void offer_voice(const std::string &why) {
     Specs sp = read_specs(store.data_dir);
     const auto &l = voice_ladder();
-    int i = best_upgrade(l, sp, "", 0);
+    int i = suggest_model(l, sp);
     if (i < 0) return notice(why + " No voice model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
     offer_voice_model(l[i], why);
   }
@@ -3900,6 +3863,326 @@ struct App {
     if (!b.empty() && i < 0) return addons_command("suggest " + kind);
     if (i < 0) return notice("No " + kind + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
     offer_candidate(kind, l[i]);
+  }
+
+  // ---------- Adding and switching models of any type ----------
+
+  struct Choice {
+    std::string kind, label, path;  // path is set for an installed model
+    int cand = -1;
+    int cat = -1;  // an entry of kCatalog
+  };
+  std::vector<Choice> choices;
+  int choice_chat = -1;
+  std::deque<std::string> kept;  // storage for candidates the user named
+
+  const char *keep(const std::string &v) {
+    kept.push_back(v);
+    return kept.back().c_str();
+  }
+
+  static std::string kind_label(const std::string &k) { return k == "text" ? "chat" : k; }
+
+  std::vector<std::string> models_of(const std::string &kind) {
+    std::vector<std::string> v;
+    if (kind == "vision") for (auto &m : vision.list()) v.push_back(m.path);
+    else if (kind == "voice") for (auto &m : voice_models(store.data_dir)) v.push_back(m.path);
+    else if (kind == "image") v = image_models(store.data_dir);
+    else if (kind == "video") v = video_models(store.data_dir);
+    else if (kind == "audio") v = audio_models(store.data_dir);
+    else v = known_models();
+    return v;
+  }
+
+  void use_model_of(const std::string &kind, const std::string &path) {
+    if (kind == "text") return switch_model(path);
+    if (kind == "vision") {
+      for (auto &m : vision.list())
+        if (m.path == path) use_vision(m.path, m.mmproj);
+    } else {
+      if (kind == "voice") ear.unload();
+      store.cfg.extra[kind] = path;
+      store.save_config();
+    }
+    notice("Using the " + kind + " model " + base_name(path) + ".");
+  }
+
+  void confirm_switch(const std::string &kind, const std::string &path) {
+    std::string cur = installed_for(kind);
+    if (cur == path) return notice("You are already using " + base_name(path) + ".");
+    ask_prompt("Switch " + kind_label(kind) + " models?", "Current: " + (cur.empty() ? "none" : base_name(cur)) + "\nNew: " + base_name(path) +
+               "  (" + file_size(path) + ")", "[Y] Switch", [this, kind, path] { use_model_of(kind, path); });
+  }
+
+  void show_choices(const std::string &kind, bool installed) {
+    Specs sp = read_specs(store.data_dir);
+    const auto &l = ladder_for(kind);
+    std::string cur = installed_for(kind);
+    choices.clear();
+    choice_chat = store.chat;
+    if (installed)
+      for (auto &m : models_of(kind))
+        if (m != cur && choices.size() < 3) choices.push_back({kind, base_name(m) + "  (installed)", m, -1});
+    for (int i : suggest_models(l, sp, 4)) {
+      std::string f = url_model_name(l[i].url);
+      if (f == base_name(cur)) continue;
+      bool dup = false;
+      for (auto &c : choices) dup |= !c.path.empty() && base_name(c.path) == f;
+      if (dup || choices.size() >= 5) continue;
+      choices.push_back({kind, std::string(l[i].name) + "  " + human_size(l[i].mb * 1e6), "", i});
+    }
+    if (kind == "text")
+      for (size_t i = 0; i < kCatalog.size() && choices.size() < 3; i++) {
+        std::string f = url_model_name(kCatalog[i].url);
+        double gb = std::atof(kCatalog[i].size);
+        bool dup = f == base_name(cur);
+        for (auto &c : choices)
+          dup |= (!c.path.empty() && base_name(c.path) == f) || (c.cand >= 0 && url_model_name(l[c.cand].url) == f);
+        if (!dup && gb * 1e9 <= model_budget(sp)) choices.push_back({kind, std::string(kCatalog[i].name) + "  " + kCatalog[i].size, "", -1, (int)i});
+      }
+    if (choices.empty())
+      return notice("No " + kind_label(kind) + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    std::string o = kind_label(kind) + " models that fit this computer (" + describe_specs(sp) + "):";
+    o[0] = (char)std::toupper((unsigned char)o[0]);
+    if (!cur.empty()) o += "\nIn use: " + base_name(cur);
+    for (size_t i = 0; i < choices.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + choices[i].label;
+    notice(o + "\nType a number to pick one, or choose it in the Models drawer.");
+  }
+
+  void pick_choice(const std::string &n) {
+    int i = index_arg(trim(n), choices.size());
+    if (i < 0) return notice("Pick a number from 1 to " + std::to_string(choices.size()) + ".");
+    Choice c = choices[i];
+    choices.clear();
+    if (!c.path.empty()) return confirm_switch(c.kind, c.path);
+    if (c.cat >= 0) {
+      const CatalogModel &m = kCatalog[c.cat];
+      return offer_candidate(c.kind, {m.name, m.url, nullptr, (int)(std::atof(m.size) * 1000)});
+    }
+    offer_candidate(c.kind, ladder_for(c.kind)[c.cand]);
+  }
+
+  // Whether a model file name looks usable for a model type.
+  static std::string unfit_model(const std::string &kind, const std::string &name) {
+    std::string n = lower(name);
+    auto has = [&](const char *k) { return n.find(k) != std::string::npos; };
+    if (has("mmproj")) return name + " is a projector file. Name the model itself.";
+    if (kind == "video" && !has("wan"))
+      return name + " does not look like a Wan video model. Video generation works with Wan 2.1 and Wan 2.2 TI2V GGUF models.";
+    if (kind == "video" && (has("umt5") || has("t5xxl") || has("vae"))) return name + " is a companion file. Name the video model itself.";
+    if (kind == "image" && (has("wan2") || has("vae") || has("t5xxl") || has("clip_l") || has("lora")))
+      return name + " does not look like a complete image model.";
+    return "";
+  }
+
+  void offer_custom(const std::string &kind, const std::string &url, const std::string &proj, int64_t bytes, const std::string &why) {
+    std::string name = url_model_name(url);
+    std::string bad = unfit_model(kind, name);
+    if (!bad.empty()) return notice(bad);
+    Candidate c{keep(name), keep(url), proj.empty() ? nullptr : keep(proj), (int)std::max<int64_t>(1, bytes / 1000000)};
+    if (kind == "vision") return offer_vision_model(c, why);
+    if (kind == "voice") return offer_voice_model(c, why);
+    if (kind == "image") return offer_image_model(c, why);
+    if (kind == "video") {
+      c.mb += 2881;
+      return offer_video_model(c, why);
+    }
+    if (kind == "audio") return offer_audio_model(c, why);
+    bool have = file_exists(models_dir(store.data_dir) + "/" + name);
+    ask_prompt("Use this chat model?", (why.empty() ? "" : why + "\n\n") + (have ? "Switch to " : "Download and switch to ") + name +
+               (bytes > 0 ? "  (" + human_size((double)bytes) + ")" : "") + "\n\nCurrent: " + (model_path.empty() ? "none" : base_name(model_path)),
+               have ? "[Y] Switch" : "[Y] Download", [this, url] { download_model(url); });
+  }
+
+  void repo_model(const std::string &kind, const std::string &id, const std::string &file) {
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    found_files.clear();
+    run_job("looking up " + id + "...", [this, id] {
+      std::string err;
+      found_files = hf_list(id, err);
+      worker_result = err;
+    }, [this, kind, id, file] {
+      if (!worker_result.empty()) return notice(worker_result);
+      Specs sp = read_specs(store.data_dir);
+      bool media = kind == "video" || kind == "audio";
+      Specs fit = sp;
+      if (media) fit.cpus = 1000, fit.avx2 = true;
+      std::vector<RepoFile> usable;
+      for (auto &f : found_files)
+        if (unfit_model(kind, base_name(f.path)).empty()) usable.push_back(f);
+      std::string why;
+      int i = -1;
+      if (!file.empty()) {
+        for (size_t k = 0; k < found_files.size(); k++)
+          if (found_files[k].path == file) usable = {found_files[k]}, i = 0;
+        if (i < 0) return notice("Could not find " + file + " in " + id + ".");
+      } else {
+        i = best_gguf(usable, fit, why);
+      }
+      if (media && !why.empty()) {
+        size_t at = why.find(describe_specs(fit));
+        if (at != std::string::npos) why.replace(at, describe_specs(fit).size(), describe_specs(sp));
+      }
+      if (i < 0) return notice(id + ": " + (usable.empty() ? "It has no " + kind_label(kind) + " model files DAN can use." : why));
+      const RepoFile f = usable[i];
+      std::string url = hf_file_url(id, f.path), proj;
+      int64_t bytes = f.size;
+      if (kind == "vision" || kind == "voice") {
+        int p = pick_projector(found_files);
+        if (p < 0) return notice(id + " has no mmproj file, so it cannot be used as a " + kind + " model.");
+        proj = hf_file_url(id, found_files[p].path);
+        bytes += found_files[p].size;
+      }
+      if (url_model_name(url).empty()) return notice("That file cannot be downloaded.");
+      offer_custom(kind, url, proj, bytes, "From huggingface.co/" + id + (why.empty() || why.rfind("Picked to fit", 0) == 0 ? "" : "\n" + why));
+    });
+  }
+
+  void local_model(const std::string &kind, const std::string &given, const std::string &extra) {
+    std::string path = real_path(expand_path(given));
+    if (!file_exists(path) || !is_gguf(path)) return notice(given + " is not a GGUF model file.");
+    std::string name = base_name(path), bad = unfit_model(kind, name);
+    if (!bad.empty()) return notice(bad);
+    if (kind == "text") return confirm_switch(kind, path);
+    std::string proj;
+    if (kind == "vision" || kind == "voice") {
+      if (!extra.empty()) proj = real_path(expand_path(extra));
+      else {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(std::filesystem::path(path).parent_path(), ec), end; !ec && it != end; it.increment(ec))
+          if (is_mmproj(it->path().string()) && lower(it->path().extension().string()) == ".gguf") proj = it->path().string();
+      }
+      if (proj.empty() || !file_exists(proj) || !is_gguf(proj))
+        return notice("Put the model's mmproj .gguf file in the same folder, or name it too.");
+    }
+    std::string dir = kind == "vision" ? vision.dir() + "/" + name.substr(0, name.size() - 5)
+                    : kind == "voice" ? store.data_dir + "/voice/" + name.substr(0, name.size() - 5) : store.data_dir + "/" + kind;
+    ask_prompt("Add this " + kind + " model?", "Use " + path + "  (" + file_size(path) + ") as the " + kind + " model.", "[Y] Add",
+               [this, kind, path, proj, dir, name] {
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      auto link = [&](const std::string &src, const std::string &dst) {
+        if (file_exists(dst)) return;
+        std::error_code e;
+        std::filesystem::create_hard_link(src, dst, e);
+        if (e) std::filesystem::create_symlink(src, dst, e);
+      };
+      std::string dst = dir + "/" + name;
+      link(path, dst);
+      if (!file_exists(dst)) return notice("Could not add " + name + ".");
+      if (!proj.empty()) {
+        std::string pn = base_name(proj);
+        if (!is_mmproj(pn)) pn = "mmproj-" + pn;
+        link(proj, dir + "/" + pn);
+        if (kind == "vision") {
+          use_vision(dst, dir + "/" + pn);
+          return notice("Using the vision model " + name + ".");
+        }
+      }
+      use_model_of(kind, dst);
+      bool need = (kind == "image" || kind == "video") ? image_engine(store.data_dir).empty() : kind == "audio" && audio_engine(store.data_dir).empty();
+      if (need) {
+        bool au = kind == "audio";
+        std::string pkg = au ? store.data_dir + "/audio/engine.tgz" : store.data_dir + "/image/engine.zip", data = store.data_dir;
+        ask_prompt("Download the engine?", std::string("This model needs the ") + (au ? "audio.cpp" : "stable-diffusion.cpp") + " engine from GitHub.",
+                   "[Y] Download", [this, au, pkg, data] {
+          fetch_files({{au ? kAudioEngineUrl : kImageEngineUrl, pkg}}, [this, au, pkg, data] {
+            run_job("installing the engine...", [this, au, pkg, data] { media_err = au ? install_audio_engine(data, pkg) : install_image_engine(data, pkg); },
+                    [this] { notice(media_err.empty() ? "The engine is ready." : media_err); });
+          });
+        });
+      }
+    });
+  }
+
+  // Handles a model request. Returns false to leave it to the chat model.
+  bool handle_model_request(const ModelRequest &r, bool forced = false) {
+    const std::string &kind = r.kind, &t = r.target;
+    if (t.empty()) {
+      show_choices(kind, !r.add);
+      return true;
+    }
+    std::string lt = lower(t);
+    if (lt.rfind("https://", 0) == 0) {
+      std::string url = t;
+      size_t b = url.find("/blob/");
+      if (lt.find("huggingface.co/") != std::string::npos && b != std::string::npos) url.replace(b, 6, "/resolve/");
+      if (url_model_name(url).empty()) {
+        std::string id = lt.find("huggingface.co/") != std::string::npos ? hf_repo_id(url) : "";
+        if (id.empty()) {
+          notice("Give an https:// link that ends in .gguf, or a Hugging Face repository.");
+          return true;
+        }
+        repo_model(kind, id, "");
+        return true;
+      }
+      if (kind == "vision" || kind == "voice") {
+        if (!url_model_name(r.extra).empty()) {
+          offer_custom(kind, url, r.extra, 0, "From " + url);
+          return true;
+        }
+        size_t res = url.find("/resolve/main/");
+        std::string id = lt.find("huggingface.co/") != std::string::npos ? hf_repo_id(url) : "";
+        if (id.empty() || res == std::string::npos) {
+          notice("Name the mmproj .gguf link for this " + kind + " model too.");
+          return true;
+        }
+        repo_model(kind, id, url.substr(res + 14));
+        return true;
+      }
+      size_t res = url.find("/resolve/main/");
+      std::string id = lt.find("huggingface.co/") != std::string::npos ? hf_repo_id(url) : "";
+      if (!id.empty() && res != std::string::npos) repo_model(kind, id, url.substr(res + 14));
+      else offer_custom(kind, url, "", 0, "From " + url);
+      return true;
+    }
+    if (t[0] == '/' || t.rfind("~/", 0) == 0 || t.rfind("./", 0) == 0) {
+      local_model(kind, t, r.extra);
+      return true;
+    }
+    if (t.find('/') != std::string::npos && !hf_repo_id(t).empty()) {
+      repo_model(kind, hf_repo_id(t), "");
+      return true;
+    }
+    auto have = models_of(kind);
+    std::string err;
+    int i = find_model(have, t, err);
+    if (i >= 0 && !r.add) {
+      confirm_switch(kind, have[i]);
+      return true;
+    }
+    const auto &l = ladder_for(kind);
+    std::vector<std::string> names;
+    for (auto &c : l) names.push_back(std::string(c.name) + " " + url_model_name(c.url));
+    int k = find_model(names, t, err);
+    if (k < 0) {
+      // Several variants of one family: take the first that fits.
+      int64_t budget = ladder_budget(l, read_specs(store.data_dir));
+      for (size_t j = 0; j < l.size(); j++) {
+        std::string e2;
+        if (find_model({names[j]}, t, e2) == 0 && (k < 0 || (int64_t)l[j].mb * 1000000 <= budget)) {
+          k = (int)j;
+          if ((int64_t)l[j].mb * 1000000 <= budget) break;
+        }
+      }
+    }
+    if (k >= 0) {
+      offer_candidate(kind, l[k]);
+      return true;
+    }
+    if (i >= 0) {
+      confirm_switch(kind, have[i]);
+      return true;
+    }
+    if (kind == "text")
+      for (auto &c : kCatalog)
+        if (find_model({std::string(c.name) + " " + url_model_name(c.url)}, t, err) == 0) {
+          offer_custom(kind, c.url, "", 0, std::string(c.name) + " (" + c.size + ")");
+          return true;
+        }
+    if (!forced && !r.typed) return false;
+    notice("DAN does not know a " + kind_label(kind) + " model called \"" + t + "\". Name a Hugging Face repository (owner/name), an https:// link to a .gguf file, or a local .gguf path.");
+    return true;
   }
 
   void draw_preview() {
@@ -5518,6 +5801,7 @@ struct App {
       case 2: {
         for (size_t i = 0; i < drawer_models.size(); i++)
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
+        for (size_t i = 0; i < choices.size(); i++) run(num(i) + ". " + choices[i].label, "/upgrade pick " + num(i));
         run("Upgrade chat model", "/upgrade chat");
         if (more("Suggested models")) {
           for (const char *k : {"text", "vision", "voice", "image", "video", "audio"}) {
@@ -6338,7 +6622,7 @@ struct App {
           "/queue [clear]     show or clear queued messages and tasks\n"
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
-          "/upgrade chat|vision|voice|image  offer a better model that fits this computer\n"
+          "/upgrade model|<type>  suggest models that fit this computer\n"
           "/addons [kind]     suggest models that fit and add or remove add-ons\n"
           "/foreground color <value>  change the green (name, #hex or r,g,b)\n"
           "/background color <value>  change the black\n"
@@ -6794,7 +7078,7 @@ struct App {
         {"/gpu", {"cuda", "off", "on", "remove", "vulkan"}},
         {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
-        {"/upgrade", {"audio", "chat", "image", "video", "vision", "voice"}},
+        {"/upgrade", {"audio", "chat", "image", "model", "video", "vision", "voice"}},
         {"/sound", {"download", "open", "play", "stop"}},
         {"/music", {"download", "play"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
@@ -6944,6 +7228,12 @@ struct App {
     if (!wf.empty() && flows.find(wf)) return run_flow(*flows.find(wf));
     std::string sk = attachment.empty() ? skill_request(line) : "";
     if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
+    if (!choices.empty()) {
+      if (choice_chat == store.chat && index_arg(line, choices.size()) >= 0) return pick_choice(line);
+      choices.clear();
+    }
+    ModelRequest mr;
+    if (!plain && !flow_step && attachment.empty() && model_request(line, mr) && handle_model_request(mr)) return;
     std::string addon;
     if (!plain && attachment.empty() && addon_request(line, addon)) return addons_command(addon);
     std::string subject = !plain && attachment.empty() ? image_request(line) : "";
