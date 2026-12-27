@@ -537,6 +537,12 @@ int main() {
     unsetenv("XDG_CONFIG_HOME");
     unsetenv("XDG_DATA_HOME");
   }
+  {
+    std::vector<Message> v = {{Role::User, "", 0, "Plan a trip to Paris"}, {Role::Notice, "", 0, "paris"}, {Role::Assistant, "", 0, "Rome"}};
+    auto h = find_in_chat(3, v, "paris");
+    CHECK(h.size() == 1 && h[0].chat == 3 && h[0].msg == 0 && h[0].at == 15 && h[0].len == 5);
+    CHECK(find_in_chat(3, v, "paris trip").size() == 1 && find_in_chat(3, v, "paris rome").empty());
+  }
   fs::remove_all(home);
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

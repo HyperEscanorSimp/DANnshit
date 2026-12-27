@@ -33,6 +33,14 @@ struct ChatInfo {
   std::string title;  // the chat's first message, or "" while it is empty
 };
 
+struct ChatHit {
+  int chat = 0;
+  size_t msg = 0, at = 0, len = 0;  // the match within that message's view
+  std::string snippet;
+};
+// Finds `query` in the views of `msgs`. Every word must appear in the same message.
+std::vector<ChatHit> find_in_chat(int chat, const std::vector<Message> &msgs, const std::string &query);
+
 // The title a chat gets from its first message.
 std::string chat_title(const std::string &text);
 

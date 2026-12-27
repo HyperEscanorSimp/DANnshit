@@ -227,6 +227,35 @@ bool looks_secret(const std::string &text) {
   return false;
 }
 
+std::vector<ChatHit> find_in_chat(int chat, const std::vector<Message> &msgs, const std::string &query) {
+  std::vector<ChatHit> hits;
+  std::string q = lower(trim(query));
+  std::vector<std::string> words;
+  std::istringstream in(q);
+  for (std::string w; in >> w;) words.push_back(w);
+  if (words.empty()) return hits;
+  for (size_t i = 0; i < msgs.size(); i++) {
+    if (msgs[i].role == Role::Notice) continue;
+    const std::string &v = msgs[i].view;
+    std::string l = lower(v);
+    size_t at = l.find(q), len = q.size();
+    if (at == std::string::npos) {
+      bool all = true;
+      for (auto &w : words) all &= l.find(w) != std::string::npos;
+      if (!all) continue;
+      at = l.find(words[0]), len = words[0].size();
+    }
+    size_t a = at > 40 ? at - 40 : 0, e = std::min(v.size(), at + len + 60);
+    while (a > 0 && ((unsigned char)v[a] & 0xC0) == 0x80) a--;
+    while (e < v.size() && ((unsigned char)v[e] & 0xC0) == 0x80) e++;
+    std::string s = v.substr(a, e - a);
+    for (char &c : s)
+      if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    hits.push_back({chat, i, at, len, (a ? "..." : "") + trim(s) + (e < v.size() ? "..." : "")});
+  }
+  return hits;
+}
+
 std::string chat_title(const std::string &text) {
   std::string o;
   for (char c : text) {

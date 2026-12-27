@@ -47,7 +47,7 @@ To remove it:
 
 Small drawers hang from the top edge of the window for **Chats**, **Actions**, **Models**, **Tasks**, **Peers** and **Settings**. Click one to open buttons for common actions and settings. Buttons that need more detail fill in the input box for you to finish. Destructive buttons need a second click. Esc or a click outside closes a drawer. Slash commands still work.
 
-You can keep several chats. Click **+ New** at the top right to start one. A chat's title is its first message. `/clear` clears only the current chat and removes its title until your next message. If a reply is running, switching chats waits until it finishes.
+You can keep several chats. Click **+ New** at the top right to start one. A chat's title is its first message. `/clear` clears only the current chat and removes its title until your next message. If a reply is running, switching chats waits until it finishes. `/find <words>`, Ctrl+F, or **Search chats** in the Chats drawer searches every chat, and `/find <n>` opens a result at the matching text.
 
 Type in the box and press Enter. While a reply or task runs, the status line shows an estimated time left. Anything you send meanwhile is queued and runs next. To run something right away, press Ctrl+Enter or start it with `/now`. The current reply or task pauses, your command runs first, and the paused work continues afterward without repeating actions it already performed. An action that is already running finishes before the pause. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to switch to fullscreen and back.
 
@@ -76,6 +76,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/chat new` or `/new` | Start a new chat (also Ctrl+T) |
 | `/chat <n>` | Open another chat |
 | `/chat delete [n]` | Delete a chat |
+| `/find <words>` | Search all chats |
 | `/clear` | Clear the current chat |
 | `/tools on` or `/tools off` | Allow or block PC actions |
 | `/quit` | Exit |

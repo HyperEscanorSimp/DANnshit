@@ -2380,6 +2380,18 @@ struct App {
     search_web(arg, false);
   }
 
+  static std::string find_query(const std::string &line) {
+    std::string l = lower(line);
+    for (const char *p : {"search my chats for ", "search chats for ", "search my past chats for ", "search past chats for ",
+                          "search my history for ", "search chat history for ", "search my chat history for "})
+      if (l.rfind(p, 0) == 0) {
+        std::string f = trim(line.substr(std::strlen(p)));
+        while (!f.empty() && (f.back() == '?' || f.back() == '.')) f.pop_back();
+        return trim(f);
+      }
+    return "";
+  }
+
   // Starts the reply to a message the user just sent.
   void chat_request(const std::string &line, bool remote_req) {
     std::string q = web_query(line);
@@ -2393,6 +2405,8 @@ struct App {
   int confirm_id = 0;
 
   void start_remote(const std::string &text) {
+    std::string f = find_query(text);
+    if (!f.empty()) return find_command(f);
     msgs.push_back({Role::User, text, text.size(), text});
     store.append_history(msgs.back());
     dirty = true;
@@ -3876,6 +3890,51 @@ struct App {
     go_chat(id);
   }
 
+  std::vector<ChatHit> hits;
+  std::string hits_for;
+
+  void find_command(const std::string &arg) {
+    if (arg.empty()) return notice("Usage: /find <words> searches all chats. /find <n> opens a result.");
+    int n = index_arg(arg, hits.size());
+    if (n >= 0) {
+      ChatHit h = hits[n];
+      bool ok = false;
+      for (auto &c : store.chats) ok |= c.id == h.chat;
+      if (!ok) return notice("That chat was deleted.");
+      go_chat(h.chat);
+      if (h.msg >= msgs.size() || h.at + h.len > msgs[h.msg].view.size()) return notice("That chat has changed. Search again.");
+      relayout();
+      for (size_t i = 0; i < lines.size(); i++)
+        if (lines[i].msg == (int)h.msg && !lines[i].ends.empty() && lines[i].ends.back() > h.at) {
+          scroll = (float)(i + 4) * lh;
+          scroll_v = 0;
+          scroll_by(0);
+          crawl_dirty = plane_dirty = true;
+          break;
+        }
+      sel_a = {(int)h.msg, h.at};
+      sel_b = {(int)h.msg, h.at + h.len};
+      return;
+    }
+    hits.clear();
+    hits_for = arg;
+    std::string o;
+    size_t total = 0;
+    for (auto &c : store.chats) {
+      auto list = store.load_chat(c.id);
+      for (auto &m : list) refresh_view(m, false);
+      auto found = find_in_chat(c.id, list, arg);
+      total += found.size();
+      for (size_t i = found.size(); i-- > 0 && hits.size() < 12;) {
+        hits.push_back(found[i]);
+        o += "\n" + std::to_string(hits.size()) + ". [" + shorten(c.title.empty() ? "(untitled)" : c.title, 24) + "] " + found[i].snippet;
+      }
+    }
+    if (hits.empty()) return notice("No chat mentions \"" + arg + "\".");
+    notice(std::to_string(total) + (total == 1 ? " match" : " matches") + " for \"" + arg + "\":" + o +
+           "\n/find <n> or the Chats drawer opens a result.");
+  }
+
   // ---------- Drawers ----------
 
   struct Btn {
@@ -3965,6 +4024,10 @@ struct App {
         }
         head("");
         run("New chat", "/chat new");
+        fill("Search chats", "/find ");
+        if (!hits.empty() && more("Results: " + hits_for, "hits"))
+          for (size_t i = 0; i < hits.size(); i++) run(hits[i].snippet, "/find " + num(i));
+        nested = false;
         sure("Clear chat", "/clear");
         sure("Delete chat", "/chat delete id:" + std::to_string(store.chat));
         break;
@@ -4759,6 +4822,7 @@ struct App {
           "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
           "/chat new|<n>      start a new chat or open another (/chats lists them)\n"
           "/chat delete <n>   delete a chat\n"
+          "/find <words>      search all chats (Ctrl+F); /find <n> opens a result\n"
           "/clear             clear the current chat\n"
           "/quit              exit\n"
           "Messages typed while the model is busy are queued. Ctrl+Enter runs one first and resumes the paused work after.\n"
@@ -5011,6 +5075,8 @@ struct App {
       notice("This chat was cleared.");
     } else if (cmd == "/chat" || cmd == "/chats") {
       chat_command(arg);
+    } else if (cmd == "/find") {
+      find_command(arg);
     } else if (cmd == "/new") {
       chat_command("new");
     } else if (cmd == "/quit" || cmd == "/exit") {
@@ -5124,7 +5190,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/find", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/split", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/vision", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -5253,6 +5319,8 @@ struct App {
     plane_dirty = true;
     if (command(line)) return;
 
+    std::string f = find_query(line);
+    if (!f.empty()) return find_command(f);
     std::string fact = auto_memory(line);
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
@@ -5311,11 +5379,12 @@ struct App {
         case XK_u: input.clear(); cursor = 0; return;
         case XK_a: cursor = 0; return;
         case XK_e: cursor = input.size(); return;
+        case XK_f: edit_in_input("/find "); return;
         case XK_c:
           if (has_sel()) copy_text(selected_text());
           else if (active >= 0) stop_reply();
           else if (looking) eye.cancel = true;
-        else if (working && job_done && job_stoppable) cancel_job();
+          else if (working && job_done && job_stoppable) cancel_job();
           else if (!input.empty()) copy_text(input);
           else copy_reply("");
           return;
@@ -5364,6 +5433,7 @@ struct App {
         else if (has_sel()) clear_sel();
         else if (active >= 0) stop_reply();
         else if (looking) eye.cancel = true;
+        else if (working && job_done && job_stoppable) cancel_job();
         else if (task_id) abort_task();
         else if (dl.active()) dl.cancel();
         return;
