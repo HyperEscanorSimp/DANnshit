@@ -90,7 +90,7 @@ Workflow *Workflows::find(const string &name) {
 string Workflows::put(const string &name, const std::vector<string> &steps) {
   string n = lower(trim(name));
   if (!good_name(n)) return "Name the workflow with letters, digits, - or _.";
-  for (const char *r : {"new", "edit", "add", "delete", "remove", "show", "list", "stop", "run"})
+  for (const char *r : {"new", "edit", "add", "delete", "remove", "show", "list", "stop", "run", "build", "save", "cancel", "undo", "last"})
     if (n == r) return "Choose another workflow name.";
   if (steps.empty()) return "Give at least one step.";
   if (steps.size() > 20) return "A workflow can have at most 20 steps.";

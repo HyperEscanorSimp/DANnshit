@@ -513,6 +513,12 @@ struct App {
         }
         if (before != t->failures || stop) tasks.save();
         tasks.log(id, task_log.empty() ? "(no output)" : trim(task_log));
+        if (notify_on()) {
+          std::string n = "Task " + std::to_string(id);
+          std::string title = stop ? n + " paused after 3 failures" : task_queued ? n + " needs your approval" : task_failed ? n + " failed" : n + " finished";
+          std::string body = trim(task_log);
+          notify_desktop("DAN: " + title, body.empty() ? brief(t->prompt) : body);
+        }
         if (stop)
           quiet_notice("Paused task " + std::to_string(id) + " after 3 failed runs in a row. /task results " +
                        std::to_string(id) + " shows why.");
@@ -524,6 +530,19 @@ struct App {
       review_after = false;
       review_next();
     }
+  }
+
+  bool notify_on() const { return store.cfg.get("notify", "on") != "off"; }
+
+  void notify_command(const std::string &arg) {
+    std::string a = lower(arg);
+    if (a == "on" || a == "off") {
+      store.cfg.extra["notify"] = a;
+      store.save_config();
+      if (a == "on") notify_desktop("DAN", "Notifications are on.");
+      return notice(a == "on" ? "DAN will show a desktop notification when a task finishes." : "Task notifications are off.");
+    }
+    notice(std::string("Task notifications are ") + (notify_on() ? "on" : "off") + ". /notify on|off changes this.");
   }
 
   time_t last_input = time(nullptr);
@@ -2577,6 +2596,41 @@ struct App {
 
   Workflows flows;
   bool flow_step = false;
+  bool building = false;  // collecting steps for a new workflow from the input box
+  std::vector<std::string> draft_steps;
+
+  void draft_add(const std::string &step) {
+    std::string e = bad_step(step);
+    if (!e.empty()) return notice(e);
+    if (draft_steps.size() >= 20) return notice("A workflow can have at most 20 steps.");
+    draft_steps.push_back(step);
+    notice("Step " + std::to_string(draft_steps.size()) + ": " + step);
+  }
+
+  void draft_end(bool save) {
+    if (!building) return;
+    if (save) {
+      if (draft_steps.empty()) return notice("Add at least one step first.");
+      std::string base;
+      for (unsigned char c : lower(draft_steps[0])) {
+        if (std::isalnum(c)) base += (char)c;
+        else if (!base.empty() && base.back() != '-') base += '-';
+        if (base.size() >= 20) break;
+      }
+      while (!base.empty() && base.back() == '-') base.pop_back();
+      if (base.empty()) base = "workflow";
+      std::string name = base;
+      for (int i = 2; flows.find(name) || !flows.put(name, draft_steps).empty(); i++) {
+        if (i > 60) return notice("Could not save the workflow.");
+        name = base + "-" + std::to_string(i);
+      }
+      notice("Saved workflow " + name + ". Run it from Actions > Workflows.");
+    } else {
+      notice("Cancelled the new workflow.");
+    }
+    building = false;
+    draft_steps.clear();
+  }
 
   bool flow_waiting() const {
     for (auto &w : waiting)
@@ -2617,6 +2671,26 @@ struct App {
     if (sub == "stop") {
       if (!flow_waiting()) return notice("No workflow is running.");
       return stop_flow();
+    }
+    if (sub == "build") {
+      building = true;
+      draft_steps.clear();
+      return notice("New workflow: type each step and press Enter. Press Enter on an empty line to save, or Esc to cancel.");
+    }
+    if (sub == "save") return draft_end(true);
+    if (sub == "cancel") return draft_end(false);
+    if (sub == "undo") {
+      if (draft_steps.empty()) return;
+      draft_steps.pop_back();
+      return notice("Removed the last step.");
+    }
+    if (sub == "last") {
+      for (size_t i = msgs.size(); i-- > 0;)
+        if (msgs[i].role == Role::User) {
+          if (!building) building = true, draft_steps.clear();
+          return draft_add(msgs[i].text);
+        }
+      return notice("There is no earlier message to add.");
     }
     if (sub == "new") {
       if (flows.find(name)) return notice("A workflow named " + name + " already exists. /workflow edit " + name + " changes it.");
@@ -4460,6 +4534,7 @@ struct App {
     }
     if (remote.on()) status = "[remote on]  " + status;
     if (plain_mode()) status = "[chat only]  " + status;
+    if (building) status = "[new workflow: " + std::to_string(draft_steps.size()) + " step(s)]  " + status;
     if (split) {
       int n = 0;
       for (auto &x : split->subs) n += x.done;
@@ -4508,7 +4583,7 @@ struct App {
     int x = cv.text(small, "> ", bx + pad, base, kGreen);
     int avail = (bx + bw - pad - x) / small.adv;
     if (input.empty()) {
-      cv.text(small, task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
+      cv.text(small, building ? "Type a workflow step and press Enter. Empty Enter saves." : task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
               base, kHint, bx + bw - pad);
       if ((int)(time_s * 2) % 2 == 0) cv.rect(x, base - small.asc, 2, small.height, kGreen);
       return;
@@ -4815,7 +4890,13 @@ struct App {
         if (more("Workflows")) {
           for (auto &f : flows.list) run(f.name, "/workflow run " + f.name);
           if (flow_waiting()) run("Stop workflow", "/workflow stop");
-          fill("New workflow", "/workflow new ");
+          if (!building) stay("New workflow", "/workflow build");
+          else {
+            stay("Save workflow (" + std::to_string(draft_steps.size()) + ")", "/workflow save");
+            stay("Add last message", "/workflow last");
+            if (!draft_steps.empty()) stay("Undo step", "/workflow undo");
+            stay("Cancel new workflow", "/workflow cancel");
+          }
           for (auto &f : flows.list) {
             fill("Edit " + f.name, "/workflow edit " + f.name + " " + join_steps(f.steps));
             sure("Delete " + f.name, "/workflow delete " + f.name);
@@ -4932,6 +5013,7 @@ struct App {
         fill("Daily", "/task at 09:00 ");
         fill("Run once", "/task now ");
         run("Summary", "/task summary");
+        toggle("Notify when done", notify_on(), "/notify");
         toggle("Run when closed", bg_on(), "/background run");
         if (bg_on()) run("Hide window now", "/background run hide");
         if (!tasks.queue.empty()) run("Review " + std::to_string(tasks.queue.size()) + " action(s)", "/task review");
@@ -5667,6 +5749,7 @@ struct App {
           "/font size <n>     change the text size (12-48, default 26)\n"
           "/style [reset]     show or reset colors and font\n"
           "/background run on|off  keep tasks running after the window is closed\n"
+          "/notify on|off     desktop notifications when tasks finish\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
@@ -5843,6 +5926,8 @@ struct App {
       voice_command(arg);
     } else if (cmd == "/workflow" || cmd == "/workflows") {
       flow_command(arg);
+    } else if (cmd == "/notify") {
+      notify_command(arg);
     } else if (cmd == "/files") {
       files_command(arg);
     } else if (cmd == "/web") {
@@ -6077,7 +6162,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -6093,6 +6178,7 @@ struct App {
         {"/font", {"reset", "size"}},
         {"/style", {"reset"}},
         {"/workflow", {"add", "delete", "edit", "list", "new", "run", "show", "stop"}},
+        {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
         {"/upgrade", {"chat", "image", "vision", "voice"}},
         {"/addons", {"image", "remove", "suggest", "text", "vision", "voice"}},
@@ -6352,6 +6438,13 @@ struct App {
           stop_rec = true;
           return;
         }
+        if (building) {
+          std::string step = trim(input);
+          input.clear(), cursor = 0;
+          if (step.empty()) draft_end(true);
+          else draft_add(step);
+          return;
+        }
         if (trim(input).empty() && !attachment.empty() && !busy() && !task_id)
           edit_in_input(upload_kind(attachment) == UploadKind::Image ? "What is in this image?" : "Summarize this document.");
         std::string line = trim(input);
@@ -6364,6 +6457,7 @@ struct App {
       case XK_Escape:
         if (!preview.rgb.empty()) preview = Image();
         else if (drawer >= 0) close_drawer();
+        else if (building) draft_end(false);
         else if (has_sel()) clear_sel();
         else if (active >= 0) stop_reply();
         else if (looking) eye.cancel = true;
