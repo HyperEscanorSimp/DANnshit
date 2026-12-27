@@ -7,6 +7,7 @@
 #include "skills.h"
 #include "mediagen.h"
 #include "custom.h"
+#include "persona.h"
 #include "train.h"
 #include "llm.h"
 #include "models.h"
@@ -1305,7 +1306,7 @@ struct App {
   bool plain_mode() const { return !job && store.plain_chat(); }
 
   std::string plain_prompt() {
-    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.\n"
+    std::string s = (has_persona() ? persona_prompt(persona) : store.personality) + "\nKeep replies short unless the user asks for detail.\n"
                     "This is chat-only mode. You cannot create or change files, run programs, or control the computer. "
                     "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
     if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
@@ -3704,6 +3705,229 @@ struct App {
     make_video(arg);
   }
 
+  // ---------- Chat-only characters ----------
+
+  Persona persona;
+  int persona_chat = 0;
+  Image avatar;
+  bool drawer_can_draw = false;
+  int persona_tried = 0;
+
+  Persona &who() {
+    if (persona_chat != store.chat) {
+      persona_chat = store.chat;
+      persona = load_persona(store.data_dir, persona_chat);
+      load_avatar();
+    }
+    return persona;
+  }
+
+  void load_avatar() {
+    avatar = Image();
+    std::string p = persona_picture(store.data_dir, persona_chat);
+    Image img;
+    if (file_exists(p) && load_image(p, img)) avatar = shrink(img, 160);
+  }
+
+  bool has_persona() { return plain_mode() && (!who().empty() || !avatar.rgb.empty()); }
+
+  void keep_persona() {
+    save_persona(store.data_dir, persona_chat, persona);
+    dirty = true;
+  }
+
+  static std::string clip_utf8(const std::string &s, size_t n) {
+    if (s.size() <= n) return s;
+    while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    return s.substr(0, n);
+  }
+
+  int persona_h() { return has_persona() ? u(avatar.rgb.empty() ? 34 : 64) : 0; }
+
+  void draw_persona() {
+    int h = persona_h();
+    if (!h) return;
+    int y = bar_h(), x = text_x;
+    cv.rect(0, y, W, h, kBg);
+    cv.rect(0, y + h - 1, W, 1, fade(kDim, 120));
+    int tx = x;
+    if (!avatar.rgb.empty()) {
+      int side = h - u(12), py0 = y + u(6), crop = std::min(avatar.w, avatar.h);
+      int ox = (avatar.w - crop) / 2, oy = (avatar.h - crop) / 2;
+      float r = side / 2.0f;
+      for (int j = 0; j < side; j++) {
+        int py = py0 + j;
+        if (py < 0 || py >= H) continue;
+        for (int i = 0; i < side; i++) {
+          int px = x + i;
+          float dx = i + 0.5f - r, dy = j + 0.5f - r;
+          if (px < 0 || px >= W || dx * dx + dy * dy > r * r) continue;
+          const unsigned char *c = avatar.rgb.data() + ((size_t)(oy + j * crop / side) * avatar.w + ox + i * crop / side) * 3;
+          cv.px[py * W + px] = (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+        }
+      }
+      tx = x + side + u(12);
+    }
+    std::string name = persona.name.empty() ? "Character" : persona.name;
+    bool two = !avatar.rgb.empty() && !persona.desc.empty();
+    int base = two ? y + h / 2 - u(2) : y + (h - big.height) / 2 + big.asc;
+    int nx = cv.text(big, name, tx, base, kGreen, W - u(12));
+    if (!two && !persona.desc.empty() && nx + u(80) < W) {
+      nx += u(14);
+      size_t room = (size_t)std::max(8, (W - u(12) - nx) / std::max(1, small.adv));
+      cv.text(small, persona.desc.size() > room ? clip_utf8(persona.desc, room - 3) + "..." : persona.desc, nx, base, kDim, W - u(12));
+    }
+    if (two) {
+      size_t room = (size_t)std::max(8, (W - u(12) - tx) / std::max(1, small.adv));
+      std::string d = persona.desc.size() > room ? clip_utf8(persona.desc, room - 3) + "..." : persona.desc;
+      cv.text(small, d, tx, base + small.height + u(2), kDim, W - u(12));
+    }
+  }
+
+  // Describes the character's picture once and caches the description.
+  void describe_persona(std::function<void()> then = nullptr) {
+    int id = store.chat;
+    std::string pic = persona_picture(store.data_dir, id);
+    if (!file_exists(pic) || !who().look.empty()) return then ? then() : void();
+    if (!vision_ready()) {
+      notice("The picture is shown, but DAN needs the vision add-on to describe it to the character.");
+      if (then) return then();
+      return offer_vision("Describing the character's picture needs the vision add-on.");
+    }
+    std::string model = vision.model, proj = vision.mmproj;
+    bool think = vision.current_type().think;
+    int threads = store.cfg.threads;
+    upload_text.clear(), upload_err.clear();
+    run_job("looking at the character's picture...  (Esc to stop)", [=] {
+      std::string answer;
+      if (eye.ask_file(model, proj, pic, "Describe the appearance of the character or person in this picture in two or three sentences: "
+                       "face, hair, clothing, colors and overall style.", think, threads, think ? 600 : 200, answer, upload_err))
+        upload_text = trim(visible_text(answer, false));
+    }, [=] {
+      if (!job_cancel && !upload_text.empty()) {
+        Persona p = load_persona(store.data_dir, id);
+        p.look = clean_untrusted(upload_text, 500);
+        for (char &c : p.look)
+          if (c == '\n') c = ' ';
+        save_persona(store.data_dir, id, p);
+        if (persona_chat == id) persona = p;
+      } else if (!job_cancel) notice(upload_err.empty() ? "Could not describe the character's picture." : upload_err);
+      upload_text.clear();
+      if (then && !job_cancel) then();
+      else if (!job_cancel) warm_chat(false);
+    }, true);
+  }
+
+  void set_persona_picture(const std::string &given) {
+    std::string g = given;
+    if (g.size() > 1 && (g[0] == '"' || g[0] == '\'') && g.back() == g[0]) g = g.substr(1, g.size() - 2);
+    std::string path = real_path(expand_path(g)), dst = persona_picture(store.data_dir, store.chat);
+    if (!file_exists(path) || upload_kind(path) != UploadKind::Image) return notice(given + " is not an image file.");
+    if (bytes_of(path) > (50ll << 20)) return notice("That image is larger than 50 MB.");
+    Image img;
+    std::error_code ec;
+    std::filesystem::create_directories(store.data_dir + "/chats", ec);
+    if (load_image(path, img)) {
+      if (path != real_path(dst)) std::filesystem::copy_file(path, dst, std::filesystem::copy_options::overwrite_existing, ec);
+    } else {
+      std::string ff = find_program("ffmpeg"), out;
+      std::string tmp = dst + ".tmp.png";
+      if (ff.empty() || capture({ff, "-loglevel", "error", "-y", "-i", path, "-frames:v", "1", tmp}, out) != 0 || !load_image(tmp, img)) {
+        std::remove(tmp.c_str());
+        return notice("Could not read that image. Try a PNG or JPEG.");
+      }
+      std::filesystem::rename(tmp, dst, ec);
+    }
+    if (ec || !file_exists(dst)) return notice("Could not save that picture.");
+    who().look.clear();
+    keep_persona();
+    avatar = shrink(img, 160);
+    persona_tried = store.chat;
+    notice("Set the character's picture.");
+    describe_persona();
+  }
+
+  void draw_persona_picture() {
+    Persona &p = who();
+    if (p.empty()) return notice("Give the character a name or description first.");
+    std::string engine = image_engine(store.data_dir), model = image_model();
+    if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
+    if (engine.empty() || model.empty()) return notice("Generating a picture needs the image generation add-on.");
+    std::string out = store.data_dir + "/chats/portrait-" + random_hex(3) + ".png", what = persona_portrait(p);
+    int threads = store.cfg.threads, id = store.chat;
+    std::error_code ec;
+    std::filesystem::create_directories(store.data_dir + "/chats", ec);
+    run_job("drawing the character's picture...  (Esc to stop)", [=] {
+      image_err = generate_image(engine, model, what, out, threads, &job_pid);
+    }, [=] {
+      if (job_cancel || !image_err.empty()) {
+        std::remove(out.c_str());
+        return notice(job_cancel ? "Stopped drawing." : image_err);
+      }
+      if (store.chat != id) return (void)std::remove(out.c_str());
+      set_persona_picture(out);
+      std::remove(out.c_str());
+    }, true);
+  }
+
+  void persona_command(const std::string &arg) {
+    if (!plain_mode()) return notice("Characters are for chat-only chats. /chat only new starts one.");
+    Persona &p = who();
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    const auto &ps = persona_presets();
+    if (sub.empty() || sub == "show" || sub == "list") {
+      std::string o = p.empty() ? "This chat uses the default personality." : "Character: " + (p.name.empty() ? "(unnamed)" : p.name) + (p.desc.empty() ? "" : "\n" + p.desc);
+      if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
+      o += "\nPresets:";
+      for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description>, /persona picture <path>, /persona generate, /persona reset");
+    }
+    if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
+      drop_persona(store.data_dir, store.chat);
+      persona = Persona(), avatar = Image();
+      dirty = true;
+      return notice("This chat uses the default personality again.");
+    }
+    if (sub == "name") {
+      if (rest.empty()) return notice("Usage: /persona name <name>");
+      p.name = clip_utf8(rest, 60), p.preset.clear();
+      keep_persona();
+      return notice("This chat's character is now called " + p.name + ".");
+    }
+    if (sub == "desc" || sub == "description" || sub == "custom") {
+      if (rest.empty()) return notice("Usage: /persona desc <description of the character>");
+      p.desc = clip_utf8(rest, 1200), p.preset.clear();
+      keep_persona();
+      return notice("Updated the character's description.");
+    }
+    if (sub == "picture" || sub == "image" || sub == "avatar") {
+      if (lower(rest) == "remove" || lower(rest) == "clear") {
+        std::remove(persona_picture(store.data_dir, store.chat).c_str());
+        p.look.clear(), avatar = Image();
+        keep_persona();
+        return notice("Removed the character's picture.");
+      }
+      int id = store.chat;
+      if (rest.empty())
+        return pick_file("Choose a character picture", "Images | *.png *.jpg *.jpeg *.gif *.bmp *.webp", "/persona picture ",
+                         [this, id](const std::string &f) {
+                           if (store.chat != id || !plain_mode()) return;
+                           if (busy()) return notice("Wait for DAN to finish, then choose the picture again.");
+                           set_persona_picture(f);
+                         });
+      return set_persona_picture(rest);
+    }
+    if (sub == "generate" || sub == "draw") return draw_persona_picture();
+    std::string want = sub == "preset" ? rest : arg;
+    int i = index_arg(want, ps.size());
+    if (i < 0) i = find_preset(want);
+    if (i < 0) return notice("No preset called \"" + want + "\". /persona lists them, or use /persona desc <description> for your own.");
+    p.preset = ps[i].id, p.name = ps[i].name, p.desc = ps[i].desc;
+    keep_persona();
+    notice("This chat's character is " + p.name + ", the " + lower(ps[i].label) + ".");
+  }
+
   // ---------- Custom AIs ----------
 
   CustomAIs customs;
@@ -4568,7 +4792,13 @@ struct App {
 
   // Starts the reply to a message the user just sent.
   void chat_request(const std::string &line, bool remote_req) {
-    if (plain_mode()) return begin_chat(remote_req);
+    if (plain_mode()) {
+      if (!remote_req && has_persona() && !avatar.rgb.empty() && persona.look.empty() && persona_tried != store.chat && vision_ready()) {
+        persona_tried = store.chat;
+        return describe_persona([this] { begin_chat(false); });
+      }
+      return begin_chat(remote_req);
+    }
     if (!remote_req && !job) {
       std::string f = files_query(line);
       if (!f.empty()) return search_files(f);
@@ -5052,7 +5282,7 @@ struct App {
 
   // `scroll` is the content y at the bottom edge of the view.
   float bottom_target() { return content_end() + lh * 0.5f; }
-  int text_top() const { return bar_h() + u(8); }
+  int text_top() { return bar_h() + persona_h() + u(8); }
   int line_y(int li) const { return view_h - (int)std::lround(scroll) + li * lh; }
 
   // ---------- Maximize / restore ----------
@@ -5913,6 +6143,8 @@ struct App {
       if (split && split->chat == id) split_command("cancel");
       bool here = id == store.chat;
       store.delete_chat(id);
+      drop_persona(store.data_dir, id);
+      persona_chat = 0;
       if (here) show_chat();
       return notice("Chat deleted.");
     }
@@ -6009,6 +6241,7 @@ struct App {
     drawer = i;
     group.clear();
     if (i == 1) can_pick = has_file_picker(), skills.load(store.config_dir);
+    if (i == 0) drawer_can_draw = !installed_for("image").empty();
     if (i == 5) drawer_browsers = browsers(), drawer_fonts = mono_fonts();
     drawer_open = 0;
     if (i == 2) {
@@ -6062,6 +6295,17 @@ struct App {
         run("New chat", "/chat new");
         run("New chat-only chat", "/chat only new");
         toggle("Chat-only mode", store.plain_chat(), "/chat only");
+        if (store.plain_chat() && more("Personality")) {
+          Persona &p = who();
+          stay("Default", "/persona reset", p.empty() && avatar.rgb.empty());
+          for (auto &x : persona_presets()) stay(x.label, std::string("/persona preset ") + x.id, p.preset == x.id);
+          fill(p.name.empty() ? "Set name" : "Name: " + p.name, "/persona name " + p.name);
+          fill(p.desc.empty() || !p.preset.empty() ? "Custom description" : "Edit description", "/persona desc " + (p.preset.empty() ? p.desc : ""));
+          run(avatar.rgb.empty() ? "Upload picture" : "Change picture", "/persona picture");
+          if (drawer_can_draw && !p.empty()) run("Generate picture", "/persona generate");
+          if (!avatar.rgb.empty()) stay("Remove picture", "/persona picture remove");
+        }
+        nested = false;
         fill("Search chats", "/find ");
         if (!hits.empty() && more("Results: " + hits_for, "hits"))
           for (size_t i = 0; i < hits.size(); i++) run(hits[i].snippet, "/find " + num(i));
@@ -6323,7 +6567,7 @@ struct App {
         toggle("PC actions", store.cfg.tools, "/tools");
         if (gpu_backend().empty()) run("Enable GPU acceleration", "/gpu on");
         else toggle("GPU acceleration", gpu_on(), "/gpu");
-        fill("Personality", "/personality " + store.personality);
+        fill("Personality", "/personality " + (store.plain_chat() ? who().desc : store.personality));
         fill("DAN profile", "/profile " + store.profile);
         fill("Your profile", "/profile user " + store.user_profile);
         if (more(std::string("Search: ") + engine().name, "engine"))
@@ -6562,6 +6806,7 @@ struct App {
     else std::memset(cv.px, 0, (size_t)W * H * 4);
     draw_rain();
     draw_chat();
+    draw_persona();
     draw_preview();
     draw_drawers();
     draw_input();
@@ -6976,6 +7221,7 @@ struct App {
           "/profile user [text]  show or set details about you\n"
           "/personality       show the current personality\n"
           "/personality <txt> set a new personality (or 'reset')\n"
+          "/persona [preset]  give a chat-only chat its own character, name and picture\n"
           "/model [n|path]    list models or switch to one\n"
           "/custom new <name> create and fine-tune your own AI from a dataset\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
@@ -7077,8 +7323,11 @@ struct App {
       }
     } else if (cmd == "/profile") {
       profile_command(arg);
+    } else if (cmd == "/persona" || cmd == "/character") {
+      persona_command(arg);
     } else if (cmd == "/personality") {
-      if (arg.empty()) notice("Personality: " + store.personality);
+      if (plain_mode()) persona_command(arg.empty() || find_preset(arg) >= 0 || index_arg(arg, persona_presets().size()) >= 0 || lower(arg) == "reset" ? arg : "desc " + arg);
+      else if (arg.empty()) notice("Personality: " + store.personality);
       else {
         store.set_personality(lower(arg) == "reset" ? kDefaultPersonality : arg);
         notice("Personality set: " + store.personality);
@@ -7444,7 +7693,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -7479,6 +7728,7 @@ struct App {
         {"/backups", {"restore"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
+        {"/persona", {"desc", "generate", "name", "picture", "preset", "reset", "show"}},
         {"/personality", {"reset"}},
         {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
@@ -7619,6 +7869,8 @@ struct App {
       if (choice_chat == store.chat && index_arg(line, choices.size()) >= 0) return pick_choice(line);
       choices.clear();
     }
+    std::string pr = plain && !flow_step && attachment.empty() ? persona_request(line) : "";
+    if (!pr.empty()) return persona_command(pr);
     std::string cr = !plain && !flow_step && attachment.empty() ? custom_request(line) : "";
     if (!cr.empty()) return custom_command(cr);
     std::string cs = !plain && !flow_step && attachment.empty() ? clip_request(line) : "";

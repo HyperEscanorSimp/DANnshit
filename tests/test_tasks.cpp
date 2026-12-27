@@ -17,6 +17,7 @@
 #include "imagegen.h"
 #include "mediagen.h"
 #include "custom.h"
+#include "persona.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -408,6 +409,31 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 0);
   s.cpus = 16;
   CHECK(suggest_image(s) == 1);
+}
+
+static void test_persona() {
+  std::string dir = "/tmp/dan-persona-" + std::to_string(getpid());
+  Persona p;
+  p.name = "Ivy", p.desc = "A cheerful baker.", p.look = "Red hair and a white apron.";
+  save_persona(dir, 2, p);
+  std::ofstream(persona_picture(dir, 2)) << "x";
+  Persona q = load_persona(dir, 2);
+  CHECK(q.name == "Ivy" && q.desc == p.desc && q.look == p.look);
+  CHECK(load_persona(dir, 3).empty());
+  std::string s = persona_prompt(q);
+  CHECK(s.find("You are Ivy.") != std::string::npos && s.find("cheerful baker") != std::string::npos && s.find("white apron") != std::string::npos);
+  CHECK(persona_portrait(q).find("Ivy. A cheerful baker. Head") != std::string::npos);
+  drop_persona(dir, 2);
+  CHECK(load_persona(dir, 2).empty() && !std::filesystem::exists(persona_picture(dir, 2)));
+  std::filesystem::remove_all(dir);
+  CHECK(find_preset("Detective") == 5 && find_preset("patient tutor") == 1 && find_preset("nobody") < 0);
+  CHECK(persona_request("Use the detective personality.") == "preset detective");
+  CHECK(persona_request("set this chat's personality to a grumpy pirate") == "desc a grumpy pirate");
+  CHECK(persona_request("Name your character Ivy.") == "name Ivy");
+  CHECK(persona_request("Describe your character as a cheerful baker.") == "desc a cheerful baker.");
+  CHECK(persona_request("set the character picture to /tmp/a.png") == "picture /tmp/a.png");
+  CHECK(persona_request("Generate a character picture") == "generate");
+  CHECK(persona_request("How are you today?").empty() && persona_request("Use the other door").empty());
 }
 
 static void test_custom() {
@@ -839,6 +865,7 @@ int main() {
   test_imagegen();
   test_mediagen();
   test_custom();
+  test_persona();
   test_addons();
   test_model_requests();
   test_style();

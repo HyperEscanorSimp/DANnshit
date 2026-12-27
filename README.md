@@ -75,6 +75,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/chats` | List your chats |
 | `/chat new` or `/new` | Start a new chat (also Ctrl+T) |
 | `/chat only on\|off\|new` | Chat-only mode for simple conversations, with PC actions and tools off. Also in the Chats drawer |
+| `/persona [preset\|name\|desc\|picture\|generate\|reset]` | Give a chat-only chat its own character. Pick a preset or write a custom one, set a name and description, and upload a picture. If image generation is installed, `generate` draws the picture from the name and description. The name and picture show at the top of the chat, and the AI stays in character. The vision add-on describes the picture once and the description is cached. Also under Personality in the Chats drawer, or in plain text such as "use the detective personality", "name your character Ivy" or "describe your character as a cheerful baker" |
 | `/chat <n>` | Open another chat |
 | `/chat delete [n]` | Delete a chat |
 | `/find <words>` | Search all chats |
