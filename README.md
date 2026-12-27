@@ -173,7 +173,7 @@ The default model is LFM3 1.7B (Q4_K_M, 1.1 GB). It was the most reliable tool c
 - `/hf owner/repository` lists the GGUF files in a Hugging Face repository, for example `/hf TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF`. `/hf 4` downloads and loads the fourth file.
 - You can also ask in chat, such as "change the text model to unsloth/Qwen3-1.7B-GGUF on Hugging Face and pick the one that best fits my system." DAN picks the GGUF file that fits your free RAM, CPU, and free disk space, shows it, and downloads and switches to it after you confirm. Background tasks cannot download models.
 - `/upgrade model` and `/upgrade chat|vision|voice|image|video|audio`, or the Upgrade buttons in the Models drawer, re-check your free RAM, CPU, and free disk space and list a few models that fit. Type a number or pick one in the Models drawer. Nothing downloads until you confirm.
-- Every model type can be added or switched in plain text, such as "switch the image model to SD-Turbo" or "add the voice model owner/repo". You can name a recommended model, a Hugging Face repository, an https:// link to a .gguf file, or a local .gguf path. If you don't name a model, as in "add a video model", DAN suggests a few that fit. Vision and voice models need an mmproj file, video models must be Wan GGUF files, and audio models must be audio.cpp GGUF files.
+- Every model type can be added or switched in plain text, such as "switch the image model to SD-Turbo" or "add the voice model owner/repo". You can name a recommended model, a Hugging Face repository, an https:// link to a .gguf file, or a local .gguf path. If you don't name a model, as in "add a video model", DAN suggests a few that fit. Vision and voice models need an mmproj file, video models must be Wan 2.1, Wan 2.2, LTX-2.5 or HunyuanVideo 1.5 GGUF files, and audio models must be audio.cpp GGUF files.
 - `/model delete 2` deletes a model file after you confirm. `/model delete` deletes the one in use.
 - From a terminal: `matrixchat /path/to/model.gguf`.
 
@@ -259,6 +259,10 @@ Image generation is an optional add-on. `/draw download` or **Add image generati
 ## Video generation
 
 Video generation is an optional add-on. `/video download` or **Add video generation** in the Models drawer downloads a small distilled Wan 2.1 1.3B model and its companion files (about 3.9 GB) after you confirm. It shares the stable-diffusion.cpp engine with image generation. `/video <description>` or "generate a video of a red fox walking through snow" makes a short clip and shows an ETA while it works. Esc stops it. Videos are saved in `~/.local/share/matrixchat/videos`, and `/video open` plays the last one.
+
+DAN also runs HunyuanVideo 1.5 (about 10 GB), Wan 2.2 T2V A14B (16 to 25 GB, with its high-noise half and a 4-step speed-up) and LTX-2.5 with sound (25 to 30 GB). Add one with `/upgrade video LTX-2.5` or "add the video model HunyuanVideo 1.5". These are slow without a GPU. The engine does not support Kandinsky 6.0 video models.
+
+The default clip size depends on your hardware: 448x256 on a typical CPU, up to 640x384 on a large CPU, and 832x480 with GPU acceleration. Change it under **Video options** in the Models drawer, with `/video size 640x384` and `/video length 3`, or by saying "set the video size to 640x384" or "make videos 3 seconds long". `/video size auto` goes back to the default.
 
 ## Audio generation
 

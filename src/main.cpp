@@ -3508,6 +3508,52 @@ struct App {
 
   std::string video_model() { return media_model("video", video_models(store.data_dir)); }
 
+  VideoClip auto_clip;
+  bool auto_clip_set = false;
+
+  VideoClip clip_default() {
+    if (!auto_clip_set) {
+      Specs sp = read_specs(store.data_dir);
+      auto_clip = default_clip(sp.cpus, sp.ram_total, gpu_on() && !gpu_device().empty());
+      auto_clip_set = true;
+    }
+    return auto_clip;
+  }
+
+  VideoClip video_clip() {
+    VideoClip c = clip_default();
+    parse_clip_size(store.cfg.get("video_size"), c);
+    int secs = std::atoi(store.cfg.get("video_secs").c_str());
+    if (secs >= 1 && secs <= 10) c.secs = secs;
+    return c;
+  }
+
+  static std::string clip_dims(const VideoClip &c) { return std::to_string(c.w) + "x" + std::to_string(c.h); }
+
+  std::string clip_text() {
+    VideoClip c = video_clip();
+    return clip_dims(c) + ", " + std::to_string(c.secs) + (c.secs == 1 ? " second" : " seconds");
+  }
+
+  void set_clip(bool size, const std::string &v) {
+    std::string key = size ? "video_size" : "video_secs";
+    if (v.empty())
+      return notice("Videos are " + clip_text() + ".\n/video size 640x384|small|medium|large|480p|720p|auto\n/video length <1-10 seconds>|auto");
+    if (v == "auto" || v == "default" || v == "reset") store.cfg.extra.erase(key);
+    else if (size) {
+      VideoClip c;
+      if (!parse_clip_size(v, c)) return notice("Give a video size from 128x128 to 1280x1280, such as 640x384, or small, medium, large, 480p, 720p or auto.");
+      store.cfg.extra[key] = clip_dims(c);
+    } else {
+      int n = std::atoi(v.c_str());
+      if (n < 1 || n > 10) return notice("Give a video length from 1 to 10 seconds, or auto.");
+      store.cfg.extra[key] = std::to_string(n);
+    }
+    store.cfg.extra.erase("eta_video");
+    store.save_config();
+    notice("Videos will be " + clip_text() + ".");
+  }
+
   std::string media_path(const std::string &folder, const std::string &ext) {
     std::string dir = store.data_dir + "/" + folder;
     std::error_code ec;
@@ -3551,11 +3597,15 @@ struct App {
   void offer_video_model(Candidate c, const std::string &why) {
     std::string dir = store.data_dir + "/video", mn = url_model_name(c.url), zip = store.data_dir + "/image/engine.zip";
     bool engine = image_engine(store.data_dir).empty();
-    auto parts = video_parts(store.data_dir, mn);
-    double mb = c.mb - (file_exists(video_encoder(store.data_dir)) ? 2858 : 0) + (engine ? 35 : 0);
+    auto parts = video_parts(store.data_dir, mn, c.url);
+    double mb = c.mb - (video_parts_mb(mn) - video_parts_mb(mn, true, store.data_dir)) + (engine ? 35 : 0);
+    std::string fam = video_family(mn);
+    std::string terms = fam == "ltx" ? "\nLTX-2.5 is under the LTX-2 Community License, free for organizations under $10M in revenue."
+                      : fam == "hunyuan" ? "\nHunyuanVideo 1.5 is under the Tencent Hunyuan Community License, which excludes the EU, UK and South Korea." : "";
     std::string body = (why.empty() ? "" : why + "\n\n") + "Download the video generation add-on " + c.name + "  (" + human_size(mb * 1e6) + ")" +
-                       (parts.empty() ? "" : "\nIncludes the text encoder and decoder video models share.") +
+                       (parts.empty() ? "" : "\nIncludes the companion files this video model needs.") + terms +
                        (engine ? "\nIncludes the stable-diffusion.cpp engine from GitHub." : "") +
+                       (c.mb * 1e6 > read_specs(store.data_dir).ram_total ? "\nThis is larger than this computer's RAM and may not run." : "") +
                        "\n\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".";
     ask_prompt("Add video generation to DAN?", body, "[Y] Download", [this, c, dir, mn, zip, engine, parts] {
       std::vector<std::pair<std::string, std::string>> files;
@@ -3565,6 +3615,7 @@ struct App {
       fetch_files(files, [this, dir, mn, zip, engine] {
         auto ready = [this, dir, mn] {
           store.cfg.extra["video"] = dir + "/" + mn;
+          store.cfg.extra.erase("eta_video");
           store.save_config();
           notice("Video generation is ready with " + mn + ". Try /video a red fox walking through snow.");
         };
@@ -3583,18 +3634,25 @@ struct App {
     std::string engine = image_engine(store.data_dir), model = video_model();
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
     if (engine.empty() || model.empty()) return offer_video("Making videos needs the video generation add-on.");
+    std::string bad = video_problem(model);
+    if (!bad.empty()) return notice(bad);
     auto parts = video_parts(store.data_dir, model);
     if (!parts.empty()) {
-      ask_prompt("Download missing video files?", "This video model needs " + std::to_string(parts.size()) + " companion file(s).", "[Y] Download",
+      if (parts[0].first.empty())
+        return notice("This Wan 2.2 A14B model is missing its high-noise half. Add the low-noise file again with " + base_name(parts[0].second) + " next to it.");
+      ask_prompt("Download missing video files?", "This video model needs " + std::to_string(parts.size()) + " companion file(s) (" +
+                 human_size(video_parts_mb(model, true, store.data_dir) * 1e6) + ").", "[Y] Download",
                  [this, parts] { fetch_files(parts, [this] { notice("Video generation is ready."); }); });
       return;
     }
     std::string out = media_path("videos", ".avi"), data = store.data_dir, what = subject.substr(0, 600);
     int threads = store.cfg.threads;
     int cpus = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
-    gen_begin("making a video", "eta_video", 50.0f * 4 / cpus);
+    VideoClip clip = video_clip();
+    float scale = clip.w * clip.h / (320.0f * 192) * clip.secs / 2;
+    gen_begin("making a video", "eta_video", 50.0f * 4 / cpus * scale);
     run_job("making a video...", [=] {
-      media_err = generate_video(engine, data, model, what, out, threads, &job_pid, gen);
+      media_err = generate_video(engine, data, model, what, out, threads, &job_pid, gen, clip);
     }, [=] {
       gen_end(!job_cancel && media_err.empty());
       if (job_cancel) {
@@ -3614,7 +3672,15 @@ struct App {
       std::string o = list.empty() ? "Video generation is not installed. /video download adds it." : "Video models:";
       for (size_t i = 0; i < list.size(); i++)
         o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + (list[i] == video_model() ? "  (in use)" : "");
-      return notice(o + "\n/video <description> makes a short video, /video open plays the last one.");
+      return notice(o + "\nClip size: " + clip_text() + " (/video size, /video length)\n/video <description> makes a short video, /video open plays the last one.");
+    }
+    for (const char *k : {"size", "length"}) {
+      std::string key = k;
+      if (a == key || a.rfind(key + " ", 0) == 0) {
+        std::string v = trim(a.substr(key.size()));
+        // "/video size of a house" is still a description.
+        if (v.empty() || v.find(' ') == std::string::npos) return set_clip(key == "size", v);
+      }
     }
     if (a == "download") return offer_video("");
     if (a == "open" || a == "play" || a == "show") {
@@ -3623,6 +3689,7 @@ struct App {
     }
     if (a.rfind("use ", 0) == 0 && index_arg(trim(a.substr(4)), list.size()) >= 0) {
       store.cfg.extra["video"] = list[index_arg(trim(a.substr(4)), list.size())];
+      store.cfg.extra.erase("eta_video");
       store.save_config();
       return notice("Using the video model " + base_name(store.cfg.extra["video"]) + ".");
     }
@@ -3927,6 +3994,7 @@ struct App {
         if (m.path == path) use_vision(m.path, m.mmproj);
     } else {
       if (kind == "voice") ear.unload();
+      if (kind == "video") store.cfg.extra.erase("eta_video");
       store.cfg.extra[kind] = path;
       store.save_config();
     }
@@ -3993,9 +4061,7 @@ struct App {
     std::string n = lower(name);
     auto has = [&](const char *k) { return n.find(k) != std::string::npos; };
     if (has("mmproj")) return name + " is a projector file. Name the model itself.";
-    if (kind == "video" && !has("wan"))
-      return name + " does not look like a Wan video model. Video generation works with Wan 2.1 and Wan 2.2 TI2V GGUF models.";
-    if (kind == "video" && (has("umt5") || has("t5xxl") || has("vae"))) return name + " is a companion file. Name the video model itself.";
+    if (kind == "video") return video_problem(name);
     if (kind == "image" && (has("wan2") || has("vae") || has("t5xxl") || has("clip_l") || has("lora")))
       return name + " does not look like a complete image model.";
     return "";
@@ -4010,7 +4076,8 @@ struct App {
     if (kind == "voice") return offer_voice_model(c, why);
     if (kind == "image") return offer_image_model(c, why);
     if (kind == "video") {
-      c.mb += 2881;
+      if (video_family(name) == "a14b") c.mb *= 2;
+      c.mb += video_parts_mb(name);
       return offer_video_model(c, why);
     }
     if (kind == "audio") return offer_audio_model(c, why);
@@ -4042,6 +4109,13 @@ struct App {
         for (size_t k = 0; k < found_files.size(); k++)
           if (found_files[k].path == file) usable = {found_files[k]}, i = 0;
         if (i < 0) return notice("Could not find " + file + " in " + id + ".");
+      } else if (kind == "video" && !usable.empty()) {
+        std::vector<RepoFile> sized = usable;
+        for (auto &f : sized) {
+          std::string n = base_name(f.path);
+          f.size = f.size * (video_family(n) == "a14b" ? 2 : 1) + (int64_t)video_parts_mb(n) * 1000000;
+        }
+        i = best_gguf(sized, fit, why);
       } else {
         i = best_gguf(usable, fit, why);
       }
@@ -4049,6 +4123,7 @@ struct App {
         size_t at = why.find(describe_specs(fit));
         if (at != std::string::npos) why.replace(at, describe_specs(fit).size(), describe_specs(sp));
       }
+      if (i < 0 && kind == "video" && usable.empty() && lower(id).find("kandinsky") != std::string::npos) return notice(video_problem("kandinsky"));
       if (i < 0) return notice(id + ": " + (usable.empty() ? "It has no " + kind_label(kind) + " model files DAN can use." : why));
       const RepoFile f = usable[i];
       std::string url = hf_file_url(id, f.path), proj;
@@ -4081,10 +4156,17 @@ struct App {
       if (proj.empty() || !file_exists(proj) || !is_gguf(proj))
         return notice("Put the model's mmproj .gguf file in the same folder, or name it too.");
     }
+    std::string half;
+    if (kind == "video" && video_family(name) == "a14b") {
+      half = !extra.empty() ? real_path(expand_path(extra)) : video_pair(path);
+      if (!file_exists(half)) half = std::filesystem::path(path).parent_path().string() + "/" + video_pair(name);
+      if (!file_exists(half) || !is_gguf(half))
+        return notice("Put the high-noise half " + video_pair(name) + " next to this file, or name it too.");
+    }
     std::string dir = kind == "vision" ? vision.dir() + "/" + name.substr(0, name.size() - 5)
                     : kind == "voice" ? store.data_dir + "/voice/" + name.substr(0, name.size() - 5) : store.data_dir + "/" + kind;
     ask_prompt("Add this " + kind + " model?", "Use " + path + "  (" + file_size(path) + ") as the " + kind + " model.", "[Y] Add",
-               [this, kind, path, proj, dir, name] {
+               [this, kind, path, proj, dir, name, half] {
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
       auto link = [&](const std::string &src, const std::string &dst) {
@@ -4096,6 +4178,10 @@ struct App {
       std::string dst = dir + "/" + name;
       link(path, dst);
       if (!file_exists(dst)) return notice("Could not add " + name + ".");
+      if (!half.empty()) {
+        std::filesystem::create_directories(dir + "/parts", ec);
+        link(half, video_pair_path(store.data_dir, name));
+      }
       if (!proj.empty()) {
         std::string pn = base_name(proj);
         if (!is_mmproj(pn)) pn = "mmproj-" + pn;
@@ -4129,6 +4215,10 @@ struct App {
       return true;
     }
     std::string lt = lower(t);
+    if (kind == "video" && lt.find("kandinsky") != std::string::npos) {
+      notice(video_problem("kandinsky") + " Try Wan 2.2, LTX-2.5 or HunyuanVideo 1.5.");
+      return true;
+    }
     if (lt.rfind("https://", 0) == 0) {
       std::string url = t;
       size_t b = url.find("/blob/");
@@ -4188,7 +4278,7 @@ struct App {
         std::string e2;
         if (find_model({names[j]}, t, e2) == 0 && (k < 0 || (int64_t)l[j].mb * 1000000 <= budget)) {
           k = (int)j;
-          if ((int64_t)l[j].mb * 1000000 <= budget) break;
+          if (kind != "video" && (int64_t)l[j].mb * 1000000 <= budget) break;
         }
       }
     }
@@ -5888,9 +5978,21 @@ struct App {
         head("Video");
         for (size_t i = 0; i < drawer_videos.size(); i++)
           run(base_name(drawer_videos[i]), "/video use " + num(i), drawer_videos[i] == store.cfg.get("video", drawer_videos[0]));
-        if (drawer_videos.empty()) run("Add video generation", "/video download");
-        else if (more("Video options")) {
+        if (drawer_videos.empty()) {
+          run("Add video generation", "/video download");
+          if (more("Other video models"))
+            for (const char *m : {"HunyuanVideo 1.5", "Wan 2.2 A14B", "LTX-2.5"}) run(std::string("Add ") + m, std::string("/upgrade video ") + m);
+        } else if (more("Video options")) {
           run("Upgrade video model", "/upgrade video");
+          for (const char *m : {"HunyuanVideo 1.5", "Wan 2.2 A14B", "LTX-2.5"}) run(std::string("Add ") + m, std::string("/upgrade video ") + m);
+          VideoClip c = video_clip();
+          head("Clip size: " + clip_text());
+          stay("Automatic", "/video size auto", store.cfg.get("video_size").empty());
+          for (const char *d : {"448x256", "512x320", "640x384", "832x480", "1280x704"})
+            stay(d, std::string("/video size ") + d, !store.cfg.get("video_size").empty() && clip_dims(c) == d);
+          fill("Custom size", "/video size ");
+          for (int n : {1, 2, 3, 5})
+            stay(std::to_string(n) + (n == 1 ? " second" : " seconds"), "/video length " + std::to_string(n), c.secs == n);
           run("Remove video generation", "/addons remove video");
         }
         head("Audio");
@@ -6663,7 +6765,7 @@ struct App {
           "/notify on|off     desktop notifications when tasks finish\n"
           "/gpu on|off        optional GPU acceleration\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
-          "/video <text>      make a short video (/video download adds video generation)\n"
+          "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
           "/sound <text>      make a sound effect (/sound download adds it)\n"
           "/music <text>      make music (/music download adds it)\n"
           "/listen            speak your next message (Ctrl+R)\n"
@@ -7112,7 +7214,7 @@ struct App {
         {"/sound", {"download", "open", "play", "stop"}},
         {"/music", {"download", "play"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
-        {"/video", {"download", "open"}},
+        {"/video", {"download", "length", "open", "size"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
         {"/draw", {"download", "open", "show"}},
@@ -7262,6 +7364,8 @@ struct App {
       if (choice_chat == store.chat && index_arg(line, choices.size()) >= 0) return pick_choice(line);
       choices.clear();
     }
+    std::string cs = !plain && !flow_step && attachment.empty() ? clip_request(line) : "";
+    if (!cs.empty()) return video_command(cs);
     ModelRequest mr;
     if (!plain && !flow_step && attachment.empty() && model_request(line, mr) && handle_model_request(mr)) return;
     std::string addon;

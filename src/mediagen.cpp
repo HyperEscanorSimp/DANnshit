@@ -4,6 +4,7 @@
 #include "store.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -13,17 +14,61 @@
 namespace fs = std::filesystem;
 using std::string;
 
-const char *const kVideoEncoderUrl = "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q3_K_S.gguf";
+#define HF "https://huggingface.co/"
+static const char *const kVideoEncoderUrl = HF "city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q3_K_S.gguf";
 #define TAE "https://raw.githubusercontent.com/madebyollin/taehv/9055eee0391548d1787938d040a161cbe396bf98/safetensors/"
+#define LTX HF "unsloth/LTX-2.5-GGUF/resolve/main/"
 
 static bool has(const string &s, const char *k) { return s.find(k) != string::npos; }
 
-static bool wan22_5b(const string &model) {
-  string n = lower(base_name(model));
-  return has(n, "ti2v") || (has(n, "2.2") && has(n, "5b")) || has(n, "2_2_5b");
+// Letters and digits only, so "LTX-2.5" and "ltx_25" compare alike.
+static string squash(const string &s) {
+  string o;
+  for (unsigned char c : lower(s))
+    if (std::isalnum(c)) o += (char)c;
+  return o;
 }
 
-const char *video_decoder_url(const string &model) { return wan22_5b(model) ? TAE "taew2_2.safetensors" : TAE "taew2_1.safetensors"; }
+string video_family(const string &model) {
+  string n = squash(base_name(model));
+  if (has(n, "ltx25") || has(n, "ltxv25")) return "ltx";
+  if (has(n, "hunyuanvideo15") || has(n, "hunyuan15") || has(n, "hy15") || has(n, "hyvideo15")) return "hunyuan";
+  if (!has(n, "wan")) return "";
+  if (has(n, "lownoise") || has(n, "highnoise")) return "a14b";
+  if (has(n, "ti2v") || (has(n, "wan22") && has(n, "5b"))) return "wan5b";
+  return "wan";
+}
+
+string video_problem(const string &model) {
+  string name = base_name(model), n = squash(name), f = video_family(name);
+  if (has(n, "kandinsky")) return "The video engine does not support Kandinsky video models.";
+  if (has(n, "umt5") || has(n, "t5xxl") || has(n, "vae") || has(n, "gemma") || has(n, "byt5") || has(n, "lora") ||
+      has(n, "upscal") || has(n, "textencoder") || has(n, "connector"))
+    return name + " is a companion file. Name the video model itself.";
+  if (f.empty())
+    return name + " is not a supported video model. DAN runs Wan 2.1, Wan 2.2, LTX-2.5 and HunyuanVideo 1.5 GGUF models.";
+  if (has(n, "highnoise")) return name + " is the high-noise half of a Wan 2.2 A14B model. Name its low-noise file.";
+  if (has(n, "i2v") && !has(n, "ti2v")) return name + " only animates images. Pick a text-to-video model.";
+  if (has(n, "vace") || has(n, "s2v") || has(n, "animate") || has(n, "flf2v"))
+    return name + " is a special-purpose video model. Pick a text-to-video model.";
+  return "";
+}
+
+string video_pair(const string &model) {
+  string o = model;
+  bool found = false;
+  const char *pairs[][2] = {{"LowNoise", "HighNoise"}, {"lownoise", "highnoise"}, {"LOWNOISE", "HIGHNOISE"},
+                            {"low_noise", "high_noise"}, {"Low_Noise", "High_Noise"}, {"low-noise", "high-noise"},
+                            {"Low-Noise", "High-Noise"}, {"lowNoise", "highNoise"}};
+  for (auto &p : pairs) {
+    string from = p[0], to = p[1];
+    for (size_t at = o.find(from); at != string::npos; at = o.find(from, at + to.size())) {
+      o.replace(at, from.size(), to);
+      found = true;
+    }
+  }
+  return found ? o : "";
+}
 
 static std::vector<string> ggufs(const string &dir) {
   std::vector<string> v;
@@ -35,17 +80,89 @@ static std::vector<string> ggufs(const string &dir) {
 }
 
 std::vector<string> video_models(const string &data_dir) { return ggufs(data_dir + "/video"); }
-string video_encoder(const string &data_dir) { return data_dir + "/video/parts/umt5-xxl-encoder.gguf"; }
-string video_decoder(const string &data_dir, const string &model) {
-  return data_dir + "/video/parts/" + (wan22_5b(model) ? "taew2_2.safetensors" : "taew2_1.safetensors");
+
+struct Part {
+  const char *flag, *file, *url;
+  int mb;
+};
+
+#define LIGHT HF "lightx2v/Wan2.2-Lightning/resolve/main/Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V2.0/"
+
+static bool is_fast(const string &model) {
+  string n = lower(base_name(model));
+  return has(n, "distill") || has(n, "causvid") || has(n, "self-forcing") || has(n, "turbo") || has(n, "lightning") ||
+         has(n, "lightx2v") || has(n, "4step") || has(n, "4-step") || has(n, "rapid");
 }
 
-std::vector<std::pair<string, string>> video_parts(const string &data_dir, const string &model) {
-  std::vector<std::pair<string, string>> v;
-  string e = video_encoder(data_dir), d = video_decoder(data_dir, model);
-  if (!file_exists(e)) v.push_back({kVideoEncoderUrl, e});
-  if (!file_exists(d)) v.push_back({video_decoder_url(model), d});
+static std::vector<Part> parts_for(const string &model) {
+  string family = video_family(model);
+  if (family == "ltx")
+    return {{"--llm", "ltx25-gemma4.gguf", HF "AboubakrSO/ltx-2.5-gemma4-12b-text-encoder-GGUF/resolve/main/gemma4-12b-with-proj-ltx-2.5-Q8_0.gguf", 15044},
+            {"--vae", "ltx25-vae.safetensors", LTX "vae/ltx-2.5-video-vae-conv-bf16.safetensors", 1452},
+            {"--audio-vae", "ltx25-audio-vae.safetensors", LTX "vae/ltx-2.5-audio-vae-bf16.safetensors", 365}};
+  if (family == "hunyuan")
+    return {{"--llm", "qwen2.5-vl-7b.gguf", HF "mradermacher/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf", 4683},
+            {"--t5xxl", "byt5-glyphxl.safetensors", HF "Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors", 439},
+            {"--tae", "taehv1_5.safetensors", TAE "taehv1_5.safetensors", 23}};
+  Part umt5{"--t5xxl", "umt5-xxl-encoder.gguf", kVideoEncoderUrl, 2858};
+  if (family == "wan5b") return {umt5, {"--tae", "taew2_2.safetensors", TAE "taew2_2.safetensors", 23}};
+  std::vector<Part> v = {umt5, {"--tae", "taew2_1.safetensors", TAE "taew2_1.safetensors", 23}};
+  if (family == "a14b" && !is_fast(model)) {
+    v.push_back({nullptr, "a14b-fast-low.safetensors", LIGHT "low_noise_model.safetensors", 1227});
+    v.push_back({nullptr, "a14b-fast-high.safetensors", LIGHT "high_noise_model.safetensors", 1227});
+  }
   return v;
+}
+
+static string part_path(const string &data_dir, const char *file) { return data_dir + "/video/parts/" + file; }
+
+string video_pair_path(const string &data_dir, const string &model) {
+  string p = video_pair(base_name(model));
+  return p.empty() ? "" : data_dir + "/video/parts/" + p;
+}
+
+std::vector<std::pair<string, string>> video_parts(const string &data_dir, const string &model, const string &source) {
+  std::vector<std::pair<string, string>> v;
+  string f = video_family(model);
+  if (f == "a14b") {
+    string d = video_pair_path(data_dir, model);
+    if (!d.empty() && !file_exists(d)) v.push_back({source.empty() ? "" : video_pair(source), d});
+  }
+  for (auto &p : parts_for(model)) {
+    string d = part_path(data_dir, p.file);
+    if (!file_exists(d)) v.push_back({p.url, d});
+  }
+  return v;
+}
+
+int video_parts_mb(const string &model, bool missing_only, const string &data_dir) {
+  int mb = 0;
+  for (auto &p : parts_for(model))
+    if (!missing_only || !file_exists(part_path(data_dir, p.file))) mb += p.mb;
+  return mb;
+}
+
+VideoClip default_clip(int cpus, long long ram, bool gpu) {
+  const long long gb = 1000000000LL;
+  if (gpu && ram >= 12 * gb) return {832, 480, 3, true};
+  if (cpus >= 12 && ram >= 24 * gb) return {640, 384, 2};
+  if (cpus >= 8 && ram >= 12 * gb) return {512, 320, 2};
+  return {448, 256, 2};
+}
+
+bool parse_clip_size(const string &text, VideoClip &c) {
+  string t = lower(trim(text));
+  struct P { const char *n; int w, h; } presets[] = {
+      {"tiny", 320, 192}, {"small", 448, 256}, {"medium", 512, 320}, {"large", 640, 384},
+      {"480p", 832, 480}, {"720p", 1280, 704}, {"hd", 1280, 704}};
+  for (auto &p : presets)
+    if (t == p.n) return c.w = p.w, c.h = p.h, true;
+  int w = 0, h = 0;
+  char x = 0, extra = 0;
+  if (std::sscanf(t.c_str(), "%d%c%d%c", &w, &x, &h, &extra) != 3 || (x != 'x' && x != '*')) return false;
+  if (w < 128 || h < 128 || w > 1280 || h > 1280) return false;
+  c.w = (w + 16) / 32 * 32, c.h = (h + 16) / 32 * 32;
+  return true;
 }
 
 static int threads_for(int threads) { return threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency())); }
@@ -60,10 +177,18 @@ void read_progress(const string &chunk, string &pending, GenProgress &p) {
     if (k != string::npos) {
       p.phase = 1;
       size_t s = l.find("steps=");
-      if (s != string::npos) p.steps = std::atoi(l.c_str() + s + 6);
+      if (s != string::npos) {
+        int n = std::atoi(l.c_str() + s + 6);
+        p.steps = p.before + n * (1 + p.more);
+      }
       continue;
     }
     if (has(l, "sample completed") || has(l, "sampling completed")) {
+      if (p.more > 0) {
+        p.more--;
+        p.before = p.step.load();
+        continue;
+      }
       p.phase = 2;
       continue;
     }
@@ -77,7 +202,7 @@ void read_progress(const string &chunk, string &pending, GenProgress &p) {
       string u = unit;
       double ms = u.rfind("s/it", 0) == 0 ? r * 1000 : u.rfind("it/s", 0) == 0 && r > 0 ? 1000 / r : 0;
       if (ms <= 0) continue;
-      p.step = a, p.steps = b, p.sample_ms = (long long)ms;
+      p.step = p.before + a, p.steps = p.before + b * (1 + p.more), p.sample_ms = (long long)ms;
     }
   }
   if (pending.size() > 4096) pending.clear();
@@ -90,21 +215,51 @@ static string engine_error(const string &what, const string &log) {
   return what + " generation failed." + (why.empty() ? "" : " " + why.substr(0, 200));
 }
 
-string generate_video(const string &engine, const string &data_dir, const string &model, const string &prompt,
-                      const string &out, int threads, std::atomic<int> *pid, GenProgress &progress) {
-  string n = lower(base_name(model));
-  bool big = wan22_5b(model);
-  std::vector<string> a = {engine, "-M", "vid_gen", "--diffusion-model", model, "--tae", video_decoder(data_dir, model),
-                           "--t5xxl", video_encoder(data_dir), "-p", prompt, "-o", out,
-                           "-W", big ? "384" : "320", "-H", big ? "256" : "192", "--video-frames", "17", "--fps", "8",
-                           "-s", "-1", "-t", std::to_string(threads_for(threads))};
+std::vector<string> video_args(const string &engine, const string &data_dir, const string &model, const string &prompt,
+                               const string &out, int threads, const VideoClip &clip) {
+  string n = lower(base_name(model)), f = video_family(model);
+  int fps = f == "ltx" || f == "wan5b" ? 24 : f == "hunyuan" ? 24 : 16;
+  if (!clip.smooth) fps /= 2;
+  int step = f == "ltx" ? 8 : 4;
+  int frames = std::max(step, (clip.secs * fps + step / 2) / step * step) + 1;
+  std::vector<string> a = {engine, "-M", "vid_gen", "--diffusion-model", model};
+  if (f == "a14b") a.insert(a.end(), {"--high-noise-diffusion-model", video_pair_path(data_dir, model)});
+  for (auto &p : parts_for(model))
+    if (p.flag) a.insert(a.end(), {p.flag, part_path(data_dir, p.file)});
+  bool fast = is_fast(model);
+  string text = prompt;
+  if (f == "a14b" && !fast) {
+    a.insert(a.end(), {"--lora-model-dir", data_dir + "/video/parts"});
+    text += "<lora:a14b-fast-low:1><lora:|high_noise|a14b-fast-high:1>";
+  }
+  a.insert(a.end(), {"-p", text, "-o", out, "-W", std::to_string(clip.w), "-H", std::to_string(clip.h),
+                     "--video-frames", std::to_string(frames), "--fps", std::to_string(fps),
+                     "-s", "-1", "-t", std::to_string(threads_for(threads))});
   std::vector<string> s;
-  if (has(n, "fastwan")) s = {"--sampling-method", "lcm", "--steps", "3", "--cfg-scale", "1", "--sigmas", "1,0.757,0.522,0"};
-  else if (has(n, "distill") || has(n, "causvid") || has(n, "self-forcing") || has(n, "turbo") || has(n, "lightning") || has(n, "4step"))
-    s = {"--sampling-method", "euler", "--steps", "4", "--cfg-scale", "1", "--flow-shift", "7"};
+  if (f == "ltx") {
+    if (fast) s = {"--sampling-method", "euler_a", "--steps", "8", "--cfg-scale", "1",
+                   "--sigmas", "1.0,0.99375,0.9875,0.98125,0.975,0.909375,0.725,0.421875,0.0"};
+    else s = {"--sampling-method", "euler", "--steps", "20", "--cfg-scale", "3", "-n", "worst quality, low quality, blurry, distorted, artifacts"};
+    s.push_back("--vae-tiling");
+  } else if (f == "hunyuan") {
+    bool big = has(n, "720");
+    s = {"--sampling-method", "euler", "--steps", fast ? "12" : "16", "--cfg-scale", fast ? "1" : "6", "--flow-shift", big ? "9" : "5"};
+  } else if (f == "a14b") {
+    s = {"--sampling-method", "euler", "--steps", "2", "--high-noise-steps", "2", "--cfg-scale", "1", "--flow-shift", "5"};
+  } else if (has(n, "fastwan")) s = {"--sampling-method", "lcm", "--steps", "3", "--cfg-scale", "1", "--sigmas", "1,0.757,0.522,0"};
+  else if (fast) s = {"--sampling-method", "euler", "--steps", "4", "--cfg-scale", "1", "--flow-shift", "7"};
   else s = {"--sampling-method", "euler", "--steps", "12", "--cfg-scale", "6", "--flow-shift", "3"};
   a.insert(a.end(), s.begin(), s.end());
+  if (has(engine, "gpu") && (f == "a14b" || f == "ltx" || f == "hunyuan")) a.push_back("--offload-to-cpu");
+  return a;
+}
+
+string generate_video(const string &engine, const string &data_dir, const string &model, const string &prompt,
+                      const string &out, int threads, std::atomic<int> *pid, GenProgress &progress, const VideoClip &clip) {
+  std::vector<string> a = video_args(engine, data_dir, model, prompt, out, threads, clip);
   string log, pending;
+  progress.more = video_family(model) == "a14b" ? 1 : 0;
+  progress.before = 0;
   int rc = capture_live(a, log, pid, [&](const string &c) { read_progress(c, pending, progress); });
   if (rc == 0 && file_exists(out)) return "";
   return engine_error("Video", log);
@@ -122,6 +277,55 @@ static string request_for(const string &text, std::initializer_list<const char *
     string q = trim(t.substr(skip + k.size()));
     while (!q.empty() && (q.back() == '?' || q.back() == '.' || q.back() == '!')) q.pop_back();
     return trim(q);
+  }
+  return "";
+}
+
+string clip_request(const string &text) {
+  string l = lower(trim(text));
+  if (l.size() > 80) return "";
+  while (!l.empty() && (l.back() == '.' || l.back() == '!' || l.back() == '?')) l.pop_back();
+  for (const char *p : {"please ", "can you ", "could you ", "dan, "})
+    if (l.rfind(p, 0) == 0) l = l.substr(string(p).size());
+  auto take = [&](std::initializer_list<const char *> starts, string &rest) {
+    for (const char *s : starts)
+      if (l.rfind(s, 0) == 0) return rest = trim(l.substr(string(s).size())), true;
+    return false;
+  };
+  string verb, r;
+  if (!take({"set ", "change ", "make ", "use ", "reset ", "switch "}, verb)) return "";
+  bool reset = l.rfind("reset ", 0) == 0;
+  l = verb;
+  if (l.rfind("the ", 0) == 0) l = l.substr(4);
+  if (l.rfind("my ", 0) == 0) l = l.substr(3);
+  auto value = [](string v) {
+    for (const char *p : {"to ", "at ", "as "})
+      if (v.rfind(p, 0) == 0) v = trim(v.substr(string(p).size()));
+    return v;
+  };
+  auto seconds = [](const string &v) -> string {
+    int n = 0;
+    char unit[16] = {0}, more[16] = {0};
+    int got = std::sscanf(v.c_str(), "%d %15s %15s", &n, unit, more);
+    string u = unit;
+    if (got < 1 || n < 1 || n > 10) return "";
+    if (got >= 2 && u != "s" && u != "sec" && u != "secs" && u != "second" && u != "seconds") return "";
+    if (got == 3 && string(more) != "long") return "";
+    return "length " + std::to_string(n);
+  };
+  auto size = [](const string &v) -> string {
+    if (v == "auto" || v == "automatic" || v == "default") return "size auto";
+    VideoClip c;
+    return parse_clip_size(v, c) ? "size " + v : "";
+  };
+  if (take({"video clip size", "video size", "video resolution", "clip size", "clip resolution"}, r))
+    return reset && r.empty() ? "size auto" : size(value(r));
+  if (take({"video clip length", "video length", "video duration", "clip length", "clip duration"}, r))
+    return reset && r.empty() ? "length auto" : seconds(value(r));
+  if (take({"videos ", "video clips ", "clips "}, r)) {
+    string v = seconds(r);
+    if (!v.empty() && r.find("sec") != string::npos) return v;
+    return size(r);
   }
   return "";
 }

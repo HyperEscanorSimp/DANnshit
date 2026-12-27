@@ -190,11 +190,16 @@ const std::vector<Candidate> &image_ladder() {
 }
 
 const std::vector<Candidate> &video_ladder() {
-  // Sizes include the shared 2.9 GB text encoder and decoder.
+  // Sizes include each model's text encoder and decoder.
   static const std::vector<Candidate> v = {
       {"Wan 2.1 1.3B Distill", HF "anonymous1436778242134213535654/Wan2.1-T2V-1.3B-Distill-Comfy/resolve/main/GGUF/wan2.1-t2v-1.3b-4step-distill-Q4_K_M.gguf", nullptr, 3864},
       {"Wan 2.1 1.3B Distill (Q8)", HF "anonymous1436778242134213535654/Wan2.1-T2V-1.3B-Distill-Comfy/resolve/main/GGUF/wan2.1-t2v-1.3b-4step-distill-Q8_0.gguf", nullptr, 4416},
       {"FastWan 2.2 5B", HF "Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF/resolve/main/FastWan2.2-TI2V-5B-q6_k.gguf", nullptr, 7091},
+      {"HunyuanVideo 1.5", HF "jayn7/HunyuanVideo-1.5_T2V_480p-GGUF/resolve/main/480p_distilled/hunyuanvideo1.5_480p_t2v_cfg_distilled-Q4_K_M.gguf", nullptr, 10235},
+      {"Wan 2.2 A14B (Q2)", HF "QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-T2V-A14B-LowNoise-Q2_K.gguf", nullptr, 15933},
+      {"Wan 2.2 A14B", HF "QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf", nullptr, 24635},
+      {"LTX-2.5 (Q2)", HF "unsloth/LTX-2.5-GGUF/resolve/main/distilled/ltx-2.5-22b-distilled-Q2_K.gguf", nullptr, 25320},
+      {"LTX-2.5", HF "unsloth/LTX-2.5-GGUF/resolve/main/distilled/ltx-2.5-22b-distilled-Q4_K_M.gguf", nullptr, 30445},
   };
   return v;
 }
