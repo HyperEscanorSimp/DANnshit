@@ -1265,7 +1265,7 @@ struct App {
     }
     act.b = b.find("double") != std::string::npos ? "double" : b.find("right") != std::string::npos ? "right" : "left";
     if (act.a.empty() || act.a.size() > 200) act.error = "Say what to click in a few words.";
-    else if (!vision_ready()) act.error = "No vision model is installed. Type /vision download to get LFM3-VL-2B.";
+    else if (!vision_ready()) act.error = "No vision model is installed. Say \"add vision\" or type /addons vision to get one.";
     act.summary = "Click " + act.a;
     return act;
   }
@@ -1643,8 +1643,19 @@ struct App {
 
   void upgrade_command(const std::string &arg) {
     std::string a = lower(arg);
+    if (a == "voice" || a == "image" || a == "images") {
+      bool v = a == "voice";
+      std::string cur = v ? voice_for(true).path : image_model();
+      if (v && cur.empty()) cur = voice_for(false).path;
+      const auto &l = v ? voice_ladder() : image_ladder();
+      Specs sp = read_specs(store.data_dir);
+      int i = suggest_model(l, sp);
+      if (i >= 0 && !cur.empty() && best_upgrade(l, sp, cur, bytes_of(cur)) != i) i = -1;
+      if (i < 0) return notice("No better " + std::string(v ? "voice" : "image") + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+      return v ? offer_voice_model(l[i], "") : offer_image_model(l[i], "");
+    }
     bool vis = a == "vision";
-    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat or /upgrade vision");
+    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat|vision|voice|image");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     Specs sp = read_specs(store.data_dir);
     std::string cur = vis ? (vision_ready() ? vision.model : "") : model_path;
@@ -2415,7 +2426,7 @@ struct App {
   }
 
   void need_vision_for_upload() {
-    notice("Reading images needs a vision model. Type /vision download to get LFM3-VL-2B.");
+    offer_vision("Reading images needs the vision add-on.");
   }
 
   void upload_command(const std::string &arg) {
@@ -2838,6 +2849,120 @@ struct App {
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
     draw_image(arg);
+  }
+
+  // ---------- Add-ons and model suggestions ----------
+
+  Specs drawer_specs;
+
+  static const std::vector<Candidate> &ladder_for(const std::string &kind) {
+    return kind == "vision" ? vision_ladder() : kind == "voice" ? voice_ladder() : kind == "image" ? image_ladder() : chat_ladder();
+  }
+
+  void offer_vision_model(Candidate c, const std::string &why) {
+    std::string mn = url_model_name(c.url), folder = mn.substr(0, mn.size() - 5);
+    bool have = file_exists(vision.dir() + "/" + folder + "/" + mn);
+    std::string body = (why.empty() ? "" : why + "\n\n") + (have ? "Switch to " : "Download the vision add-on ") + c.name + "  (" +
+                       human_size(c.mb * 1e6) + ")\n\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".";
+    ask_prompt("Add vision to DAN?", body, have ? "[Y] Switch" : "[Y] Download", [this, c, folder] { download_vision(c.url, c.proj, folder); });
+  }
+
+  void offer_vision(const std::string &why) {
+    Specs sp = read_specs(store.data_dir);
+    int i = suggest_model(vision_ladder(), sp);
+    if (i < 0) return notice(why + " No vision model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    offer_vision_model(vision_ladder()[i], why);
+  }
+
+  void offer_candidate(const std::string &kind, Candidate c) {
+    if (base_name(installed_for(kind)) == url_model_name(c.url)) return notice("You are already using " + std::string(c.name) + ".");
+    if (kind == "vision") return offer_vision_model(c, "");
+    if (kind == "voice") return offer_voice_model(c, "");
+    if (kind == "image") return offer_image_model(c, "");
+    std::string name = url_model_name(c.url);
+    bool have = file_exists(models_dir(store.data_dir) + "/" + name);
+    ask_prompt("Use this chat model?", std::string(have ? "Switch to " : "Download and switch to ") + c.name + "  (" + human_size(c.mb * 1e6) +
+               ")\n\nCurrent: " + (model_path.empty() ? "none" : base_name(model_path)) + "\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".",
+               have ? "[Y] Switch" : "[Y] Download", [this, c] { download_model(c.url); });
+  }
+
+  std::string installed_for(const std::string &kind) {
+    if (kind == "vision") return vision_ready() ? vision.model : "";
+    if (kind == "voice") {
+      std::string v = voice_for(true).path;
+      return v.empty() ? voice_for(false).path : v;
+    }
+    if (kind == "image") return image_engine(store.data_dir).empty() ? "" : image_model();
+    return model_path;
+  }
+
+  static std::string addon_name(std::string k) {
+    if (k == "chat" || k == "model") return "text";
+    if (k == "images" || k == "draw") return "image";
+    if (k == "speech" || k == "audio") return "voice";
+    return k == "text" || k == "vision" || k == "voice" || k == "image" ? k : "";
+  }
+
+  void remove_addon(const std::string &kind) {
+    if (kind.empty() || kind == "text") return notice("Usage: /addons remove vision|voice|image");
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    std::string dir = kind == "vision" ? vision.dir() : store.data_dir + "/" + kind;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return notice("The " + kind + " add-on is not installed.");
+    ask_prompt("Remove the " + kind + " add-on?", "Delete the " + kind + " add-on files in " + dir + "." +
+               (kind == "image" ? "\n\nImages you drew are kept." : ""), "[Y] Remove", [this, kind, dir] {
+      if (kind == "vision") {
+        eye.unload();
+        vision.model.clear(), vision.mmproj.clear();
+        vision.save();
+      } else if (kind == "voice") {
+        player.stop();
+        ear.unload();
+        store.cfg.extra.erase("voice");
+        store.cfg.extra.erase("speak");
+      } else {
+        store.cfg.extra.erase("image");
+      }
+      store.save_config();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+      notice(ec ? "Could not remove every file in " + dir + "." : "Removed the " + kind + " add-on.");
+    });
+  }
+
+  void addons_command(const std::string &arg) {
+    std::istringstream in(lower(arg));
+    std::string a, b, c;
+    in >> a >> b >> c;
+    Specs sp = read_specs(store.data_dir);
+    if (a.empty() || a == "list" || a == "suggest") {
+      std::string only = addon_name(b);
+      std::string o = "Models that fit this computer (" + describe_specs(sp) + "):";
+      for (const char *k : {"text", "vision", "voice", "image"}) {
+        std::string kind = k;
+        if (!only.empty() && only != kind) continue;
+        const auto &l = ladder_for(kind);
+        int i = suggest_model(l, sp);
+        std::string cur = installed_for(kind);
+        std::string label = kind == "text" ? "Text" : kind == "vision" ? "Vision add-on" : kind == "voice" ? "Voice add-on" : "Image add-on";
+        o += "\n" + label + ": " + (cur.empty() ? "not installed" : "using " + base_name(cur)) + ". Suggested: " +
+             (i < 0 ? std::string("none fits right now") : std::string(l[i].name) + " (" + human_size(l[i].mb * 1e6) + ")");
+        if (!only.empty())
+          for (size_t j = 0; j < l.size(); j++)
+            o += "\n  " + std::to_string(j + 1) + ". " + l[j].name + "  " + human_size(l[j].mb * 1e6) +
+                 ((int64_t)l[j].mb * 1000000 > model_budget(sp) ? "  (too large here)" : "");
+      }
+      if (!only.empty()) return notice(o + "\n/addons " + only + " gets the suggested one, /addons " + only + " <n> picks another.");
+      return notice(o + "\n/addons text|vision|voice|image gets the suggested model. /addons remove vision|voice|image removes an add-on.");
+    }
+    if (a == "remove") return remove_addon(addon_name(b));
+    std::string kind = addon_name(a);
+    if (kind.empty()) return notice("Usage: /addons [text|vision|voice|image [n]] or /addons remove vision|voice|image");
+    const auto &l = ladder_for(kind);
+    int i = b.empty() ? suggest_model(l, sp) : index_arg(b, l.size());
+    if (!b.empty() && i < 0) return addons_command("suggest " + kind);
+    if (i < 0) return notice("No " + kind + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    offer_candidate(kind, l[i]);
   }
 
   void draw_preview() {
@@ -4484,6 +4609,7 @@ struct App {
       drawer_vision = vision.list();
       drawer_voice = voice_models(store.data_dir);
       drawer_images = image_models(store.data_dir);
+      drawer_specs = read_specs(store.data_dir);
     }
   }
 
@@ -4570,6 +4696,15 @@ struct App {
         for (size_t i = 0; i < drawer_models.size(); i++)
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         run("Upgrade chat model", "/upgrade chat");
+        if (more("Suggested models")) {
+          for (const char *k : {"text", "vision", "voice", "image"}) {
+            std::string kind = k;
+            const auto &l = ladder_for(kind);
+            int i = suggest_model(l, drawer_specs);
+            if (i >= 0) run(std::string(k) + ": " + l[i].name, "/addons " + kind);
+          }
+          run("Show details", "/addons");
+        }
         if (more("Get a model")) {
           for (size_t i = 0; i < kCatalog.size(); i++) {
             std::string f = url_model_name(kCatalog[i].url);
@@ -4588,13 +4723,12 @@ struct App {
         head("Vision");
         for (auto &m : drawer_vision)
           run(base_name(m.path), "/vision " + m.path + " " + m.mmproj, m.path == vision.model);
-        bool lfm = false;
-        for (auto &m : drawer_vision) lfm |= base_name(m.path) == url_model_name(kVisionModelUrl);
-        if (!lfm) run("Download LFM3-VL-2B", "/vision download");
-        run("Upgrade vision model", "/upgrade vision");
+        if (drawer_vision.empty()) run("Add vision", "/addons vision");
+        else run("Upgrade vision model", "/upgrade vision");
         if (more("Vision options")) {
           run("Vision types", "/vision types");
           if (!vision.model.empty()) run("Unload vision", "/vision off");
+          if (!drawer_vision.empty()) run("Remove vision", "/addons remove vision");
         }
         head("Voice");
         for (size_t i = 0; i < drawer_voice.size(); i++)
@@ -4605,7 +4739,9 @@ struct App {
           if (more("Voice options")) {
             stay("Female voice", "/voice female", store.cfg.get("voice_name", "female") == "female");
             stay("Male voice", "/voice male", store.cfg.get("voice_name") == "male");
+            run("Upgrade voice model", "/upgrade voice");
             run("Unload voice", "/voice unload");
+            run("Remove voice", "/addons remove voice");
           }
         }
         head("Images");
@@ -4613,6 +4749,10 @@ struct App {
           run(base_name(drawer_images[i]), "/draw use " + num(i),
               drawer_images[i] == store.cfg.get("image", drawer_images[0]));
         if (drawer_images.empty()) run("Add image generation", "/draw download");
+        else if (more("Image options")) {
+          run("Upgrade image model", "/upgrade image");
+          run("Remove image generation", "/addons remove image");
+        }
         break;
       }
       case 3:
@@ -5334,7 +5474,8 @@ struct App {
           "/queue [clear]     show or clear queued messages and tasks\n"
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
-          "/upgrade chat|vision  offer a better model that fits this computer\n"
+          "/upgrade chat|vision|voice|image  offer a better model that fits this computer\n"
+          "/addons [kind]     suggest models that fit and add or remove add-ons\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
@@ -5483,6 +5624,7 @@ struct App {
     } else if (cmd == "/click" || cmd == "/rightclick" || cmd == "/doubleclick") {
       if (arg.empty()) notice("Usage: " + cmd + " <what to click>");
       else if (!store.cfg.tools) notice("PC actions are off. /tools on turns them on.");
+      else if (!vision_ready()) offer_vision("Clicking on the screen needs the vision add-on.");
       else {
         pending = plan_click({kClick, {{"target", arg}, {"button", cmd == "/rightclick" ? "right" : cmd == "/doubleclick" ? "double" : "left"}}}, true);
         if (!pending.error.empty()) notice(pending.error);
@@ -5490,6 +5632,8 @@ struct App {
       }
     } else if (cmd == "/upload" || cmd == "/attach") {
       upload_command(arg);
+    } else if (cmd == "/addons" || cmd == "/addon" || cmd == "/suggest") {
+      addons_command(cmd == "/suggest" ? "suggest " + arg : arg);
     } else if (cmd == "/draw" || cmd == "/image") {
       draw_command(arg);
     } else if (cmd == "/listen") {
@@ -5731,8 +5875,8 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/find", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/task", "/tasks", "/template",
+        "/addons", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/find", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -5742,7 +5886,9 @@ struct App {
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
         {"/peer", {"add", "ask", "code", "confirm", "find", "name", "newcode", "off", "remove", "tailscale", "wired"}},
-        {"/upgrade", {"chat", "vision"}},
+        {"/upgrade", {"chat", "image", "vision", "voice"}},
+        {"/addons", {"image", "remove", "suggest", "text", "vision", "voice"}},
+        {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
         {"/draw", {"download", "open", "show"}},
         {"/voice", {"download", "female", "male", "off", "on", "stop", "unload"}},
@@ -5878,6 +6024,8 @@ struct App {
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
     if (!fact.empty()) store.remember(fact);
+    std::string addon;
+    if (attachment.empty() && addon_request(line, addon)) return addons_command(addon);
     std::string subject = attachment.empty() ? image_request(line) : "";
     if (!subject.empty()) return draw_image(subject);
     if (!attachment.empty()) {

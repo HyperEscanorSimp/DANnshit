@@ -254,6 +254,10 @@ Voice is an optional add-on. `/voice download` or **Add voice** in the Models dr
 
 Image generation is an optional add-on. `/draw download` or **Add image generation** in the Models drawer downloads an image model and the stable-diffusion.cpp engine after you confirm. `/draw <description>` or a request such as "generate an image of a red fox" draws a 512x512 image and shows it. Images are saved in `~/.local/share/matrixchat/images`. `/draw show` shows the last one again and `/draw open` opens it in your image viewer. The bundled engine needs Linux Mint 22, Ubuntu 24.04 or newer; on other systems DAN uses `sd-cli` from your PATH.
 
+## Add-ons and model suggestions
+
+DAN installs only the chat model. Vision, voice and image generation are optional add-ons. `/addons` lists them with the text, vision, voice and image models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <sys/statvfs.h>
 #include <thread>
@@ -203,4 +204,58 @@ int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const str
     best = (int)i;
   }
   return best;
+}
+
+int suggest_model(const std::vector<Candidate> &ladder, const Specs &s) {
+  if (&ladder == &image_ladder()) return suggest_image(s);
+  return best_upgrade(ladder, s, "", 0);
+}
+
+static string addon_kind(const string &l) {
+  auto has = [&](const char *k) { return l.find(k) != string::npos; };
+  if (has("vision") || has("image reading") || has("image understanding")) return "vision";
+  if (has("voice") || has("speech") || has("audio") || has("tts")) return "voice";
+  if (has("image") || has("picture") || has("drawing")) return "image";
+  if (has("text") || has("chat")) return "text";
+  return "";
+}
+
+bool addon_request(const string &text, string &arg) {
+  string l = lower(trim(text));
+  if (l.size() > 100) return false;
+  while (!l.empty() && string(".?!").find(l.back()) != string::npos) l.pop_back();
+  for (const char *p : {"please ", "can you ", "could you ", "dan, ", "hey dan, "})
+    if (l.rfind(p, 0) == 0) l.erase(0, string(p).size());
+  auto starts = [&](std::initializer_list<const char *> ps) {
+    for (const char *p : ps)
+      if (l.rfind(p, 0) == 0) return true;
+    return false;
+  };
+  auto has = [&](const char *k) { return l.find(k) != string::npos; };
+  if (l.find('/') != string::npos) return false;  // a Hugging Face repo or a path
+  string kind = addon_kind(l);
+  bool addon = has("add-on") || has("addon") || has("add on");
+  bool model = has("model");
+  bool about_models = model || addon;
+  if (about_models && (starts({"suggest ", "recommend ", "what model", "which model", "what add", "which add", "show me the add",
+                               "show add", "list add", "list the add", "what are the add"}) ||
+                       (starts({"what ", "which "}) && model && (has("should i") || has("fit") || has("suggest") || has("recommend") || has("best for"))))) {
+    arg = kind.empty() ? "" : "suggest " + kind;
+    return true;
+  }
+  if (kind.empty()) return false;
+  bool feature = about_models || has("image generation") || has("voice input") || l.find("vision") != string::npos ||
+                 l == "add voice" || l == "install voice" || l == "enable voice" || l == "download voice";
+  if (!feature) return false;
+  if (kind != "text" && starts({"remove ", "uninstall ", "delete "})) {
+    arg = "remove " + kind;
+    return true;
+  }
+  if (starts({"add ", "install ", "download ", "get ", "enable ", "set up ", "setup "})) {
+    if (kind == "text" && !model) return false;
+    if (has("type")) return false;  // adding a vision model type
+    arg = kind;
+    return true;
+  }
+  return false;
 }

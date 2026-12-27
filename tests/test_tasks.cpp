@@ -404,6 +404,25 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 1);
 }
 
+static void test_addons() {
+  std::string a;
+  CHECK(addon_request("Add voice", a) && a == "voice");
+  CHECK(addon_request("Can you install the vision add-on?", a) && a == "vision");
+  CHECK(addon_request("download an image generation model", a) && a == "image");
+  CHECK(addon_request("remove the voice add-on", a) && a == "remove voice");
+  CHECK(addon_request("Suggest models for my computer", a) && a.empty());
+  CHECK(addon_request("Which vision model should I use?", a) && a == "suggest vision");
+  CHECK(!addon_request("add a new vision model type", a));
+  CHECK(!addon_request("download the text model owner/repo", a));
+  CHECK(!addon_request("what is the weather", a));
+  Specs s;
+  s.ram_total = 16000000000LL, s.ram_free = 12000000000LL, s.disk_free = 100000000000LL, s.cpus = 4, s.avx2 = true;
+  CHECK(suggest_model(chat_ladder(), s) == 2);
+  CHECK(suggest_model(voice_ladder(), s) == 1);
+  s.ram_free = 0;
+  CHECK(suggest_model(vision_ladder(), s) == -1);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -612,6 +631,7 @@ int main() {
   test_upload();
   test_voice();
   test_imagegen();
+  test_addons();
   test_specs();
   test_vision(dir);
   {
