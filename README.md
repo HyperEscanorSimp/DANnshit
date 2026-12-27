@@ -268,6 +268,16 @@ The default clip size depends on your hardware: 448x256 on a typical CPU, up to 
 
 Audio generation is an optional add-on. `/sound download` adds a sound effect model and `/music download` adds a music model, both small Stable Audio 3 models run by the audio.cpp engine. The Models drawer has buttons for both. `/sound a dog barking` or "generate a sound effect of a dog barking" makes a sound effect, and `/music calm piano` or "generate some calm piano music" makes music. Put a length first to change it, as in `/music 30s jazz`. DAN plays the result and saves it in `~/.local/share/matrixchat/sounds`. `/sound play` replays the last one. The bundled engine needs Linux Mint 22, Ubuntu 24.04 or newer.
 
+## Custom AIs
+
+`/custom new <name>`, **New custom AI** under Custom AIs in the Models drawer, or "create a custom AI called chef" starts a custom AI. Choose one of the small English base models (SmolLM2 360M, Qwen2.5 0.5B, Qwen3 0.6B or Llama 3.2 1B), then add a dataset with `/custom data chef ~/data.jsonl` or "add the dataset ~/data.jsonl to chef".
+
+DAN detects the dataset's structure on its own: JSON or JSON Lines (instruction, prompt and chat formats), CSV or TSV, labeled question and answer text, plain text, documents, or a folder of these. It saves a formatted copy and leaves the original untouched.
+
+`/custom train chef` fine-tunes a copy of the base model on that data and saves the result as a new model, `chef-custom.gguf`. The base model is not changed. Training uses the llama.cpp engine already built into DAN, so no extra engine is downloaded. It adjusts the model's last layers on a sample of the dataset, which works best for teaching a style or format; a handful of examples will not reliably teach every fact. `/custom use chef` switches to the trained model, and Esc stops training.
+
+Training runs on the GPU when DAN was built with GPU acceleration and the GPU has enough free memory: NVIDIA GPUs through CUDA, or AMD, Intel and NVIDIA GPUs through Vulkan. Otherwise, or if GPU training fails, it runs on the CPU.
+
 ## Add-ons and model suggestions
 
 DAN installs only the chat model. Vision, voice, image, video and audio generation are optional add-ons. `/addons` lists them with the text, vision, voice, image, video and audio models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`, `video`, `audio`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".

@@ -6,6 +6,8 @@
 #include "gpu.h"
 #include "skills.h"
 #include "mediagen.h"
+#include "custom.h"
+#include "train.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -3702,6 +3704,234 @@ struct App {
     make_video(arg);
   }
 
+  // ---------- Custom AIs ----------
+
+  CustomAIs customs;
+  std::vector<CustomAI> drawer_customs;
+  std::string custom_new;  // a custom AI waiting for its base model
+  int custom_chat = -1;
+  Dataset found_data;
+  std::function<void(const std::string &)> pick_then;
+
+  void pick_file(const std::string &title, const std::string &filter, const std::string &fallback, std::function<void(const std::string &)> then) {
+    if (picking) return;
+    std::string z = find_program("zenity");
+    if (z.empty()) {
+      edit_in_input(fallback);
+      return notice("Type the path of the file and press Enter.");
+    }
+    pick_then = std::move(then);
+    picking = true;
+    picker_done = false;
+    picker = std::thread([this, z, title, filter] {
+      std::string out;
+      const char *home = std::getenv("HOME");
+      int rc = capture({z, "--file-selection", "--title=" + title, "--file-filter=" + filter, "--file-filter=All files | *",
+                        std::string("--filename=") + (home ? home : "/") + "/"}, out);
+      out = rc == 0 ? trim(out) : "";
+      size_t nl = out.find_last_of('\n');
+      picked = nl == std::string::npos ? out : out.substr(nl + 1);
+      picker_done = true;
+    });
+  }
+
+  static std::string custom_line(const CustomAI &c) {
+    return c.name + "  (from " + base_name(c.base) + ", " + std::to_string(c.samples) + " examples, " +
+           (c.model.empty() ? "not trained yet" : "trained") + ")";
+  }
+
+  bool find_custom(std::string name, CustomAI &c) {
+    auto all = customs.list();
+    if (all.empty()) return notice("You have no custom AIs yet. /custom new <name> creates one."), false;
+    if (name == "." || name.empty()) {
+      name = store.cfg.get("custom");
+      if (!customs.get(name, c)) c = all.back();
+      return true;
+    }
+    int i = index_arg(name, all.size());
+    if (i >= 0) return c = all[i], true;
+    if (customs.get(custom_name(name), c)) return true;
+    notice("There is no custom AI called " + name + ". /custom lists them.");
+    return false;
+  }
+
+  void create_custom(std::string name, const std::string &base) {
+    custom_new.clear();
+    const auto &bs = base_models();
+    std::string path, url;
+    int i = index_arg(base, bs.size());
+    if (i < 0 && base.find('/') == std::string::npos) {
+      std::vector<std::string> names;
+      for (auto &b : bs) names.push_back(std::string(b.name) + " " + url_model_name(b.url));
+      std::string err;
+      i = find_model(names, base, err);
+      if (i < 0) {
+        auto have = known_models();
+        int k = find_model(have, base, err);
+        if (k >= 0) path = have[k];
+      }
+    } else if (i < 0) path = real_path(expand_path(base));
+    if (i >= 0) url = bs[i].url, path = store.data_dir + "/custom-bases/" + url_model_name(url);
+    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(bs.size()) + ".");
+    auto finish = [this, name, path] {
+      std::string bad = untrainable(path);
+      if (!bad.empty()) return notice(bad);
+      CustomAI c;
+      c.name = name, c.base = path;
+      customs.save(c);
+      store.cfg.extra["custom"] = name;
+      store.save_config();
+      drawer_customs = customs.list();
+      notice("Created the custom AI " + name + " from " + base_name(path) + ".\nNow add a dataset: /custom data " + name +
+             " <file or folder>, or say \"add the dataset ~/data.jsonl to " + name + "\".");
+    };
+    if (file_exists(path)) return finish();
+    if (url.empty()) return notice("No such file: " + path);
+    ask_prompt("Download the base model?", std::string("Download ") + bs[i].name + "  (" + human_size(bs[i].mb * 1e6) + ") as the base for " + name +
+               ".\nTraining makes a new model and leaves this base model unchanged.", "[Y] Download",
+               [this, url, path, finish] { fetch_files({{url, path}}, finish); });
+  }
+
+  void add_dataset(CustomAI c, const std::string &given) {
+    std::string path = real_path(expand_path(given));
+    run_job("reading the dataset...", [this, path] { found_data = read_dataset(path); }, [this, c, path]() mutable {
+      if (!found_data.error.empty()) return notice(found_data.error);
+      if (!customs.add(c.name, found_data.samples)) return notice("Could not save the formatted dataset.");
+      c.samples += (int)found_data.samples.size();
+      c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
+      if (c.sources.size() > 200) c.sources = c.sources.substr(c.sources.size() - 200);
+      customs.save(c);
+      store.cfg.extra["custom"] = c.name;
+      store.save_config();
+      drawer_customs = customs.list();
+      const Sample &s = found_data.samples[0];
+      std::string ex = s.prompt.empty() ? s.answer.substr(0, 120) : "Q: " + s.prompt.substr(0, 80) + "\nA: " + s.answer.substr(0, 80);
+      std::string body = "Detected " + found_data.format + ".\nAdded " + std::to_string(found_data.samples.size()) + " formatted examples to " + c.name +
+                         ". The original file is unchanged.\n\nExample:\n" + ex;
+      found_data = Dataset();
+      offer_training(c, body);
+    });
+  }
+
+  void offer_training(const CustomAI &c, const std::string &why) {
+    if (c.samples == 0) return notice(c.name + " has no dataset yet. Add one with /custom data " + c.name + " <file or folder>.");
+    if (!file_exists(c.base)) return notice("The base model " + c.base + " is missing.");
+    std::string bad = untrainable(c.base);
+    if (!bad.empty()) return notice(bad);
+    Specs sp = read_specs(store.data_dir);
+    long long need = train_memory(c.base);
+    bool gpu = gpu_on() && can_train_on_gpu(c.base);
+    long long disk = bytes_of(c.base) * 3;
+    std::string head = why.empty() ? "" : why + "\n\n";
+    if (!gpu && need > sp.ram_free) return notice(head + "Training needs about " + human_size((double)need) + " of free RAM.\nChecked: " + describe_specs(sp) + ".");
+    if (disk > sp.disk_free) return notice(head + "Training needs about " + human_size((double)disk) + " of free disk space.");
+    ask_prompt("Train " + c.name + "?", head + "Fine-tune a copy of " + base_name(c.base) + " on " + std::to_string(c.samples) + " examples using the " +
+               (gpu ? "GPU (" + gpu_backend() + ")" : std::string("CPU")) + ". The base model stays unchanged.", "[Y] Train",
+               [this, c, gpu] { start_training(c, gpu); });
+  }
+
+  void start_training(CustomAI c, bool gpu) {
+    std::string out = real_path(models_dir(store.data_dir)) + "/" + c.name + "-custom.gguf";
+    std::string data = customs.path(c.name) + "/dataset.jsonl";
+    int threads = store.cfg.threads;
+    std::string sys = store.personality + "\nKeep replies short unless the user asks for detail.";
+    gen_begin("training " + c.name, "eta_train", gpu ? 60.0f : 240.0f);
+    run_job("training " + c.name + "...", [=] {
+      std::string res;
+      media_err = train_model(c.base, data, out, sys, gpu, threads, &job_pid, job_cancel, gen, res);
+      worker_result = res;
+    }, [=]() mutable {
+      gen_end(!job_cancel && media_err.empty());
+      if (job_cancel) return notice("Stopped training " + c.name + ".");
+      if (!media_err.empty()) return notice(media_err);
+      c.model = out, c.result = worker_result;
+      customs.save(c);
+      drawer_customs = customs.list();
+      drawer_models = known_models();
+      notice(c.name + " is trained. " + c.result + "\nSaved as " + base_name(out) + ". /custom use " + c.name + " switches to it.");
+      if (model_path == out) use_model(out);
+    }, true);
+  }
+
+  void custom_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    size_t sp2 = rest.find(' ');
+    std::string name = rest.substr(0, sp2), more = sp2 == std::string::npos ? "" : trim(rest.substr(sp2 + 1));
+    if (sub.empty() || sub == "list") {
+      auto all = customs.list();
+      std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
+      for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
+      return notice(o + "\n/custom new <name> [base], /custom data <name> <path>, /custom train <name>, /custom use <name>, /custom delete <name>");
+    }
+    if (sub == "new" || sub == "create") {
+      std::string n = custom_name(name);
+      if (n.empty()) {
+        int k = (int)customs.list().size() + 1;
+        CustomAI tmp;
+        while (customs.get("custom-" + std::to_string(k), tmp)) k++;
+        n = "custom-" + std::to_string(k);
+      }
+      CustomAI have;
+      if (customs.get(n, have)) return notice("A custom AI called " + n + " already exists.");
+      if (!more.empty()) return create_custom(n, more);
+      custom_new = n, custom_chat = store.chat;
+      std::string o = "Choose a base model for " + n + ":";
+      const auto &bs = base_models();
+      for (size_t i = 0; i < bs.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + bs[i].name + "  " + human_size(bs[i].mb * 1e6);
+      return notice(o + "\nType a number to pick one, or choose it in the Models drawer.");
+    }
+    if (sub == "base") {
+      if (custom_new.empty()) return notice("Start with /custom new <name>.");
+      return create_custom(custom_new, rest);
+    }
+    CustomAI c;
+    if (sub == "data" || sub == "dataset") {
+      if (!name.empty() && (name[0] == '/' || name[0] == '~' || name.rfind("./", 0) == 0)) more = rest, name = ".";
+      if (!find_custom(name, c)) return;
+      if (more.empty())
+        return pick_file("Choose a dataset", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html",
+                         "/custom data " + c.name + " ", [this, c](const std::string &p) { add_dataset(c, p); });
+      return add_dataset(c, more);
+    }
+    if (sub == "clear") {
+      if (!find_custom(name, c)) return;
+      return ask_prompt("Clear this dataset?", "Remove the formatted examples saved for " + c.name + ". Your original files are untouched.", "[Y] Clear", [this, c]() mutable {
+        customs.clear(c.name);
+        c.samples = 0, c.sources.clear();
+        customs.save(c);
+        drawer_customs = customs.list();
+        notice("Cleared the dataset of " + c.name + ".");
+      });
+    }
+    if (sub == "train") {
+      if (find_custom(name, c)) offer_training(c, "");
+      return;
+    }
+    if (sub == "use") {
+      if (!find_custom(name, c)) return;
+      if (c.model.empty()) return notice(c.name + " is not trained yet. /custom train " + c.name + " trains it.");
+      return switch_model(c.model);
+    }
+    if (sub == "delete" || sub == "remove") {
+      if (name.empty()) return notice("Usage: /custom delete <name>");
+      if (!find_custom(name, c)) return;
+      return ask_prompt("Delete " + c.name + "?", "Delete the custom AI " + c.name + (c.model.empty() ? "" : " and its trained model") +
+                        ". The base model and your original dataset files are kept.", "[Y] Delete", [this, c] {
+        customs.remove(c.name);
+        drawer_customs = customs.list();
+        if (!c.model.empty()) delete_model(c.model);
+        drawer_models = known_models();
+        notice("Deleted the custom AI " + c.name + ".");
+      });
+    }
+    if (sub == "info" || sub == "show") {
+      if (!find_custom(name, c)) return;
+      return notice(custom_line(c) + (c.sources.empty() ? "" : "\nData from: " + c.sources) + (c.result.empty() ? "" : "\n" + c.result));
+    }
+    notice("Usage: /custom new|data|train|use|info|clear|delete");
+  }
+
   // ---------- Audio generation ----------
 
   std::string last_audio;
@@ -5207,7 +5437,12 @@ struct App {
       pick_for_upload = false;
       bool fl = pick_for_files;
       pick_for_files = false;
-      if (!picked.empty()) fl ? add_files_dir(picked) : up ? attach(picked) : switch_model(picked);
+      auto then = std::move(pick_then);
+      pick_then = nullptr;
+      if (!picked.empty()) {
+        if (then) then(picked);
+        else fl ? add_files_dir(picked) : up ? attach(picked) : switch_model(picked);
+      }
     }
 
     if (!to_speak.empty() && !busy() && !task_id && llm->state() == LlmState::Ready) {
@@ -5778,6 +6013,7 @@ struct App {
     drawer_open = 0;
     if (i == 2) {
       drawer_models = known_models();
+      drawer_customs = customs.list();
       drawer_vision = vision.list();
       drawer_voice = voice_models(store.data_dir);
       drawer_images = image_models(store.data_dir);
@@ -5918,6 +6154,20 @@ struct App {
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         for (size_t i = 0; i < choices.size(); i++) run(num(i) + ". " + choices[i].label, "/upgrade pick " + num(i));
         run("Upgrade chat model", "/upgrade chat");
+        if (!custom_new.empty()) {
+          head("Base model for " + custom_new);
+          for (size_t i = 0; i < base_models().size(); i++) run(num(i) + ". " + base_models()[i].name, "/custom base " + num(i));
+        }
+        if (more("Custom AIs")) {
+          fill("New custom AI", "/custom new ");
+          for (auto &c : drawer_customs) {
+            head(c.name + (c.model.empty() ? " (untrained)" : ""));
+            if (!c.model.empty()) run("Use " + c.name, "/custom use " + c.name, c.model == model_path);
+            run("Add dataset (" + std::to_string(c.samples) + ")", "/custom data " + c.name);
+            if (c.samples) run(c.model.empty() ? "Train" : "Train again", "/custom train " + c.name);
+            run("Delete", "/custom delete " + c.name);
+          }
+        }
         if (more("Suggested models")) {
           for (const char *k : {"text", "vision", "voice", "image", "video", "audio"}) {
             std::string kind = k;
@@ -6727,6 +6977,7 @@ struct App {
           "/personality       show the current personality\n"
           "/personality <txt> set a new personality (or 'reset')\n"
           "/model [n|path]    list models or switch to one\n"
+          "/custom new <name> create and fine-tune your own AI from a dataset\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
           "/model delete [n]  delete a model file\n"
           "/download [n|url]  download and load a model\n"
@@ -6936,6 +7187,8 @@ struct App {
       audio_command(arg, false);
     } else if (cmd == "/music") {
       audio_command(arg, true);
+    } else if (cmd == "/custom") {
+      custom_command(arg);
     } else if (cmd == "/video") {
       video_command(arg);
     } else if (cmd == "/draw" || cmd == "/image") {
@@ -7190,7 +7443,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -7214,6 +7467,7 @@ struct App {
         {"/sound", {"download", "open", "play", "stop"}},
         {"/music", {"download", "play"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
+        {"/custom", {"clear", "data", "delete", "info", "list", "new", "train", "use"}},
         {"/video", {"download", "length", "open", "size"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
@@ -7360,10 +7614,13 @@ struct App {
     if (!wf.empty() && flows.find(wf)) return run_flow(*flows.find(wf));
     std::string sk = attachment.empty() ? skill_request(line) : "";
     if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
+    if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, base_models().size()) >= 0) return create_custom(custom_new, line);
     if (!choices.empty()) {
       if (choice_chat == store.chat && index_arg(line, choices.size()) >= 0) return pick_choice(line);
       choices.clear();
     }
+    std::string cr = !plain && !flow_step && attachment.empty() ? custom_request(line) : "";
+    if (!cr.empty()) return custom_command(cr);
     std::string cs = !plain && !flow_step && attachment.empty() ? clip_request(line) : "";
     if (!cs.empty()) return video_command(cs);
     ModelRequest mr;
@@ -7618,6 +7875,7 @@ struct App {
     files.load(store.config_dir, store.data_dir);
     flows.load(store.config_dir);
     skills.load(store.config_dir);
+    customs.dir = store.data_dir + "/custom";
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);
@@ -7827,6 +8085,7 @@ int main(int argc, char **argv) {
   std::string arg;
   if (argc > 1) {
     arg = argv[1];
+    if (arg == "--train") return train_main(argc, argv);
     if (arg == "--version" && argc == 2) {
       std::printf("matrixchat 2\n");
       return 0;

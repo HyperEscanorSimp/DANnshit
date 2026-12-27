@@ -1,0 +1,560 @@
+#include "custom.h"
+
+#include "json.h"
+#include "store.h"
+#include "upload.h"
+
+#include "gguf.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <sstream>
+
+namespace fs = std::filesystem;
+using std::string;
+using json = common_json;
+
+static const size_t kMaxSamples = 5000;
+
+const std::vector<Candidate> &base_models() {
+#define HF "https://huggingface.co/"
+  static const std::vector<Candidate> v = {
+      {"SmolLM2 360M", HF "bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q8_0.gguf", nullptr, 386},
+      {"Qwen2.5 0.5B", HF "Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf", nullptr, 675},
+      {"Qwen3 0.6B", HF "unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf", nullptr, 639},
+      {"Llama 3.2 1B", HF "bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf", nullptr, 1321},
+  };
+  return v;
+}
+
+string untrainable(const string &model) {
+  gguf_init_params p{true, nullptr};
+  gguf_context *g = gguf_init_from_file(model.c_str(), p);
+  if (!g) return base_name(model) + " is not a GGUF model.";
+  int64_t k = gguf_find_key(g, "general.architecture");
+  string arch = k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING ? gguf_get_val_str(g, k) : "";
+  bool split = gguf_find_key(g, "split.count") >= 0;
+  gguf_free(g);
+  if (split) return base_name(model) + " is split into several files, so it cannot be trained.";
+  if (arch == "llama" || arch == "qwen2" || arch == "qwen3") return "";
+  return base_name(model) + " (" + (arch.empty() ? "unknown" : arch) + ") cannot be fine-tuned. Pick one of the listed base models.";
+}
+
+// ---------- Dataset detection ----------
+
+static string key_of(const string &k) {
+  string o;
+  for (unsigned char c : lower(k))
+    if (std::isalnum(c)) o += (char)c;
+  return o;
+}
+
+using Row = std::vector<std::pair<string, string>>;
+
+static string field(const Row &r, std::initializer_list<const char *> names, string *used = nullptr) {
+  for (const char *n : names)
+    for (auto &f : r)
+      if (f.first == n && !f.second.empty()) {
+        if (used) *used = n;
+        return f.second;
+      }
+  return "";
+}
+
+static void push(Dataset &d, Sample s) {
+  s.system = trim(s.system), s.prompt = trim(s.prompt), s.answer = trim(s.answer);
+  if (s.answer.empty() || d.samples.size() >= kMaxSamples) return;
+  d.samples.push_back(std::move(s));
+}
+
+static void add_text(Dataset &d, const string &text) {
+  // Split long text at paragraph or line breaks into pieces of about 1000 characters.
+  string cur;
+  std::istringstream in(text);
+  for (string line; std::getline(in, line);) {
+    while (line.size() > 1200) {
+      size_t cut = line.rfind(". ", 1000);
+      if (cut == string::npos || cut < 300) cut = line.rfind(' ', 1000);
+      if (cut == string::npos || cut < 300) cut = 1000;
+      if (!cur.empty()) push(d, {"", "", cur}), cur.clear();
+      push(d, {"", "", line.substr(0, cut + 1)});
+      line.erase(0, cut + 1);
+    }
+    if (cur.size() + line.size() > 1000 && !cur.empty()) push(d, {"", "", cur}), cur.clear();
+    cur += line + "\n";
+    if (trim(line).empty() && cur.size() > 400) push(d, {"", "", cur}), cur.clear();
+  }
+  if (!cur.empty()) push(d, {"", "", cur});
+}
+
+// Turns one record into samples and names the layout it used.
+static string add_row(Dataset &d, const Row &r) {
+  string sys = field(r, {"system", "systemprompt", "persona"});
+  string qk, ak;
+  string q = field(r, {"instruction", "prompt", "question", "query", "user", "human", "request", "q", "ask", "input", "source"}, &qk);
+  string a = field(r, {"output", "response", "answer", "completion", "assistant", "reply", "answers", "target", "chosen", "a", "bot", "gpt", "label"}, &ak);
+  if (!q.empty() && !a.empty()) {
+    string extra = qk == "input" ? "" : field(r, {"input", "context"});
+    if (!extra.empty()) q += "\n\n" + extra;
+    push(d, {sys, q, a});
+    return qk + "/" + ak + " pairs";
+  }
+  string t = field(r, {"text", "content", "body", "document", "passage", "paragraph", "article", "story", "description"});
+  if (!t.empty()) {
+    string title = field(r, {"title", "heading", "name"});
+    add_text(d, title.empty() ? t : title + "\n" + t);
+    return "text records";
+  }
+  if (r.size() == 2 && !r[0].second.empty() && !r[1].second.empty()) {
+    push(d, {sys, r[0].second, r[1].second});
+    return r[0].first + "/" + r[1].first + " pairs";
+  }
+  string all;
+  for (auto &f : r)
+    if (!f.second.empty()) all += f.first + ": " + f.second + "\n";
+  if (all.empty()) return "";
+  push(d, {"", "", all});
+  return "records";
+}
+
+static string jtext(const json &j) {
+  if (j.is_string()) return j.get<string>();
+  if (j.is_null()) return "";
+  if (j.is_array()) {
+    string o;
+    for (size_t i = 0; i < j.size(); i++) {
+      string t = jtext(j[i]);
+      if (!t.empty()) o += (o.empty() ? "" : "\n") + t;
+    }
+    return o;
+  }
+  if (j.is_object()) {
+    for (const char *k : {"text", "content", "value", "answer"})
+      if (j.contains(k)) return jtext(j.at(k));
+    return "";
+  }
+  return j.dump_safe();
+}
+
+static string jget(const json &j, std::initializer_list<const char *> ks) {
+  for (const char *k : ks)
+    if (j.contains(k)) {
+      string t = jtext(j.at(k));
+      if (!t.empty()) return t;
+    }
+  return "";
+}
+
+static string add_json(Dataset &d, const json &j) {
+  if (j.is_string()) {
+    add_text(d, j.get<string>());
+    return "text records";
+  }
+  if (!j.is_object()) return "";
+  for (const char *k : {"messages", "conversations", "conversation", "turns", "chat", "dialog", "dialogue"}) {
+    if (!j.contains(k) || !j.at(k).is_array()) continue;
+    const json &m = j.at(k);
+    string sys, q;
+    bool any = false;
+    for (size_t i = 0; i < m.size(); i++) {
+      const json &t = m[i];
+      string role, text;
+      if (t.is_string()) role = i % 2 ? "assistant" : "user", text = t.get<string>();
+      else if (t.is_object()) role = lower(jget(t, {"role", "from", "speaker", "author"})), text = jget(t, {"content", "value", "text", "message"});
+      if (text.empty()) continue;
+      if (role == "system") sys = text;
+      else if (role == "user" || role == "human" || role == "prompter") q = text;
+      else if ((role == "assistant" || role == "gpt" || role == "bot" || role == "model" || role == "chatgpt") && !q.empty()) {
+        push(d, {sys, q, text});
+        q.clear();
+        any = true;
+      }
+    }
+    if (any) return "chat conversations";
+  }
+  Row r;
+  for (const auto &[k, v] : j.items()) r.push_back({key_of(k), jtext(v)});
+  return add_row(d, r);
+}
+
+static std::vector<std::vector<string>> csv_rows(const string &s, char sep) {
+  std::vector<std::vector<string>> rows;
+  std::vector<string> row;
+  string cell;
+  bool quoted = false;
+  for (size_t i = 0; i <= s.size() && rows.size() <= kMaxSamples; i++) {
+    char c = i < s.size() ? s[i] : '\n';
+    if (quoted) {
+      if (c == '"' && i + 1 < s.size() && s[i + 1] == '"') cell += '"', i++;
+      else if (c == '"') quoted = false;
+      else if (i < s.size()) cell += c;
+      continue;
+    }
+    if (c == '"' && cell.empty()) quoted = true;
+    else if (c == sep) row.push_back(cell), cell.clear();
+    else if (c == '\n') {
+      row.push_back(cell), cell.clear();
+      if (row.size() > 1 || !trim(row[0]).empty()) rows.push_back(row);
+      row.clear();
+    } else if (c != '\r') cell += c;
+  }
+  return rows;
+}
+
+// Finds a "Q:" or "User:" style label at the start of a line. 1 asks, 2 answers.
+static int label_of(const string &line, string &rest) {
+  string l = lower(trim(line));
+  size_t c = l.find(':');
+  if (c == string::npos || c > 12) return 0;
+  string k = key_of(l.substr(0, c));
+  int kind = 0;
+  for (const char *x : {"q", "question", "user", "human", "prompt", "instruction", "input", "customer"})
+    if (k == x) kind = 1;
+  for (const char *x : {"a", "answer", "assistant", "ai", "bot", "response", "output", "reply", "agent"})
+    if (k == x) kind = 2;
+  if (kind) rest = trim(trim(line).substr(c + 1));
+  return kind;
+}
+
+Dataset parse_dataset(const string &raw, const string &ext) {
+  Dataset d;
+  string text = raw;
+  if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
+  string t = trim(text);
+  if (t.empty()) return d.error = "That dataset is empty.", d;
+  auto done = [&](const string &kind, const string &layout) {
+    d.format = kind + (layout.empty() ? "" : " with " + layout);
+    if (d.samples.empty()) d.error = "No usable examples were found in that dataset.";
+    return d;
+  };
+  if (t[0] == '[' || t[0] == '{') {
+    json j = json::parse_no_throw(t);
+    if (!j.is_discarded()) {
+      const json *list = &j;
+      if (j.is_object())
+        for (const auto &[k, v] : j.items())
+          if (v.is_array() && v.size() && k != "messages" && k != "conversations" && k != "conversation" && k != "turns" &&
+              (v[0].is_object() || v[0].is_string())) {
+            list = &v;
+            break;
+          }
+      string layout;
+      if (list->is_array()) {
+        for (size_t i = 0; i < list->size() && d.samples.size() < kMaxSamples; i++) {
+          string l = add_json(d, (*list)[i]);
+          if (layout.empty()) layout = l;
+        }
+      } else if (j.is_object()) {
+        // A plain mapping of questions to answers.
+        bool map = j.size() > 1;
+        for (const auto &[k, v] : j.items()) map &= v.is_string() && k.find(' ') != string::npos;
+        if (map) {
+          for (const auto &[k, v] : j.items()) push(d, {"", k, v.get<string>()});
+          layout = "question/answer pairs";
+        } else layout = add_json(d, j);
+      }
+      return done("JSON", layout);
+    }
+    if (t[0] == '{') {
+      std::istringstream in(t);
+      string layout;
+      int good = 0, bad = 0;
+      for (string line; std::getline(in, line) && d.samples.size() < kMaxSamples;) {
+        if (trim(line).empty()) continue;
+        json r = json::parse_no_throw(line);
+        if (r.is_discarded()) {
+          if (++bad > 3 && good == 0) break;
+          continue;
+        }
+        good++;
+        string l = add_json(d, r);
+        if (layout.empty()) layout = l;
+      }
+      if (good > bad) return done("JSON Lines", layout);
+      d.samples.clear();
+    }
+  }
+  string first = t.substr(0, t.find('\n'));
+  for (char sep : {'\t', ',', ';', '|'}) {
+    bool hinted = ext == "csv" || ext == "tsv";
+    size_t n = std::count(first.begin(), first.end(), sep);
+    if (!n || (!hinted && sep != '\t' && n < 1)) continue;
+    if (!hinted && sep != '\t') {
+      // Only treat unlabeled text as a table when its header names known fields.
+      string h = key_of(first);
+      bool known = false;
+      for (const char *k : {"question", "prompt", "instruction", "input", "answer", "response", "output"})
+        known |= h.find(k) != string::npos;
+      if (!known || first.size() > 200) continue;
+    }
+    auto rows = csv_rows(t, sep);
+    if (rows.size() < 2 || rows[0].size() < 2) continue;
+    size_t same = 0;
+    for (auto &r : rows) same += r.size() == rows[0].size();
+    if (same * 10 < rows.size() * 8) continue;
+    string layout;
+    bool header = true;
+    if (sep == '\t' && !hinted && rows[0].size() == 2 && rows[0][0].size() > 20) header = false;
+    for (size_t i = header ? 1 : 0; i < rows.size(); i++) {
+      if (rows[i].size() != rows[0].size()) continue;
+      Row r;
+      for (size_t c = 0; c < rows[i].size(); c++)
+        r.push_back({header ? key_of(rows[0][c]) : (c ? "answer" : "question"), trim(rows[i][c])});
+      string l = add_row(d, r);
+      if (layout.empty()) layout = l;
+    }
+    return done(sep == '\t' ? "TSV" : "CSV", layout);
+  }
+  // Labeled question and answer text.
+  std::istringstream in(t);
+  Sample cur;
+  int state = 0;
+  for (string line; std::getline(in, line);) {
+    string rest;
+    int k = label_of(line, rest);
+    if (k == 1) {
+      if (state == 2) push(d, cur);
+      cur = Sample(), cur.prompt = rest, state = 1;
+    } else if (k == 2 && state == 1) cur.answer = rest, state = 2;
+    else if (state == 1) cur.prompt += "\n" + line;
+    else if (state == 2) cur.answer += "\n" + line;
+  }
+  if (state == 2) push(d, cur);
+  if (d.samples.size() >= 2) return done("Text", "question/answer pairs");
+  d.samples.clear();
+  add_text(d, t);
+  return done("Plain text", "");
+}
+
+static string ext_of(const string &p) {
+  string e = lower(fs::path(p).extension().string());
+  return e.empty() ? e : e.substr(1);
+}
+
+static Dataset read_one(const string &path) {
+  Dataset d;
+  string e = ext_of(path), text, err;
+  std::error_code ec;
+  if (e == "parquet" || e == "arrow") return d.error = "Export the dataset as JSON Lines, CSV or text first.", d;
+  bool plain = e == "json" || e == "jsonl" || e == "ndjson" || e == "csv" || e == "tsv" || e == "txt" || e == "md";
+  if (plain) {
+    auto size = fs::file_size(path, ec);
+    if (ec) return d.error = "Could not open " + path + ".", d;
+    if (size > (100u << 20)) return d.error = "That dataset is larger than 100 MB.", d;
+    std::ifstream f(path, std::ios::binary);
+    std::ostringstream o;
+    o << f.rdbuf();
+    text = o.str();
+    if (text.find('\0') != string::npos) return d.error = base_name(path) + " is not a text file.", d;
+  } else {
+    text = read_document(path, err);
+    if (text.empty()) return d.error = err, d;
+  }
+  return parse_dataset(text, e);
+}
+
+Dataset read_dataset(const string &path) {
+  std::error_code ec;
+  if (!fs::is_directory(path, ec)) {
+    if (!file_exists(path)) {
+      Dataset d;
+      d.error = "No such file or folder: " + path;
+      return d;
+    }
+    return read_one(path);
+  }
+  Dataset all;
+  std::vector<string> files;
+  for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    string n = it->path().filename().string();
+    if (n.empty() || n[0] == '.' || it->is_symlink(ec)) {
+      if (it->is_directory(ec)) it.disable_recursion_pending();
+      continue;
+    }
+    if (it.depth() > 3) it.disable_recursion_pending();
+    string e = ext_of(n);
+    for (const char *ok : {"txt", "md", "json", "jsonl", "ndjson", "csv", "tsv", "pdf", "docx", "odt", "html", "htm"})
+      if (e == ok && it->is_regular_file(ec)) files.push_back(it->path().string());
+    if (files.size() >= 500) break;
+  }
+  std::sort(files.begin(), files.end());
+  std::vector<string> kinds;
+  int used = 0;
+  for (auto &f : files) {
+    if (all.samples.size() >= kMaxSamples) break;
+    Dataset d = read_one(f);
+    if (!d.error.empty()) continue;
+    used++;
+    if (std::find(kinds.begin(), kinds.end(), d.format) == kinds.end()) kinds.push_back(d.format);
+    for (auto &s : d.samples) push(all, std::move(s));
+  }
+  if (all.samples.empty()) return all.error = "No readable dataset files were found in " + path + ".", all;
+  all.format = "a folder of " + std::to_string(used) + " file(s): " + kinds[0] + (kinds.size() > 1 ? " and others" : "");
+  return all;
+}
+
+// ---------- Storage ----------
+
+string custom_name(const string &text) {
+  string o;
+  for (unsigned char c : lower(trim(text))) {
+    if (std::isalnum(c) || c == '_') o += (char)c;
+    else if ((c == ' ' || c == '-') && !o.empty() && o.back() != '-') o += '-';
+  }
+  while (!o.empty() && o.back() == '-') o.pop_back();
+  return o.substr(0, 40);
+}
+
+static string slurp(const string &p) {
+  std::ifstream f(p, std::ios::binary);
+  std::ostringstream o;
+  o << f.rdbuf();
+  return o.str();
+}
+
+std::vector<Sample> load_samples(const string &file) {
+  std::vector<Sample> v;
+  std::ifstream f(file);
+  for (string line; std::getline(f, line);) {
+    json j = json::parse_no_throw(line);
+    if (!j.is_object()) continue;
+    v.push_back({j.value("system", ""), j.value("prompt", ""), j.value("answer", "")});
+  }
+  return v;
+}
+
+bool CustomAIs::get(const string &name, CustomAI &c) const {
+  if (name.empty() || custom_name(name) != name) return false;
+  json j = json::parse_no_throw(slurp(path(name) + "/info.json"));
+  if (!j.is_object()) return false;
+  c.name = name;
+  c.base = j.value("base", ""), c.model = j.value("model", "");
+  c.sources = j.value("sources", ""), c.result = j.value("result", "");
+  c.samples = j.value("samples", 0);
+  if (!c.model.empty() && !file_exists(c.model)) c.model.clear(), c.result.clear();
+  return true;
+}
+
+std::vector<CustomAI> CustomAIs::list() const {
+  std::vector<CustomAI> v;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    CustomAI c;
+    if (get(it->path().filename().string(), c)) v.push_back(c);
+  }
+  std::sort(v.begin(), v.end(), [](const CustomAI &a, const CustomAI &b) { return a.name < b.name; });
+  return v;
+}
+
+void CustomAIs::save(const CustomAI &c) const {
+  std::error_code ec;
+  fs::create_directories(path(c.name), ec);
+  json j = json::object({{"base", c.base}, {"model", c.model}, {"sources", c.sources}, {"result", c.result}, {"samples", c.samples}});
+  string p = path(c.name) + "/info.json";
+  std::ofstream(p + ".tmp") << j.dump_safe(1) << "\n";
+  fs::rename(p + ".tmp", p, ec);
+}
+
+bool CustomAIs::remove(const string &name) const {
+  CustomAI c;
+  if (!get(name, c)) return false;
+  std::error_code ec;
+  fs::remove_all(path(name), ec);
+  return !ec;
+}
+
+bool CustomAIs::add(const string &name, const std::vector<Sample> &s) const {
+  std::ofstream f(path(name) + "/dataset.jsonl", std::ios::app);
+  for (auto &x : s) f << json::object({{"system", x.system}, {"prompt", x.prompt}, {"answer", x.answer}}).dump_safe() << "\n";
+  return (bool)f;
+}
+
+void CustomAIs::clear(const string &name) const {
+  std::error_code ec;
+  fs::remove(path(name) + "/dataset.jsonl", ec);
+}
+
+// ---------- Plain text ----------
+
+string custom_request(const string &text) {
+  string t = trim(text);
+  if (t.empty() || t.size() > 500 || t.find('\n') != string::npos) return "";
+  while (!t.empty() && (t.back() == '.' || t.back() == '!' || t.back() == '?')) t.pop_back();
+  for (const char *p : {"please ", "can you ", "could you ", "dan, ", "i want to ", "i'd like to ", "let's "})
+    if (lower(t).rfind(p, 0) == 0) t = trim(t.substr(string(p).size()));
+  string l = lower(t);
+  auto after = [&](std::initializer_list<const char *> starts, string &rest) {
+    for (const char *s : starts) {
+      size_t n = string(s).size();
+      if (l.compare(0, n, s) == 0) return rest = trim(t.substr(n)), true;
+    }
+    return false;
+  };
+  // Splits "name with rest" at the first of the given words.
+  auto split = [](const string &s, std::initializer_list<const char *> words, string &a, string &b) {
+    string ls = " " + lower(s);
+    size_t best = string::npos, len = 0;
+    for (const char *w : words) {
+      size_t at = ls.find(w);
+      if (at < best) best = at, len = string(w).size();
+    }
+    if (best == string::npos) return a = s, b = "", false;
+    a = trim(s.substr(0, best ? best - 1 : 0));
+    b = trim(s.substr(best - 1 + len));
+    return true;
+  };
+  auto unquote = [](string s) {
+    while (!s.empty() && (s.front() == '"' || s.front() == '\'')) s.erase(0, 1);
+    while (!s.empty() && (s.back() == '"' || s.back() == '\'')) s.pop_back();
+    return s;
+  };
+  string r, a, b;
+  for (const char *s : {"list custom ais", "list my custom ais", "show custom ais", "show my custom ais", "what custom ais do i have", "my custom ais"})
+    if (l == s) return "list";
+  if (after({"create a custom ai", "create a new custom ai", "make a custom ai", "make a new custom ai", "build a custom ai",
+             "new custom ai", "create a custom model", "make a custom model", "create my own ai", "make my own ai"}, r)) {
+    string lr = lower(r);
+    for (const char *p : {"model ", "called ", "named "})
+      if (lr.rfind(p, 0) == 0) r = trim(r.substr(string(p).size())), lr = lower(r);
+    if (lr == "model") r.clear();
+    split(r, {" using ", " with ", " based on ", " from ", " on "}, a, b);
+    string lb = lower(b);
+    for (const char *p : {"the base model ", "base model ", "the "})
+      if (lb.rfind(p, 0) == 0) b = trim(b.substr(string(p).size())), lb = lower(b);
+    for (const char *p : {" as the base model", " as a base model", " as the base", " as base"})
+      if (lb.size() > string(p).size() && lb.compare(lb.size() - string(p).size(), string::npos, p) == 0) b.resize(b.size() - string(p).size());
+    return "new " + custom_name(unquote(a)) + (b.empty() ? "" : " " + b);
+  }
+  if (after({"train my custom ai ", "train the custom ai ", "train custom ai ", "retrain my custom ai ", "retrain the custom ai ",
+             "retrain custom ai ", "fine-tune my custom ai ", "fine-tune the custom ai ", "fine-tune custom ai ", "finetune custom ai "}, r))
+    return "train " + custom_name(unquote(r));
+  if (after({"use my custom ai ", "use the custom ai ", "use custom ai ", "switch to my custom ai ", "switch to the custom ai ",
+             "switch to custom ai ", "load my custom ai ", "load the custom ai ", "load custom ai "}, r))
+    return "use " + custom_name(unquote(r));
+  if (after({"delete my custom ai ", "delete the custom ai ", "delete custom ai ", "remove my custom ai ", "remove the custom ai ",
+             "remove custom ai "}, r))
+    return "delete " + custom_name(unquote(r));
+  if (after({"add the dataset ", "add a dataset ", "add dataset ", "add my dataset ", "use the dataset ", "load the dataset "}, r)) {
+    string lr = lower(r);
+    if (lr.rfind("from ", 0) == 0 || lr.rfind("at ", 0) == 0) r = trim(r.substr(r.find(' ') + 1));
+    string path = r, who;
+    size_t to = lower(r).rfind(" to ");
+    if (to != string::npos) {
+      who = trim(r.substr(to + 4)), path = trim(r.substr(0, to));
+      string lw = lower(who);
+      for (const char *p : {"my custom ai ", "the custom ai ", "custom ai ", "my ", "the "})
+        if (lw.rfind(p, 0) == 0) {
+          who = trim(who.substr(string(p).size()));
+          break;
+        }
+    }
+    path = unquote(path);
+    if (path.empty() || (path[0] != '/' && path.rfind("~/", 0) != 0 && path.rfind("./", 0) != 0)) return "";
+    return "data " + (who.empty() ? string(".") : custom_name(unquote(who))) + " " + path;
+  }
+  return "";
+}

@@ -16,6 +16,7 @@
 #include "voice.h"
 #include "imagegen.h"
 #include "mediagen.h"
+#include "custom.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -407,6 +408,38 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 0);
   s.cpus = 16;
   CHECK(suggest_image(s) == 1);
+}
+
+static void test_custom() {
+  Dataset d = parse_dataset(R"({"instruction":"Translate","input":"hello","output":"hola"})" "\n" R"({"instruction":"Greet","input":"","output":"hi"})", "jsonl");
+  CHECK(d.format == "JSON Lines with instruction/output pairs" && d.samples.size() == 2 && d.samples[0].prompt == "Translate\n\nhello");
+  d = parse_dataset(R"([{"messages":[{"role":"system","content":"Be nice"},{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}])", "json");
+  CHECK(d.format == "JSON with chat conversations" && d.samples[0].system == "Be nice" && d.samples[0].answer == "Hello");
+  d = parse_dataset(R"({"data":[{"conversations":[{"from":"human","value":"2+2?"},{"from":"gpt","value":"4"}]}]})");
+  CHECK(d.samples.size() == 1 && d.samples[0].answer == "4");
+  d = parse_dataset("question,answer\n\"Why, though?\",\"Because \"\"reasons\"\"\"\nHow?,Easily\n", "csv");
+  CHECK(d.format == "CSV with question/answer pairs" && d.samples[0].prompt == "Why, though?" && d.samples[0].answer == "Because \"reasons\"");
+  d = parse_dataset("Q: What is up?\nA: The sky.\nQ: Why?\nA: Gravity.\n", "txt");
+  CHECK(d.format == "Text with question/answer pairs" && d.samples.size() == 2);
+  d = parse_dataset("Once upon a time there was a fox.\n\nIt lived in the woods.", "txt");
+  CHECK(d.format == "Plain text" && d.samples.size() == 1 && d.samples[0].prompt.empty());
+  CHECK(!parse_dataset("  ").error.empty());
+  CHECK(custom_name("My Chef Bot!") == "my-chef-bot");
+  CHECK(custom_request("Create a custom AI called Chef using Qwen3 0.6B.") == "new chef Qwen3 0.6B");
+  CHECK(custom_request("create a custom ai") == "new ");
+  CHECK(custom_request("add the dataset ~/food.jsonl to chef") == "data chef ~/food.jsonl");
+  CHECK(custom_request("add the dataset /tmp/a.csv") == "data . /tmp/a.csv");
+  CHECK(custom_request("train my custom AI chef") == "train chef");
+  CHECK(custom_request("list my custom AIs") == "list");
+  CHECK(custom_request("add the dataset to the report").empty());
+  std::string dir = "/tmp/dan-custom-" + std::to_string(getpid());
+  CustomAIs cs{dir};
+  CustomAI c, g;
+  c.name = "chef", c.base = "/b.gguf", c.samples = 1;
+  cs.save(c);
+  CHECK(cs.add("chef", {{"", "q", "a"}}) && load_samples(cs.path("chef") + "/dataset.jsonl").size() == 1);
+  CHECK(cs.get("chef", g) && g.base == "/b.gguf" && cs.list().size() == 1 && !cs.get("../x", g));
+  std::filesystem::remove_all(dir);
 }
 
 static void test_mediagen() {
@@ -805,6 +838,7 @@ int main() {
   test_voice();
   test_imagegen();
   test_mediagen();
+  test_custom();
   test_addons();
   test_model_requests();
   test_style();
