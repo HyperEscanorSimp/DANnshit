@@ -269,6 +269,12 @@ Searching happens entirely on this computer. DAN reads text, Markdown, PDF and o
 
 `/background run on` (or **Run when closed** in the Tasks drawer) keeps DAN and its scheduled tasks running after you close the window. This is off by default. Open DAN again to bring the window back, and use `/quit` to stop it completely. `matrixchat --background` starts DAN hidden when this is on. Background tasks follow the same permission and approval rules as before.
 
+## Workflows
+
+A workflow is a saved list of steps you run with one button. Create one with `/workflow new morning /web weather today ;; Summarize that in one line ;; /speak`. Separate steps with `;;`. Steps can be chat messages or commands such as `/web`, `/files`, `/draw`, `/speak`, `/save` and `/split`. `{reply}` in a step inserts the previous reply.
+
+Run a workflow from **Workflows** in the Actions drawer, with `/workflow morning`, or by saying "run the morning workflow". Each step goes through the normal chat path, so PC actions still need confirmation. Esc, cancelling a confirmation, or `/workflow stop` stops the remaining steps. `/workflow edit morning` edits one and `/workflow delete morning` removes it.
+
 ## Style
 
 - `/foreground color <value>` changes everything that is normally green.

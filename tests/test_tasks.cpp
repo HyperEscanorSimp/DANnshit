@@ -1,3 +1,4 @@
+#include "workflows.h"
 #include "filesearch.h"
 #include "style.h"
 #include "peers.h"
@@ -474,6 +475,26 @@ static void test_filesearch() {
   fs::remove_all(root);
 }
 
+static void test_workflows() {
+  char tmpl[] = "/tmp/danwfXXXXXX";
+  std::string root = mkdtemp(tmpl);
+  Workflows w;
+  w.load(root);
+  auto st = split_steps("/web weather ;; Summarize {reply} ;; ");
+  CHECK(st.size() == 2);
+  CHECK(w.put("Morning", st).empty());
+  CHECK(!w.put("bad", {"/permissions grant /"}).empty());
+  CHECK(!w.put("../x", {"hi"}).empty());
+  CHECK(!bad_step("/files add /home").empty());
+  Workflows v;
+  v.load(root);
+  CHECK(v.find("morning") && v.find("morning")->steps.size() == 2);
+  CHECK(workflow_request("Run the morning workflow.") == "morning");
+  CHECK(workflow_request("run workflow morning") == "morning");
+  CHECK(v.remove("morning") && v.list.empty());
+  std::filesystem::remove_all(root);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -685,6 +706,7 @@ int main() {
   test_addons();
   test_style();
   test_filesearch();
+  test_workflows();
   test_specs();
   test_vision(dir);
   {

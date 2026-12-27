@@ -2,6 +2,7 @@
 #include "style.h"
 #include "filesearch.h"
 #include "desktop.h"
+#include "workflows.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -418,6 +419,7 @@ struct App {
     std::string job;  // an isolated job
     bool combine = false, merge = false;
     std::string file;  // an upload sent with this input
+    bool flow = false;  // a workflow step
   };
   std::vector<Waiting> waiting;
   std::string urgent;     // priority input to run as soon as the current operation pauses
@@ -784,7 +786,24 @@ struct App {
         std::string keep;
         keep.swap(attachment);
         attachment = w.file;
+        if (w.flow) {
+          size_t at = w.input.find("{reply}");
+          if (at != std::string::npos) {
+            std::string r = last_reply().substr(0, 1500);
+            for (char &c : r)
+              if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            bool was_cmd = w.input[0] == '/';
+            w.input.replace(at, 7, r);
+            w.input = trim(w.input);
+            if (w.input.empty() || !bad_step(w.input).empty() || (!was_cmd && w.input[0] == '/')) {
+              attachment = keep;
+              continue;
+            }
+          }
+          flow_step = true;
+        }
         send_line(w.input);
+        flow_step = false;
         attachment = keep;
         return;
       }
@@ -1244,6 +1263,7 @@ struct App {
 
   void stop_reply() {
     if (active < 0) return;
+    if (!job) stop_flow();
     stopped = true;
     llm->stop();
   }
@@ -2553,6 +2573,83 @@ struct App {
     search_web(arg, false);
   }
 
+  // ---------- Workflows ----------
+
+  Workflows flows;
+  bool flow_step = false;
+
+  bool flow_waiting() const {
+    for (auto &w : waiting)
+      if (w.flow) return true;
+    return false;
+  }
+
+  void stop_flow() {
+    if (!flow_waiting()) return;
+    waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return w.flow; }), waiting.end());
+    notice("Stopped the rest of the workflow.");
+  }
+
+  void run_flow(const Workflow &f) {
+    std::vector<Waiting> steps;
+    for (auto &st : f.steps) {
+      Waiting w;
+      w.input = st;
+      w.chat = store.chat;
+      w.flow = true;
+      steps.push_back(std::move(w));
+    }
+    waiting.insert(waiting.begin(), std::make_move_iterator(steps.begin()), std::make_move_iterator(steps.end()));
+    notice("Running workflow " + f.name + " (" + std::to_string(f.steps.size()) + " step(s)). Esc stops it.");
+  }
+
+  void flow_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    size_t s2 = rest.find(' ');
+    std::string name = lower(rest.substr(0, s2)), body = s2 == std::string::npos ? "" : trim(rest.substr(s2 + 1));
+    if (sub.empty() || sub == "list") {
+      std::string o = flows.list.empty() ? "No workflows yet." : "Workflows:";
+      for (auto &f : flows.list) o += "\n- " + f.name + " (" + std::to_string(f.steps.size()) + " step(s))";
+      return notice(o + "\n/workflow new <name> <step> ;; <step> creates one, /workflow <name> runs it. "
+                        "Also /workflow show|edit|add|delete <name> and /workflow stop. {reply} in a step inserts the previous reply.");
+    }
+    if (sub == "stop") {
+      if (!flow_waiting()) return notice("No workflow is running.");
+      return stop_flow();
+    }
+    if (sub == "new") {
+      if (flows.find(name)) return notice("A workflow named " + name + " already exists. /workflow edit " + name + " changes it.");
+      if (body.empty()) return notice("Usage: /workflow new <name> <step> ;; <step>");
+      std::string e = flows.put(name, split_steps(body));
+      return notice(e.empty() ? "Saved workflow " + name + ". Run it from the Actions drawer or with /workflow " + name + "." : e);
+    }
+    if (sub == "edit" || sub == "add" || sub == "show" || sub == "delete" || sub == "remove") {
+      Workflow *f = flows.find(name);
+      if (!f) return notice("No workflow named " + name + ".");
+      if (sub == "show") {
+        std::string o = "Workflow " + f->name + ":";
+        for (size_t i = 0; i < f->steps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + f->steps[i];
+        return notice(o);
+      }
+      if (sub == "delete" || sub == "remove") {
+        flows.remove(name);
+        return notice("Deleted workflow " + name + ".");
+      }
+      if (sub == "edit" && body.empty()) return edit_in_input("/workflow edit " + name + " " + join_steps(f->steps));
+      std::vector<std::string> steps = sub == "add" ? f->steps : std::vector<std::string>();
+      auto more = split_steps(body);
+      if (more.empty()) return notice("Usage: /workflow add <name> <step>");
+      steps.insert(steps.end(), more.begin(), more.end());
+      std::string e = flows.put(name, steps);
+      return notice(e.empty() ? "Updated workflow " + name + "." : e);
+    }
+    std::string n = sub == "run" ? name : sub;
+    Workflow *f = flows.find(n);
+    if (!f) return notice("No workflow named " + n + ". /workflows lists them.");
+    run_flow(*f);
+  }
+
   // ---------- Private file search ----------
 
   FileSearch files;
@@ -3473,6 +3570,7 @@ struct App {
     if (yes && !from_remote && time_s - confirm_at < 0.4f) return;  // ignore keys already being pressed
     confirming = false;
     hide_marker();
+    if (!yes && !job && !review_task) stop_flow();
     if (prompt.on) {
       auto accept = std::move(prompt.accept), reject = std::move(prompt.reject);
       prompt = Prompt();
@@ -4714,6 +4812,16 @@ struct App {
         sure("Delete chat", "/chat delete id:" + std::to_string(store.chat));
         break;
       case 1:
+        if (more("Workflows")) {
+          for (auto &f : flows.list) run(f.name, "/workflow run " + f.name);
+          if (flow_waiting()) run("Stop workflow", "/workflow stop");
+          fill("New workflow", "/workflow new ");
+          for (auto &f : flows.list) {
+            fill("Edit " + f.name, "/workflow edit " + f.name + " " + join_steps(f.steps));
+            sure("Delete " + f.name, "/workflow delete " + f.name);
+          }
+        }
+        nested = false;
         run("Retry", "/retry");
         run("Copy last reply", "/copy");
         fill("Save last reply", "/save ");
@@ -5564,6 +5672,7 @@ struct App {
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
           "/upload [path]     attach an image or document to your next message (or drop a file here)\n"
+          "/workflow <name>   run a saved workflow (/workflow new <name> <step> ;; <step>)\n"
           "/files <query>     search your own files (/files add <folder>)\n"
           "/web <query>       search the web (/web open [n], /web engine, /web browser)\n"
           "/split [work]      split work into subtasks run here and on peers (/split cancel)\n"
@@ -5732,6 +5841,8 @@ struct App {
       speak(arg.empty() ? last_reply() : arg);
     } else if (cmd == "/voice") {
       voice_command(arg);
+    } else if (cmd == "/workflow" || cmd == "/workflows") {
+      flow_command(arg);
     } else if (cmd == "/files") {
       files_command(arg);
     } else if (cmd == "/web") {
@@ -5968,7 +6079,7 @@ struct App {
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
-        "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
+        "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
@@ -5981,6 +6092,7 @@ struct App {
         {"/background", {"color", "reset", "run"}},
         {"/font", {"reset", "size"}},
         {"/style", {"reset"}},
+        {"/workflow", {"add", "delete", "edit", "list", "new", "run", "show", "stop"}},
         {"/files", {"add", "list", "open", "remove"}},
         {"/upgrade", {"chat", "image", "vision", "voice"}},
         {"/addons", {"image", "remove", "suggest", "text", "vision", "voice"}},
@@ -6044,6 +6156,11 @@ struct App {
       }
       bool chat_cmd = c == "/chat" || c == "/chats" || c == "/new";
       bool web_set = c == "/web" && (lower(line).rfind("/web engine ", 0) == 0 || lower(line).rfind("/web browser ", 0) == 0);
+      if (lower(line) == "/workflow stop") {
+        input.clear();
+        cursor = 0;
+        return stop_flow();
+      }
       if (web_set || c == "/remote" || c == "/profile" || (c == "/split" && (lower(line) == "/split" || lower(line) == "/split cancel" || lower(line) == "/split stop")) || c == "/peer" || c == "/peers" || (chat_cmd && !busy() && !priority && urgent.empty())) {
         input.clear();
         cursor = 0;
@@ -6120,6 +6237,8 @@ struct App {
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
     if (!fact.empty()) store.remember(fact);
+    std::string wf = flow_step || !attachment.empty() ? "" : workflow_request(line);
+    if (!wf.empty() && flows.find(wf)) return run_flow(*flows.find(wf));
     std::string addon;
     if (!plain && attachment.empty() && addon_request(line, addon)) return addons_command(addon);
     std::string subject = !plain && attachment.empty() ? image_request(line) : "";
@@ -6192,7 +6311,7 @@ struct App {
           if (has_sel()) copy_text(selected_text());
           else if (active >= 0) stop_reply();
           else if (looking) eye.cancel = true;
-          else if (working && job_done && job_stoppable) cancel_job();
+          else if (working && job_done && job_stoppable) cancel_job(), stop_flow();
           else if (!input.empty()) copy_text(input);
           else copy_reply("");
           return;
@@ -6355,6 +6474,7 @@ struct App {
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
     files.load(store.config_dir, store.data_dir);
+    flows.load(store.config_dir);
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);
