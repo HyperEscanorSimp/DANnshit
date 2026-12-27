@@ -50,14 +50,21 @@ void Llm::unload_model() {
   cv_.wait(l, [this] { return !pending_unload_; });
 }
 
-void Llm::warm(const std::string &system, bool tools) {
+void Llm::warm(const std::string &system, bool tools, const std::vector<Message> &history) {
   std::lock_guard<std::mutex> l(mu_);
   if (has_gen_ || !pending_load_.empty() || state_ != LlmState::Ready) return;
   pending_system_ = system;
+  pending_history_ = history;
   pending_tools_ = tools;
   has_warm_ = true;
   cancel_ = false;
   cv_.notify_one();
+}
+
+void Llm::stop_warm() {
+  std::lock_guard<std::mutex> l(mu_);
+  has_warm_ = false;
+  if (state_ == LlmState::Ready) cancel_ = true;
 }
 
 void Llm::generate(const std::string &system, const std::vector<Message> &history, bool tools, int budget,
@@ -113,9 +120,10 @@ void Llm::run() {
     } else if (has_warm_) {
       has_warm_ = false;
       std::string sys = std::move(pending_system_);
+      std::vector<Message> h = std::move(pending_history_);
       bool tools = pending_tools_;
       l.unlock();
-      do_warm(sys, tools);
+      do_warm(sys, tools, std::move(h));
     } else {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
@@ -288,9 +296,19 @@ static std::vector<llama_token> tokenize_prompt(const llama_vocab *v, const std:
   return out;
 }
 
-void Llm::do_warm(const std::string &system, bool tools) {
-  if (!ctx_ || !cached_.empty()) return;
+void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> history) {
+  if (!ctx_) return;
   const llama_vocab *vocab = llama_model_get_vocab(model_);
+  bool earlier = false;
+  for (auto &m : history) earlier |= m.role == Role::User && !m.text.empty();
+  if (earlier) {
+    // Prepare everything before the user's next message.
+    history.push_back({Role::User, "A", 0, ""});
+    warming_ = true;
+    do_generate(system, history, tools, 0, 0);
+    warming_ = false;
+    return;
+  }
   Message a{Role::User, "A", 0, ""}, b{Role::User, "z", 0, ""};
   auto pa = tokenize_prompt(vocab, chat_->render(system, {&a}, tools, cfg_.think));
   auto pb = tokenize_prompt(vocab, chat_->render(system, {&b}, tools, cfg_.think));
@@ -298,8 +316,16 @@ void Llm::do_warm(const std::string &system, bool tools) {
   while (n < pa.size() && n < pb.size() && pa[n] == pb[n]) n++;
   if (n < 64 || (int)n > (int)llama_n_ctx(ctx_) / 2) return;
   n--;
-  if (!decode(pa.data(), (int)n, 0)) {
-    llama_memory_clear(llama_get_memory(ctx_), true);
+  if (cached_.size() >= n && std::equal(pa.begin(), pa.begin() + n, cached_.begin())) return;
+  if (hybrid_ && base_.toks.size() == n && std::equal(base_.toks.begin(), base_.toks.end(), pa.begin())) return;
+  llama_memory_t mem = llama_get_memory(ctx_);
+  size_t common = 0;
+  while (common < cached_.size() && common < n && cached_[common] == pa[common]) common++;
+  if (common && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) common = 0;
+  if (!common) llama_memory_clear(mem, true);
+  cached_.resize(common);
+  if (!decode(pa.data() + common, (int)(n - common), (int)common)) {
+    llama_memory_clear(mem, true);
     cached_.clear();
     return;
   }
@@ -323,7 +349,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     limit = std::min(reply_budget, n_ctx / 2);
     write_limit = std::max(write_limit, limit);
   }
-  truncated_ = false;
+  if (!warming_) truncated_ = false;
   int budget = n_ctx - std::max(limit, std::min(write_limit, n_ctx / 4));
 
   std::vector<const Message *> turns;
@@ -395,6 +421,15 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       continue;
     }
     if ((int)prompt.size() <= target || start >= request) {
+      if (warming_ && !window.empty()) {
+        Message probe{Role::User, "z", 0, ""};
+        window.back() = &probe;
+        auto other = tokenize_prompt(vocab, chat_->render(system, window, tools, cfg_.think, chat_tools));
+        size_t same_n = 0;
+        while (same_n < other.size() && same_n < prompt.size() && other[same_n] == prompt[same_n]) same_n++;
+        mark = same_n ? same_n - 1 : 0;
+        window.back() = turns.back();
+      }
       if (hybrid_ && !window.empty()) {
         // Locate the end of the shared system prompt by rendering a different first turn.
         Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
@@ -411,6 +446,8 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     window_ = start;
     window_text_ = turns[start]->text;
   }
+  if (warming_ && (mark < 64 || mark >= prompt.size() || (int)prompt.size() > n_ctx - 32)) return;
+  if (warming_ && cached_.size() >= mark && std::equal(prompt.begin(), prompt.begin() + mark, cached_.begin())) return;
   if (prompt.empty() || (int)prompt.size() > n_ctx - 32) {
     state_ = LlmState::Ready;
     emit(LlmEvent::Done, "That message is too long for the model's context window.");
@@ -447,6 +484,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     llama_memory_clear(mem, true);
     cached_.clear();
     prompt_left_ = 0;
+    if (warming_) return;
     state_ = LlmState::Ready;
     emit(LlmEvent::Done, cancel_ ? "" : "Inference failed.");
   };
@@ -460,7 +498,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     common = head_n;
     checkpoint(base_);
   }
-  if (mark > common && mark < prompt.size()) {
+  if (hybrid_ && mark > common && mark < prompt.size()) {
     if (!decode(prompt.data() + common, (int)(mark - common), (int)common)) return fail();
     common = mark;
     // Keep the other conversation's checkpoint when switching between chat and tasks.
@@ -468,6 +506,11 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
                      std::equal(snap_.toks.begin(), snap_.toks.end(), prompt.begin());
     if (!continues && !snap_.toks.empty()) std::swap(snap_, other_);
     checkpoint(snap_);
+  }
+  if (warming_) {
+    if (mark > common && !decode(prompt.data() + common, (int)(mark - common), (int)common)) return fail();
+    prompt_left_ = 0;
+    return;
   }
   if (!decode(prompt.data() + common, (int)(prompt.size() - common), (int)common)) return fail();
 

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <memory>
+#include <thread>
 
 // Runs a vision-language model through llama.cpp's mtmd.
 class VisionEngine {
@@ -21,6 +22,8 @@ class VisionEngine {
   // Speaks `text` into a WAV file.
   bool speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
              const std::string &out, int threads, std::string &error);
+  // Starts loading the model in the background ahead of use.
+  void preload(const std::string &model, const std::string &mmproj, int threads);
   void unload();
   std::atomic<bool> cancel{false};
 
@@ -28,6 +31,10 @@ class VisionEngine {
   bool load(const std::string &model, const std::string &mmproj, int threads, std::string &error);
   bool run(void *bitmap, const std::string &prompt, bool think, int limit, std::string &answer, std::string &error,
            const std::string &system = "You are a helpful assistant.");
+  bool load_now(const std::string &model, const std::string &mmproj, int threads, std::string &error);
+  void settle();
+  void free_now();
+  std::thread pre_;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -26,8 +26,10 @@ class Llm {
   // `budget` overrides the reply length in tokens when nonzero.
   void generate(const std::string &system, const std::vector<Message> &history, bool tools = false, int budget = 0,
                 int chat_tools = 0);
-  // Prefills the shared prompt prefix in the background so the first reply starts sooner.
-  void warm(const std::string &system, bool tools);
+  // Prefills the system prompt and any earlier turns in the background so the next reply starts sooner.
+  void warm(const std::string &system, bool tools, const std::vector<Message> &history = {});
+  // Stops a background warmup so other work gets the CPU.
+  void stop_warm();
   void stop() { cancel_ = true; }
   LlmState state() const { return state_; }
   std::vector<LlmEvent> poll();
@@ -41,7 +43,8 @@ class Llm {
   void do_load(const std::string &path, const std::string &format);
   void do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget,
                    int chat_tools);
-  void do_warm(const std::string &system, bool tools);
+  void do_warm(const std::string &system, bool tools, std::vector<Message> history);
+  bool warming_ = false;
   void unload();
   void emit(LlmEvent::Kind k, std::string t = "");
   bool decode(const int32_t *toks, int n, int pos);

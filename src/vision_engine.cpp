@@ -33,7 +33,25 @@ struct VisionEngine::Impl {
 VisionEngine::VisionEngine() : impl_(new Impl) {}
 VisionEngine::~VisionEngine() { unload(); }
 
+void VisionEngine::preload(const std::string &model, const std::string &mmproj, int threads) {
+  settle();
+  if (model.empty() || (impl_->model_path == model && impl_->proj_path == mmproj)) return;
+  pre_ = std::thread([this, model, mmproj, threads] {
+    std::string e;
+    load_now(model, mmproj, threads, e);
+  });
+}
+
+void VisionEngine::settle() {
+  if (pre_.joinable()) pre_.join();
+}
+
 void VisionEngine::unload() {
+  settle();
+  free_now();
+}
+
+void VisionEngine::free_now() {
   Impl &v = *impl_;
   if (v.batch) llama_batch_ext_free(v.batch);
   if (v.smpl) llama_sampler_free(v.smpl);
@@ -53,12 +71,17 @@ static std::string piece(const llama_vocab *v, llama_token t, bool special) {
 }
 
 bool VisionEngine::load(const std::string &model, const std::string &mmproj, int threads, std::string &error) {
+  settle();
+  return load_now(model, mmproj, threads, error);
+}
+
+bool VisionEngine::load_now(const std::string &model, const std::string &mmproj, int threads, std::string &error) {
   if (impl_->model_path != model || impl_->proj_path != mmproj) {
-    unload();
+    free_now();
     Impl &v = *impl_;
     auto fail = [&](const std::string &e) {
       error = e;
-      unload();
+      free_now();
       return false;
     };
     mtmd_helper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);

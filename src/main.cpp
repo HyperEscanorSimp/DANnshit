@@ -1314,9 +1314,24 @@ struct App {
     return s;
   }
 
-  void warm_chat() {
+  std::string warm_key;
+  void warm_chat(bool always = true) {
+    if (llm->state() != LlmState::Ready || task_id || busy() || !waiting.empty() || job) return;
     bool p = plain_mode();
-    llm->warm(p ? plain_prompt() : system_prompt(), store.cfg.tools && !p);
+    std::string sys = p ? plain_prompt() : system_prompt();
+    bool tools = store.cfg.tools && !p;
+    std::vector<Message> history;
+    if (!hidden && !tasks.due(time(nullptr)))
+      for (auto &m : msgs)
+        if (m.role != Role::Notice && !(p && m.role == Role::Tool)) history.push_back({m.role, m.text, 0, ""});
+    // Fold fetched content as the next message will see it.
+    history.push_back({Role::User, "A", 0, ""});
+    fold_untrusted(history);
+    history.pop_back();
+    std::string key = std::to_string(store.chat) + (tools ? "t" : "n") + (history.empty() ? "0" : "1") + ":" + sys;
+    if (!always && key == warm_key) return;
+    warm_key = key;
+    llm->warm(sys, tools, history);
   }
 
   void handle_tool_call(const std::string &raw) {
@@ -1583,6 +1598,7 @@ struct App {
     VisionType t = vision.current_type();
     std::string model = vision.model, proj = vision.mmproj, target = click_target;
     int threads = store.cfg.threads;
+    llm->stop_warm();
     looking = working = true;
     worker_done = false;
     eye.cancel = false;
@@ -1754,6 +1770,7 @@ struct App {
   }
 
   void run_job(const std::string &status, std::function<void()> work, std::function<void()> done, bool stoppable = false) {
+    llm->stop_warm();
     job_cancel = false;
     job_pid = 0;
     eye.cancel = false;
@@ -2997,7 +3014,14 @@ struct App {
     }
     if (!file_exists(path)) return notice("No such file: " + raw);
     path = real_path(path);
-    if (upload_kind(path) == UploadKind::Image && !vision_ready()) return need_vision_for_upload();
+    if (upload_kind(path) == UploadKind::Image) {
+      if (!vision_ready()) return need_vision_for_upload();
+      // Load the vision model while the user types the question.
+      if (!busy() && !task_id) {
+        llm->stop_warm();
+        eye.preload(vision.model, vision.mmproj, store.cfg.threads);
+      }
+    }
     attachment = path;
     notice("Attached " + base_name(path) + ". Type a question about it, or press Enter for a summary. /upload cancel removes it.");
   }
@@ -3223,6 +3247,8 @@ struct App {
     recording = rec;
     run_job(rec ? "listening...  (Enter when done, Esc cancels)" : "transcribing...  (Esc to stop)", [=] {
       if (rec) {
+        // Load the voice model while the user is speaking.
+        ear.preload(m.path, m.mmproj, threads);
         voice_err = record_audio(wav, stop_rec);
         recording = false;
         if (!voice_err.empty() || job_cancel) return;
@@ -5546,7 +5572,6 @@ struct App {
         store.set_plain(on);
         notice(on ? "Chat-only mode is on for this chat. PC actions and tools are off." : "Chat-only mode is off. PC actions and tools work in this chat again.");
       } else return notice("Usage: /chat only on|off|new");
-      if (!task_id && !busy() && waiting.empty()) warm_chat();
       return;
     }
     if (a == "new") {
@@ -6570,7 +6595,6 @@ struct App {
       else store.set_profile(text);
       notice((user ? "User profile set: " + store.user_profile : "Profile set: " + store.profile));
     }
-    if (!task_id && !busy() && waiting.empty()) warm_chat();
   }
 
   // Updates from older versions replace only the binary, so the new binary renames the menu entry.
@@ -6580,6 +6604,12 @@ struct App {
   }
 
   bool command(const std::string &line) {
+    if (!run_command(line)) return false;
+    if (running && !hidden) warm_chat(false);
+    return true;
+  }
+
+  bool run_command(const std::string &line) {
     if (line.empty() || line[0] != '/') return false;
     size_t sp = line.find(' ');
     std::string cmd = lower(line.substr(0, sp));
