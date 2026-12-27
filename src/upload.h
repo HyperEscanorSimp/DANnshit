@@ -11,3 +11,5 @@ std::string upload_request(const std::string &text);
 std::string pick_upload();
 // A local path from a file:// URI, or "".
 std::string uri_path(const std::string &uri);
+// Extracts the top-level files of a zip archive into `dir`. Returns "" or an error.
+std::string unzip_flat(const std::string &zip, const std::string &dir);

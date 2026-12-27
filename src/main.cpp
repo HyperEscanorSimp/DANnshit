@@ -1,3 +1,4 @@
+#include "imagegen.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -2719,6 +2720,149 @@ struct App {
     notice("Usage: /voice [on|off|download|female|male|<n>]");
   }
 
+  // ---------- Image generation ----------
+
+  Image preview;
+  std::string last_image, image_err;
+  std::vector<std::string> drawer_images;
+
+  std::string image_model() {
+    auto list = image_models(store.data_dir);
+    std::string cur = store.cfg.get("image");
+    for (auto &m : list)
+      if (m == cur) return m;
+    return list.empty() ? "" : list[0];
+  }
+
+  void offer_image(const std::string &why) {
+    Specs sp = read_specs(store.data_dir);
+    int i = suggest_image(sp);
+    if (i < 0) return notice(why + " No image model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    offer_image_model(image_ladder()[i], why);
+  }
+
+  void offer_image_model(Candidate c, const std::string &why) {
+    std::string dir = store.data_dir + "/image", mn = url_model_name(c.url), zip = dir + "/engine.zip";
+    bool engine = image_engine(store.data_dir).empty();
+    std::string body = (why.empty() ? "" : why + "\n\n") + "Download the image generation add-on " + c.name + "  (" +
+                       human_size((c.mb + (engine ? 35 : 0)) * 1e6) + ")" +
+                       (engine ? "\nIncludes the stable-diffusion.cpp engine from GitHub." : "") +
+                       "\n\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".";
+    ask_prompt("Add image generation to DAN?", body, "[Y] Download", [this, c, dir, mn, zip, engine] {
+      std::vector<std::pair<std::string, std::string>> files;
+      if (engine) files.push_back({kImageEngineUrl, zip});
+      files.push_back({c.url, dir + "/" + mn});
+      fetch_files(files, [this, dir, mn, zip, engine] {
+        auto ready = [this, dir, mn] {
+          store.cfg.extra["image"] = dir + "/" + mn;
+          store.save_config();
+          notice("Image generation is ready with " + mn + ". Try /draw a red fox in the snow.");
+        };
+        if (!engine) return ready();
+        std::string data = store.data_dir;
+        run_job("installing the image engine...", [this, data, zip] { image_err = install_image_engine(data, zip); },
+                [this, ready] {
+                  if (!image_err.empty()) return notice(image_err);
+                  ready();
+                });
+      });
+    });
+  }
+
+  void show_image(const std::string &path) {
+    Image img;
+    if (!load_image(path, img)) return notice("Could not open " + path + ".");
+    preview = std::move(img);
+  }
+
+  void draw_image(const std::string &subject) {
+    std::string engine = image_engine(store.data_dir), model = image_model();
+    if (engine.empty() || model.empty()) return offer_image("Drawing images needs the image generation add-on.");
+    std::string dir = store.data_dir + "/images";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    char stamp[32];
+    time_t now = time(nullptr);
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&now));
+    std::string out = dir + "/" + stamp + "-" + random_hex(2) + ".png";
+    int threads = store.cfg.threads;
+    std::string what = subject.substr(0, 600);
+    run_job("drawing an image...  (Esc to stop)", [=] {
+      image_err = generate_image(engine, model, what, out, threads, &job_pid);
+    }, [=] {
+      if (job_cancel) {
+        std::remove(out.c_str());
+        return notice("Stopped drawing.");
+      }
+      if (!image_err.empty()) return notice(image_err);
+      last_image = out;
+      Message m{Role::Tool, "Image of \"" + what + "\" saved to " + out, 0, ""};
+      refresh_view(m, false);
+      m.shown = m.view.size();
+      store.append_history(m);
+      msgs.push_back(m);
+      dirty = follow = true;
+      show_image(out);
+    }, true);
+  }
+
+  void draw_command(const std::string &arg) {
+    std::string a = lower(arg);
+    auto list = image_models(store.data_dir);
+    if (a.empty()) {
+      std::string o = list.empty() ? "Image generation is not installed. /draw download adds it." : "Image models:";
+      for (size_t i = 0; i < list.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + (list[i] == image_model() ? "  (in use)" : "");
+      return notice(o + "\n/draw <description> draws an image, /draw show shows the last one, /draw open opens it in your image viewer.");
+    }
+    if (a == "download") return offer_image("");
+    if (a == "show" || a == "open") {
+      if (last_image.empty()) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(store.data_dir + "/images", ec), end; !ec && it != end; it.increment(ec))
+          if (it->path().string() > last_image) last_image = it->path().string();
+      }
+      if (last_image.empty()) return notice("No images have been drawn yet.");
+      if (a == "show") return show_image(last_image);
+      Action act = plan_action({"open_file", {{"path", last_image}}});
+      return notice(act.error.empty() ? run_action(act) : act.error);
+    }
+    if (a.rfind("use ", 0) == 0 && index_arg(trim(a.substr(4)), list.size()) >= 0) {
+      store.cfg.extra["image"] = list[index_arg(trim(a.substr(4)), list.size())];
+      store.save_config();
+      return notice("Using the image model " + base_name(store.cfg.extra["image"]) + ".");
+    }
+    if (a.rfind("get ", 0) == 0 && index_arg(trim(a.substr(4)), image_ladder().size()) >= 0)
+      return offer_image_model(image_ladder()[index_arg(trim(a.substr(4)), image_ladder().size())], "");
+    std::string line = "Draw " + arg;
+    msgs.push_back({Role::User, line, line.size(), line});
+    store.append_history(msgs.back());
+    draw_image(arg);
+  }
+
+  void draw_preview() {
+    if (preview.rgb.empty()) return;
+    int room = std::max(64, std::min(W - u(60), view_h - bar_h() - u(80)));
+    int side = std::min(room, std::max(preview.w, u(512)));
+    int w = side, h = side * preview.h / preview.w;
+    if (h > room) h = room, w = h * preview.w / preview.h;
+    int x = (W - w) / 2, y = bar_h() + (view_h - bar_h() - h - u(30)) / 2;
+    cv.rect(x - u(8), y - u(8), w + u(16), h + u(16) + small.height + u(10), kDim);
+    cv.rect(x - u(7), y - u(7), w + u(14), h + u(14) + small.height + u(10), 0x010603);
+    for (int j = 0; j < h; j++) {
+      int py = y + j;
+      if (py < 0 || py >= H) continue;
+      const unsigned char *row = preview.rgb.data() + (size_t)(j * preview.h / h) * preview.w * 3;
+      for (int i = 0; i < w; i++) {
+        int px = x + i;
+        if (px < 0 || px >= W) continue;
+        const unsigned char *c = row + (i * preview.w / w) * 3;
+        cv.px[py * W + px] = (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+      }
+    }
+    cv.text(small, "Click or press Esc to close", x, y + h + u(6) + small.asc, kDim, x + w);
+  }
+
   static std::string find_query(const std::string &line) {
     std::string l = lower(line);
     for (const char *p : {"search my chats for ", "search chats for ", "search my past chats for ", "search past chats for ",
@@ -4339,6 +4483,7 @@ struct App {
       drawer_models = known_models();
       drawer_vision = vision.list();
       drawer_voice = voice_models(store.data_dir);
+      drawer_images = image_models(store.data_dir);
     }
   }
 
@@ -4392,6 +4537,8 @@ struct App {
         fill("Save last reply", "/save ");
         run("Voice input", "/listen");
         run("Speak last reply", "/speak");
+        fill("Draw an image", "/draw ");
+        if (!last_image.empty()) run("Show last image", "/draw show");
         run("Upload a file", "/upload");
         if (!attachment.empty()) run("Remove attachment", "/upload cancel");
         fill("Web search", "/web ");
@@ -4461,6 +4608,11 @@ struct App {
             run("Unload voice", "/voice unload");
           }
         }
+        head("Images");
+        for (size_t i = 0; i < drawer_images.size(); i++)
+          run(base_name(drawer_images[i]), "/draw use " + num(i),
+              drawer_images[i] == store.cfg.get("image", drawer_images[0]));
+        if (drawer_images.empty()) run("Add image generation", "/draw download");
         break;
       }
       case 3:
@@ -4746,6 +4898,7 @@ struct App {
     std::memset(cv.px, 0, (size_t)W * H * 4);
     draw_rain();
     draw_crawl();
+    draw_preview();
     draw_drawers();
     draw_input();
     if (confirming) draw_confirm();
@@ -5182,6 +5335,7 @@ struct App {
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
           "/upgrade chat|vision  offer a better model that fits this computer\n"
+          "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
@@ -5336,6 +5490,8 @@ struct App {
       }
     } else if (cmd == "/upload" || cmd == "/attach") {
       upload_command(arg);
+    } else if (cmd == "/draw" || cmd == "/image") {
+      draw_command(arg);
     } else if (cmd == "/listen") {
       std::string f = expand_path(arg);
       if (!f.empty() && !file_exists(f)) notice("No such audio file: " + arg);
@@ -5575,7 +5731,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/find", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/find", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -5588,6 +5744,7 @@ struct App {
         {"/peer", {"add", "ask", "code", "confirm", "find", "name", "newcode", "off", "remove", "tailscale", "wired"}},
         {"/upgrade", {"chat", "vision"}},
         {"/web", {"browser", "engine", "open"}},
+        {"/draw", {"download", "open", "show"}},
         {"/voice", {"download", "female", "male", "off", "on", "stop", "unload"}},
         {"/chat", {"delete", "new"}},
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
@@ -5721,6 +5878,8 @@ struct App {
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
     if (!fact.empty()) store.remember(fact);
+    std::string subject = attachment.empty() ? image_request(line) : "";
+    if (!subject.empty()) return draw_image(subject);
     if (!attachment.empty()) {
       std::string path;
       path.swap(attachment);
@@ -5840,7 +5999,8 @@ struct App {
       }
       case XK_Tab: complete(); return;
       case XK_Escape:
-        if (drawer >= 0) close_drawer();
+        if (!preview.rgb.empty()) preview = Image();
+        else if (drawer >= 0) close_drawer();
         else if (has_sel()) clear_sel();
         else if (active >= 0) stop_reply();
         else if (looking) eye.cancel = true;
@@ -6008,6 +6168,10 @@ struct App {
                 if (bx >= yes_x && bx < yes_x + btn_w) decide(true);
                 else if (bx >= no_x && bx < no_x + btn_w) decide(false);
               }
+              break;
+            }
+            if (!preview.rgb.empty()) {
+              preview = Image();
               break;
             }
             if (drawer_click(e.xbutton.x, e.xbutton.y, e.xbutton.button)) break;

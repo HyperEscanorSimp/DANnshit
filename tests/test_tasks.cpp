@@ -10,6 +10,7 @@
 #include "web.h"
 #include "upload.h"
 #include "voice.h"
+#include "imagegen.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -392,6 +393,17 @@ static void test_voice() {
   CHECK(!voice_speaks("Qwen3-ASR-0.6B-Q8_0.gguf"));
 }
 
+static void test_imagegen() {
+  CHECK(image_request("Generate an image of a red fox.") == "a red fox");
+  CHECK(image_request("can you draw me a cat?") == "a cat");
+  CHECK(image_request("what is an image").empty());
+  Specs s;
+  s.ram_total = 16000000000LL, s.ram_free = 12000000000LL, s.disk_free = 100000000000LL, s.cpus = 4, s.avx2 = true;
+  CHECK(suggest_image(s) == 0);
+  s.cpus = 16;
+  CHECK(suggest_image(s) == 1);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -599,6 +611,7 @@ int main() {
   test_web();
   test_upload();
   test_voice();
+  test_imagegen();
   test_specs();
   test_vision(dir);
   {

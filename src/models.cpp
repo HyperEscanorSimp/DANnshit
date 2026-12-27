@@ -289,7 +289,8 @@ void Download::run(std::string url) {
     error_ = "Download failed: " + (trim(out).empty() ? "curl exit " + std::to_string(rc) : trim(out));
     return;
   }
-  if (!is_gguf(part)) {
+  bool zip = dest_.size() > 4 && dest_.compare(dest_.size() - 4, 4, ".zip") == 0;
+  if (!zip && !is_gguf(part)) {
     std::remove(part.c_str());
     error_ = "The downloaded file is not a GGUF model.";
     return;

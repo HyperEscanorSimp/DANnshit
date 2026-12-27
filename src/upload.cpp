@@ -113,6 +113,26 @@ static std::string zip_read(const std::string &z, const ZipEntry &f) {
   return f.method == 8 ? inflate_data(c, true) : "";
 }
 
+std::string unzip_flat(const std::string &zip, const std::string &dir) {
+  std::ifstream f(zip, std::ios::binary);
+  std::string z((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  auto files = zip_entries(z);
+  if (files.empty()) return "The download is not a valid archive.";
+  for (auto &e : files) {
+    if (e.name.empty() || e.name.find('/') != std::string::npos || e.name[0] == '.') continue;
+    if (e.off + 30 > z.size()) return "The archive is damaged.";
+    size_t d = e.off + 30 + le(z, e.off + 26, 2) + le(z, e.off + 28, 2);
+    if (d > z.size() || e.csize > z.size() - d) return "The archive is damaged.";
+    std::string c = z.substr(d, e.csize);
+    if (e.method == 8) c = inflate_data(c, true, 256u << 20);
+    else if (e.method != 0) return "The archive uses an unsupported format.";
+    std::ofstream o(dir + "/" + e.name, std::ios::binary);
+    o.write(c.data(), (std::streamsize)c.size());
+    if (!o) return "Could not write " + e.name + ".";
+  }
+  return "";
+}
+
 static std::string xml_text(const std::string &x) {
   std::string o;
   for (size_t i = 0; i < x.size(); i++) {

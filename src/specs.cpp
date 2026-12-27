@@ -174,6 +174,21 @@ const std::vector<Candidate> &voice_ladder() {
   return v;
 }
 
+const std::vector<Candidate> &image_ladder() {
+  static const std::vector<Candidate> v = {
+      {"SDXS 512", HF "concedo/sdxs-512-tinySDdistilled-GGUF/resolve/main/sdxs-512-tinySDdistilled_Q8_0.gguf", nullptr, 683},
+      {"SD-Turbo", HF "Green-Sky/SD-Turbo-GGUF/resolve/main/sd_turbo-f16-q8_0.gguf", nullptr, 2023},
+  };
+  return v;
+}
+
+int suggest_image(const Specs &s) {
+  int64_t budget = model_budget(s);
+  // Larger image models are slow on a CPU, so only roomy machines get one.
+  if (budget >= 4000000000LL && s.cpus >= 8) return 1;
+  return budget >= 683000000LL ? 0 : -1;
+}
+
 int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const string &current, int64_t current_size) {
   int64_t budget = model_budget(s);
   string cur = lower(base_name(current));
