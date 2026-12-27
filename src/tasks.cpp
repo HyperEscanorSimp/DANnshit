@@ -1,0 +1,241 @@
+#include "tasks.h"
+#include "json.h"
+#include "store.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+using json = common_json;
+
+static time_t next_daily(int at, time_t now) {
+  struct tm tm;
+  localtime_r(&now, &tm);
+  tm.tm_hour = at / 60;
+  tm.tm_min = at % 60;
+  tm.tm_sec = 0;
+  tm.tm_isdst = -1;
+  time_t t = mktime(&tm);
+  if (t <= now) {
+    tm.tm_mday += 1;
+    tm.tm_isdst = -1;
+    t = mktime(&tm);
+  }
+  return t;
+}
+
+static std::string stamp(time_t t) {
+  struct tm tm;
+  localtime_r(&t, &tm);
+  char b[32];
+  strftime(b, sizeof b, "%Y-%m-%d %H:%M", &tm);
+  return b;
+}
+
+void Tasks::load(const std::string &data_dir) {
+  dir = data_dir;
+  list.clear();
+  queue.clear();
+  std::ifstream f(dir + "/tasks.json");
+  if (!f) return;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  try {
+    json j = json::parse(ss.str());
+    const json &ts = j.at("tasks");
+    for (size_t i = 0; i < ts.size(); i++) {
+      const json &o = ts[i];
+      Task t;
+      t.id = o.value("id", 0);
+      t.every = o.value("every", 0);
+      t.at = o.value("at", -1);
+      t.paused = o.value("paused", false);
+      t.next = (time_t)o.value("next", (long long)0);
+      t.prompt = o.value("prompt", "");
+      if (o.contains("approved")) t.approved = o.at("approved").get<std::vector<std::string>>();
+      if (t.id > 0 && !find(t.id) && !t.prompt.empty() && (t.every >= 60 || (t.every == 0 && t.at >= 0 && t.at < 1440)))
+        list.push_back(t);
+    }
+    if (j.contains("queue")) {
+      const json &q = j.at("queue");
+      for (size_t i = 0; i < q.size(); i++) {
+        Queued e;
+        e.task = q[i].value("task", 0);
+        e.call.name = q[i].value("tool", "");
+        const json &args = q[i].at("args");
+        for (const auto &[k, v] : args.items()) e.call.args[k] = v.get<std::string>();
+        if (find(e.task)) queue.push_back(e);
+      }
+    }
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "matrixchat: could not read tasks: %s\n", e.what());
+  }
+}
+
+void Tasks::save() {
+  json ts = json::array();
+  for (auto &t : list) {
+    json o = json::object({{"id", t.id}, {"every", t.every}, {"at", t.at}, {"paused", t.paused},
+                           {"next", (long long)t.next}, {"prompt", t.prompt}});
+    json ap = json::array();
+    for (auto &a : t.approved) ap.push_back(a);
+    o["approved"] = ap;
+    ts.push_back(o);
+  }
+  json q = json::array();
+  for (auto &e : queue) {
+    json o = json::object({{"task", e.task}, {"tool", e.call.name}});
+    json args = json::object();
+    for (auto &kv : e.call.args) args[kv.first] = kv.second;
+    o["args"] = args;
+    q.push_back(o);
+  }
+  json root = json::object();
+  root["tasks"] = ts;
+  root["queue"] = q;
+  std::string p = dir + "/tasks.json";
+  {
+    std::ofstream f(p + ".tmp", std::ios::trunc);
+    f << root.dump_safe(1) << "\n";
+  }
+  std::rename((p + ".tmp").c_str(), p.c_str());
+}
+
+Task *Tasks::find(int id) {
+  for (auto &t : list)
+    if (t.id == id) return &t;
+  return nullptr;
+}
+
+int Tasks::add(const std::string &spec, time_t now, std::string &error) {
+  std::istringstream in(spec);
+  std::string kind, when;
+  in >> kind >> when;
+  std::string prompt;
+  std::getline(in, prompt);
+  prompt = trim(prompt);
+  kind = lower(kind);
+  when = lower(when);
+  Task t;
+  if (kind == "every") {
+    char *end = nullptr;
+    long n = std::strtol(when.c_str(), &end, 10);
+    std::string unit = end;
+    long mul = unit == "s" ? 1 : unit == "m" || unit == "min" ? 60 : unit == "h" ? 3600 : unit == "d" ? 86400 : 0;
+    if (n <= 0 || !mul || n > 366L * 86400 / mul) {
+      error = "Use an interval like 30m, 2h or 1d.";
+      return 0;
+    }
+    t.every = (int)(n * mul);
+    if (t.every < 60) {
+      error = "The shortest interval is 1 minute.";
+      return 0;
+    }
+  } else if (kind == "at") {
+    int h = -1, m = -1;
+    char extra;
+    if (std::sscanf(when.c_str(), "%d:%d%c", &h, &m, &extra) != 2 || h < 0 || h > 23 || m < 0 || m > 59) {
+      error = "Use a 24-hour time like 09:30.";
+      return 0;
+    }
+    t.at = h * 60 + m;
+  } else {
+    error = "Usage: /task every 30m <prompt> or /task at 09:00 <prompt>";
+    return 0;
+  }
+  if (prompt.empty()) {
+    error = "Add the prompt to run after the schedule.";
+    return 0;
+  }
+  for (auto &o : list) t.id = std::max(t.id, o.id);
+  t.id++;
+  t.prompt = prompt;
+  advance(t, now);
+  list.push_back(t);
+  save();
+  return t.id;
+}
+
+void Tasks::advance(Task &t, time_t now) { t.next = t.every > 0 ? now + t.every : next_daily(t.at, now); }
+
+Task *Tasks::due(time_t now) {
+  Task *best = nullptr;
+  for (auto &t : list)
+    if (!t.paused && t.next <= now && (!best || t.next < best->next)) best = &t;
+  return best;
+}
+
+void Tasks::remove(int id) {
+  list.erase(std::remove_if(list.begin(), list.end(), [&](const Task &t) { return t.id == id; }), list.end());
+  queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const Queued &q) { return q.task == id; }),
+              queue.end());
+  std::remove((dir + "/task-" + std::to_string(id) + ".log").c_str());
+  save();
+}
+
+void Tasks::enqueue(int id, const ToolCall &call) {
+  for (auto &q : queue)
+    if (q.task == id && q.call.name == call.name && q.call.args == call.args) return;
+  queue.push_back({id, call});
+  if (queue.size() > 20) queue.erase(queue.begin());
+  save();
+}
+
+void Tasks::log(int id, const std::string &text) {
+  std::string p = dir + "/task-" + std::to_string(id) + ".log";
+  std::ofstream f(p, std::ios::app);
+  f << "\x1e" << stamp(time(nullptr)) << "\n" << text << "\n";
+}
+
+std::string Tasks::results(int id, int count) {
+  std::ifstream f(dir + "/task-" + std::to_string(id) + ".log");
+  std::stringstream ss;
+  ss << f.rdbuf();
+  std::string all = ss.str();
+  std::vector<std::string> entries;
+  for (size_t b = all.find('\x1e'); b != std::string::npos;) {
+    size_t e = all.find('\x1e', b + 1);
+    entries.push_back(trim(all.substr(b + 1, e == std::string::npos ? std::string::npos : e - b - 1)));
+    b = e;
+  }
+  std::string out;
+  for (size_t i = entries.size() > (size_t)count ? entries.size() - count : 0; i < entries.size(); i++)
+    out += (out.empty() ? "" : "\n\n") + entries[i];
+  return out;
+}
+
+std::string describe(const Task &t) {
+  char when[32];
+  if (t.every > 0) {
+    if (t.every % 86400 == 0) std::snprintf(when, sizeof when, "every %dd", t.every / 86400);
+    else if (t.every % 3600 == 0) std::snprintf(when, sizeof when, "every %dh", t.every / 3600);
+    else if (t.every % 60 == 0) std::snprintf(when, sizeof when, "every %dm", t.every / 60);
+    else std::snprintf(when, sizeof when, "every %ds", t.every);
+  } else {
+    std::snprintf(when, sizeof when, "daily at %02d:%02d", t.at / 60, t.at % 60);
+  }
+  std::string s = std::to_string(t.id) + ". [" + when + (t.paused ? ", paused" : ", next " + stamp(t.next)) + "] " +
+                  t.prompt;
+  if (!t.approved.empty()) s += " (" + std::to_string(t.approved.size()) + " approved action(s))";
+  return s;
+}
+
+std::string action_key(const Action &a) {
+  std::string k;
+  auto put = [&](const std::string &s) { k += std::to_string(s.size()) + ":" + s; };
+  put(a.tool);
+  put(a.summary);
+  put(a.a);
+  put(a.b);
+  put(a.detach ? "1" : "0");
+  for (auto &s : a.argv) put(s);
+  return k;
+}
+
+bool is_approved(const Task &t, const Action &a) {
+  if (!a.error.empty()) return false;
+  std::string k = action_key(a);
+  return std::find(t.approved.begin(), t.approved.end(), k) != t.approved.end();
+}

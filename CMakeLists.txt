@@ -1,0 +1,64 @@
+cmake_minimum_required(VERSION 3.16)
+project(matrixchat C CXX)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/llama.cpp" CACHE PATH "llama.cpp source directory")
+if(NOT EXISTS "${LLAMA_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR "llama.cpp not found at ${LLAMA_DIR}. Run ./setup.sh first.")
+endif()
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(LLAMA_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+add_subdirectory("${LLAMA_DIR}" llama EXCLUDE_FROM_ALL)
+
+# The AMX kernels gave inconsistent results in testing; use the AVX kernels instead.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-mno-amx-tile HAVE_NO_AMX)
+if(HAVE_NO_AMX AND TARGET ggml-cpu)
+  target_compile_options(ggml-cpu PRIVATE -mno-amx-tile -mno-amx-int8 -mno-amx-bf16)
+endif()
+
+find_package(X11 REQUIRED)
+find_package(Freetype REQUIRED)
+find_package(Threads REQUIRED)
+
+# llama.cpp's Jinja engine renders each model's own chat template.
+set(LLAMA_COMMON "${LLAMA_DIR}/common")
+add_library(jinja STATIC
+  ${LLAMA_COMMON}/jinja/lexer.cpp ${LLAMA_COMMON}/jinja/parser.cpp ${LLAMA_COMMON}/jinja/runtime.cpp
+  ${LLAMA_COMMON}/jinja/value.cpp ${LLAMA_COMMON}/jinja/string.cpp ${LLAMA_COMMON}/jinja/caps.cpp
+  ${LLAMA_COMMON}/json.cpp ${LLAMA_COMMON}/unicode.cpp)
+set_target_properties(jinja PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(jinja SYSTEM PUBLIC ${LLAMA_COMMON})
+target_compile_options(jinja PRIVATE -Os -w -ffunction-sections -fdata-sections)
+target_link_libraries(jinja PUBLIC llama vendor::nlohmann)
+
+set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp)
+add_executable(matrixchat src/main.cpp ${CORE})
+set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
+target_link_options(matrixchat PRIVATE -Wl,--gc-sections -s)
+target_link_libraries(matrixchat PRIVATE jinja llama X11::X11 Freetype::Freetype Threads::Threads)
+set_target_properties(matrixchat PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+add_executable(test_tools EXCLUDE_FROM_ALL tests/test_tools.cpp src/tools.cpp src/store.cpp)
+set_target_properties(test_tools PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_tools PRIVATE src)
+
+add_executable(test_tasks EXCLUDE_FROM_ALL tests/test_tasks.cpp src/tasks.cpp src/models.cpp src/chat.cpp
+               src/tools.cpp src/store.cpp)
+set_target_properties(test_tasks PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_tasks PRIVATE src)
+target_link_libraries(test_tasks PRIVATE jinja Threads::Threads)

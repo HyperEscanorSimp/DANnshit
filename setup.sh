@@ -1,0 +1,222 @@
+#!/bin/sh
+# Installs build dependencies, fetches llama.cpp and a default model,
+# builds matrixchat, and installs it for the current user.
+set -eu
+
+die() {
+  echo "setup.sh: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup.sh [--uninstall [--purge]]
+
+  (no option)          Install dependencies, download the model, build and install matrixchat.
+  --uninstall          Remove the installed binary and menu entry. Keeps settings and models.
+  --uninstall --purge  Also remove matrixchat settings, user data and models.
+
+Environment:
+  MODEL_URL=URL        Download a different .gguf model.
+  SKIP_MODEL=1         Do not download a model.
+  LLAMA_TAG=TAG        llama.cpp version to fetch (default v1.2.0).
+EOF
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+  die "Do not run setup.sh as root or with sudo. Run ./setup.sh as your normal user; it will ask for sudo only when packages are needed."
+fi
+
+MODE=install
+PURGE=0
+for arg in "$@"; do
+  case "$arg" in
+    --uninstall) MODE=uninstall ;;
+    --purge) PURGE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "Unknown option: $arg" ;;
+  esac
+done
+if [ "$PURGE" -eq 1 ] && [ "$MODE" != uninstall ]; then
+  die "--purge can only be used with --uninstall."
+fi
+
+[ -n "${HOME:-}" ] || die "HOME is not set."
+
+REPO_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+cd "$REPO_DIR"
+
+DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+case "$DATA_HOME" in /*) ;; *) DATA_HOME=$PWD/$DATA_HOME ;; esac
+case "$CONFIG_HOME" in /*) ;; *) CONFIG_HOME=$PWD/$CONFIG_HOME ;; esac
+
+DATA_DIR=$DATA_HOME/matrixchat
+CONFIG_DIR=$CONFIG_HOME/matrixchat
+MODEL_DIR=$DATA_DIR/models
+BIN_DIR=$HOME/.local/bin
+BIN=$BIN_DIR/matrixchat
+APP_DIR=$HOME/.local/share/applications
+DESKTOP=$APP_DIR/matrixchat.desktop
+
+refresh_menu() {
+  if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$APP_DIR" ]; then
+    update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+  fi
+}
+
+if [ "$MODE" = uninstall ]; then
+  rm -f "$BIN" "$DESKTOP"
+  refresh_menu
+  echo "Removed $BIN and $DESKTOP."
+  if [ "$PURGE" -eq 1 ]; then
+    if [ -L models ] && [ -d "$MODEL_DIR" ] && [ -d models ] &&
+       [ "$(CDPATH='' cd -- models && pwd -P)" = "$(CDPATH='' cd -- "$MODEL_DIR" && pwd -P)" ]; then
+      rm -f models
+    fi
+    rm -rf "$DATA_DIR" "$CONFIG_DIR"
+    echo "Removed $DATA_DIR and $CONFIG_DIR."
+  else
+    echo "Settings and models were kept in $CONFIG_DIR and $DATA_DIR."
+    echo "To remove them too, run: ./setup.sh --uninstall --purge"
+  fi
+  exit 0
+fi
+
+LLAMA_TAG=${LLAMA_TAG:-v1.2.0}
+MODEL_URL=${MODEL_URL:-https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf}
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+pkg_installed() {
+  status=$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null) || return 1
+  case "$status" in
+    *" ok installed") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if have apt-get && have dpkg-query; then
+  missing=
+  for pkg in build-essential cmake git curl ca-certificates libx11-dev libfreetype-dev fonts-dejavu-core xdg-utils zenity; do
+    pkg_installed "$pkg" || missing="$missing $pkg"
+  done
+  if ! have wpctl && ! have pactl && ! have amixer && ! pkg_installed pulseaudio-utils; then
+    missing="$missing pulseaudio-utils"
+  fi
+  if [ -n "$missing" ]; then
+    have sudo || die "sudo is needed to install:$missing"
+    echo "Installing missing packages:$missing"
+    sudo apt-get update
+    # shellcheck disable=SC2086
+    sudo apt-get install -y $missing
+  fi
+fi
+
+for tool in git cmake curl; do
+  have "$tool" || die "Missing $tool. Install it and rerun ./setup.sh."
+done
+
+if [ ! -f vendor/llama.cpp/CMakeLists.txt ]; then
+  echo "Fetching llama.cpp $LLAMA_TAG..."
+  mkdir -p vendor
+  git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp vendor/llama.cpp
+fi
+
+# Keep models in the user's data directory so the installed binary finds them
+# from the menu and from any terminal. The repo's models/ links there.
+mkdir -p "$MODEL_DIR"
+MODEL_DIR=$(CDPATH='' cd -- "$MODEL_DIR" && pwd -P)
+DATA_DIR=${MODEL_DIR%/models}
+
+if [ -L models ]; then
+  if [ ! -e models ]; then
+    rm -f models
+  elif [ ! -d models ] || [ "$(CDPATH='' cd -- models && pwd -P)" != "$MODEL_DIR" ]; then
+    die "models/ is a link to $(readlink models). Move its models into $MODEL_DIR, remove the link, and rerun ./setup.sh."
+  fi
+elif [ -d models ]; then
+  case "$MODEL_DIR/" in
+    "$REPO_DIR/models/"*) die "The data directory cannot be inside $REPO_DIR/models." ;;
+  esac
+  for entry in models/* models/.[!.]* models/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=${entry#models/}
+    if [ -e "$MODEL_DIR/$name" ] || [ -L "$MODEL_DIR/$name" ]; then
+      die "Both $REPO_DIR/models/$name and $MODEL_DIR/$name exist. Remove one and rerun ./setup.sh."
+    fi
+  done
+  for entry in models/* models/.[!.]* models/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    echo "Moving $entry to $MODEL_DIR/..."
+    mv -- "$entry" "$MODEL_DIR/"
+  done
+  rmdir models
+elif [ -e models ]; then
+  die "$REPO_DIR/models exists and is not a directory."
+fi
+[ -L models ] || ln -s "$MODEL_DIR" models
+
+MODEL_NAME=${MODEL_URL%%[?#]*}
+MODEL_NAME=${MODEL_NAME##*/}
+MODEL_FILE=$MODEL_DIR/$MODEL_NAME
+
+if [ "${SKIP_MODEL:-0}" != 1 ]; then
+  [ -n "$MODEL_NAME" ] || die "Cannot determine a file name from MODEL_URL=$MODEL_URL"
+  if [ -f "$MODEL_FILE" ]; then
+    echo "Using existing model $MODEL_FILE"
+  else
+    echo "Downloading $MODEL_URL..."
+    curl -fL --retry 3 -C - -o "$MODEL_FILE.part" "$MODEL_URL"
+    mv "$MODEL_FILE.part" "$MODEL_FILE"
+  fi
+fi
+
+if [ -z "${CXX:-}" ] && [ ! -f build/CMakeCache.txt ] && command -v g++ >/dev/null 2>&1; then
+  if ! echo 'int main(){}' | c++ -x c++ - -o /dev/null 2>/dev/null; then
+    CC=gcc CXX=g++
+    export CC CXX
+  fi
+fi
+
+if ! cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; then
+  echo "Configure failed. You need a C/C++ compiler, libx11-dev and libfreetype-dev" >&2
+  echo "(Debian/Ubuntu/Mint: sudo apt install build-essential cmake libx11-dev libfreetype-dev)." >&2
+  exit 1
+fi
+cmake --build build --target matrixchat -j "$(nproc 2>/dev/null || echo 2)"
+
+[ -x build/matrixchat ] || die "Build did not produce build/matrixchat."
+
+mkdir -p "$BIN_DIR" "$APP_DIR"
+cp build/matrixchat "$BIN.new"
+chmod 755 "$BIN.new"
+mv -f "$BIN.new" "$BIN"
+
+# Quote a path for a desktop entry Exec key.
+exec_path=$(printf '%s' "$BIN" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
+work_path=$(printf '%s' "$DATA_DIR" | sed -e 's/\\/\\\\/g')
+
+cat > "$DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MatrixChat
+Comment=Local AI chat
+Exec="$exec_path"
+Path=$work_path
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+EOF
+chmod 644 "$DESKTOP"
+refresh_menu
+
+echo
+echo "matrixchat is installed."
+echo "Models are stored in $MODEL_DIR (linked from $REPO_DIR/models)."
+echo "Open MatrixChat from the applications menu, or run:"
+echo "  $BIN"

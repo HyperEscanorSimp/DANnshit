@@ -1,0 +1,247 @@
+#include "tools.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using std::string;
+
+static int failures = 0;
+#define CHECK(c)                                                   \
+  do {                                                             \
+    if (!(c)) {                                                    \
+      std::fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+      failures++;                                                  \
+    }                                                              \
+  } while (0)
+
+static bool has(const string &s, const string &sub) { return s.find(sub) != string::npos; }
+static Action plan(const string &n, std::map<string, string> args) { return plan_action({n, args}); }
+static string run(const string &n, std::map<string, string> args) {
+  Action a = plan(n, args);
+  if (!a.error.empty()) std::fprintf(stderr, "%s: %s\n", n.c_str(), a.error.c_str());
+  CHECK(a.error.empty());
+  return run_action(a);
+}
+static void put(const string &p, const string &s) { std::ofstream(p, std::ios::binary) << s; }
+static string get(const string &p) {
+  std::ifstream f(p, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+static void script(const string &p, const string &body) {
+  put(p, "#!/bin/sh\n" + body + "\n");
+  fs::permissions(p, fs::perms::owner_all);
+}
+
+static void test_prompts() {
+  string j = with_tools("SYS");
+  CHECK(j.rfind("SYS\n\n# Tools\n\n", 0) == 0);
+  CHECK(has(j, "<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"open_app\""));
+  CHECK(has(j, "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"));
+  string all = tools_json();
+  for (const char *n : {"open_app", "open_file", "list_files", "read_file", "write_file", "create_folder",
+                        "copy_file", "move_file", "delete_file", "run_command", "set_volume", "set_brightness"})
+    for (auto *s : {&j, &all}) CHECK(has(*s, string("\"") + n + "\""));
+}
+
+static void test_parse() {
+  ToolCall c;
+  CHECK(parse_tool_call("Sure.\n<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.txt\", "
+                        "\"content\": \"hi\\n\\\"there\\\" \\u00e9 \\ud83d\\ude00 \\\\\"}}\n</tool_call>", c));
+  CHECK(c.name == "write_file" && c.args["path"] == "a.txt");
+  CHECK(c.args["content"] == "hi\n\"there\" \xc3\xa9 \xf0\x9f\x98\x80 \\");
+
+  CHECK(parse_tool_call("<tool_call>{\"arguments\": {\"level\": 42}, \"name\": \"set_volume\"}</tool_call>", c));
+  CHECK(c.name == "set_volume" && c.args["level"] == "42");
+
+  CHECK(parse_tool_call("<tool_call>\n<function=write_file>\n<parameter=path>\nnotes/x.md\n</parameter>\n"
+                        "<parameter=content>\nline1\n  line2\n\n</parameter>\n</function>\n</tool_call>", c));
+  CHECK(c.name == "write_file" && c.args["path"] == "notes/x.md" && c.args["content"] == "line1\n  line2\n");
+  CHECK(parse_tool_call("<function=read_file><parameter=path>\nv\n</parameter></function>", c));
+  CHECK(c.name == "read_file" && c.args["path"] == "v");
+
+  CHECK(parse_tool_call("<|tool_call_start|>[copy_file(source=\"a, b\", destination='c\\'d'), read_file(path=\"z\")]"
+                        "<|tool_call_end|>", c));
+  CHECK(c.name == "copy_file" && c.args["source"] == "a, b" && c.args["destination"] == "c'd");
+  CHECK(parse_tool_call("<|tool_call_start|>[set_brightness(level=70)]<|tool_call_end|>", c));
+  CHECK(c.name == "set_brightness" && c.args["level"] == "70");
+
+  CHECK(parse_tool_call("<think><tool_call>{\"name\": \"delete_file\", \"arguments\": {\"path\": \"x\"}}</tool_call></think>"
+                        "<tool_call>{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}</tool_call>", c));
+  CHECK(c.name == "list_files");
+  CHECK(!parse_tool_call("<think><tool_call>{\"name\": \"list_files\", \"arguments\": {}}</tool_call></think>ok", c));
+  CHECK(!parse_tool_call("<think><tool_call>{\"name\": \"list_files\", \"arguments\": {}}</tool_call>", c));
+  CHECK(!parse_tool_call("just text", c));
+  CHECK(!parse_tool_call("<tool_call>{\"name\": \"list_files\", \"arguments\": {\"path\": </tool_call>", c));
+  CHECK(!parse_tool_call("<tool_call><function=read_file><parameter=path>\nx", c));
+}
+
+static void test_visible() {
+  CHECK(visible_text("  \nHello", false) == "Hello");
+  CHECK(visible_text("<think>\nhmm\n</think>\n\nHi there", false) == "Hi there");
+  CHECK(visible_text("<think>still thinking", true) == "");
+  CHECK(visible_text("<think>cut off", false) == "");
+  CHECK(visible_text("Okay.<tool_call>{\"name\": \"x\"}</tool_call>after", false) == "Okay.");
+  CHECK(visible_text("Okay.<|tool_call_start|>[x()]<|tool_call_end|>", false) == "Okay.");
+  CHECK(visible_text("Okay.<function=x></function>", false) == "Okay.");
+  CHECK(visible_text("Okay.<tool_c", true) == "Okay.");
+  CHECK(visible_text("<thi", true) == "");
+  CHECK(visible_text("Okay.<|tool", true) == "Okay.");
+  CHECK(visible_text("Okay.<tool_c", false) == "Okay.<tool_c");
+  CHECK(visible_text("a < b", true) == "a < b");
+  CHECK(visible_text("<think><tool_call>x</tool_call></think>Done", true) == "Done");
+}
+
+static void test_plan(const string &home) {
+  Action a = plan("write_file", {{"path", "docs/../new.txt"}, {"content", "hello"}});
+  CHECK(a.error.empty() && a.a == home + "/new.txt" && a.b == "hello" && a.argv.empty());
+  CHECK(has(a.summary, home + "/new.txt") && has(a.summary, "hello") && !has(a.summary, "Overwrite"));
+  CHECK(!fs::exists(home + "/new.txt"));
+
+  a = plan("list_files", {{"path", "~/"}});
+  CHECK(a.error.empty() && a.a == home);
+  a = plan("list_files", {{"path", "/tmp/./"}});
+  CHECK(a.error.empty() && a.a == "/tmp");
+
+  a = plan("run_command", {{"command", "touch planned"}});
+  CHECK(a.error.empty() && has(a.summary, "touch planned"));
+  CHECK(a.argv == std::vector<string>({"/bin/sh", "-c", "touch planned"}));
+  CHECK(!fs::exists(home + "/planned"));
+
+  CHECK(!plan("nope", {}).error.empty());
+  CHECK(!plan("read_file", {}).error.empty());
+  CHECK(!plan("write_file", {{"path", "x"}}).error.empty());
+  CHECK(!plan("write_file", {{"path", "x"}, {"content", string(800, 'a')}}).error.empty());
+  CHECK(!plan("run_command", {{"command", string(800, 'a')}}).error.empty());
+  CHECK(!plan("delete_file", {{"path", "~"}}).error.empty());
+  CHECK(!plan("delete_file", {{"path", "."}}).error.empty());
+  CHECK(!plan("delete_file", {{"path", "/"}}).error.empty());
+  CHECK(!plan("set_volume", {{"level", "101"}}).error.empty());
+  CHECK(!plan("set_brightness", {{"level", "up"}}).error.empty());
+
+  for (const char *c : {"sudo ls", "ls; su root", "/usr/bin/doas id", "pkexec id", "run0 id", "gksu x", "kdesu x",
+                        "s'u'do id", "echo $(sudo id)"})
+    CHECK(!plan("run_command", {{"command", c}}).error.empty());
+  CHECK(!plan("open_app", {{"app", "sudo"}}).error.empty());
+  CHECK(plan("run_command", {{"command", "echo summary"}}).error.empty());
+
+  Action bad = plan("nope", {});
+  CHECK(has(run_action(bad), "Error"));
+}
+
+static void test_files(const string &home) {
+  CHECK(has(run("create_folder", {{"path", "work"}}), "Created"));
+  CHECK(fs::is_directory(home + "/work"));
+  CHECK(has(run("write_file", {{"path", "work/a.txt"}, {"content", "one"}}), "Wrote"));
+  CHECK(get(home + "/work/a.txt") == "one");
+  Action a = plan("write_file", {{"path", "~/work/a.txt"}, {"content", "two"}});
+  CHECK(has(a.summary, "Overwrite"));
+  run_action(a);
+  CHECK(run("read_file", {{"path", "work/a.txt"}}) == "two");
+
+  CHECK(has(run("copy_file", {{"source", "work/a.txt"}, {"destination", "work/b.txt"}}), "Copied"));
+  CHECK(get(home + "/work/b.txt") == "two" && fs::exists(home + "/work/a.txt"));
+  CHECK(!plan("copy_file", {{"source", "work/a.txt"}, {"destination", "work/b.txt"}}).error.empty());
+  CHECK(!plan("move_file", {{"source", "work/a.txt"}, {"destination", "work/b.txt"}}).error.empty());
+
+  a = plan("move_file", {{"source", "work/b.txt"}, {"destination", "work/c.txt"}});
+  put(home + "/work/c.txt", "keep");
+  CHECK(has(run_action(a), "Error") && get(home + "/work/c.txt") == "keep");
+  fs::remove(home + "/work/c.txt");
+  CHECK(has(run_action(a), "Moved"));
+  CHECK(!fs::exists(home + "/work/b.txt") && fs::exists(home + "/work/c.txt"));
+
+  CHECK(run("list_files", {{"path", "work"}}) == "a.txt\nc.txt");
+  CHECK(!plan("delete_file", {{"path", "work"}}).error.empty());
+  run("delete_file", {{"path", "work/a.txt"}});
+  run("delete_file", {{"path", "work/c.txt"}});
+  run("delete_file", {{"path", "work"}});
+  CHECK(!fs::exists(home + "/work"));
+
+  put(home + "/bin.dat", string("ab\0cd", 5));
+  CHECK(has(run("read_file", {{"path", "bin.dat"}}), "binary"));
+  put(home + "/big.txt", string(5000, 'z'));
+  string big = run("read_file", {{"path", "big.txt"}});
+  CHECK(big.size() <= 2000 && has(big, "truncated"));
+}
+
+static void test_exec(const string &home) {
+  CHECK(run("run_command", {{"command", "pwd"}}) == home);
+  CHECK(has(run("run_command", {{"command", "echo oops >&2; exit 3"}}), "oops\n[exit code 3]"));
+  CHECK(has(run("run_command", {{"command", "grep NoNewPrivs /proc/self/status"}}), "1"));
+  CHECK(run("run_command", {{"command", "cat; echo eof"}}) == "eof");
+  CHECK(run("run_command", {{"command", "sleep 30 & echo bg"}}) == "bg");
+  CHECK(run("run_command", {{"command", "yes | head -c 100000"}}).size() <= 2000);
+
+  string bin = home + "/bin";
+  fs::create_directory(bin);
+  string old = getenv("PATH") ? getenv("PATH") : "";
+  setenv("PATH", bin.c_str(), 1);
+  CHECK(!plan("set_volume", {{"level", "50"}}).error.empty());
+  CHECK(!plan("set_brightness", {{"level", "50"}}).error.empty());
+
+  script(bin + "/amixer", "echo \"$@\"");
+  CHECK(has(plan("set_volume", {{"level", "mute"}}).summary, bin + "/amixer sset Master mute"));
+  script(bin + "/pactl", "echo \"$@\"");
+  CHECK(has(plan("set_volume", {{"level", "up"}}).summary, bin + "/pactl set-sink-volume @DEFAULT_SINK@ +5%"));
+  script(bin + "/wpctl", "echo \"$@\"");
+  CHECK(run("set_volume", {{"level", "40"}}) == "set-volume @DEFAULT_AUDIO_SINK@ 40%");
+  script(bin + "/brightnessctl", "echo \"$@\"");
+  CHECK(run("set_brightness", {{"level", "60"}}) == "set 60%");
+
+  script(bin + "/xdg-open", "echo \"$1\" > opened");
+  Action a = plan("open_file", {{"path", "big.txt"}});
+  CHECK(a.detach && has(a.summary, bin + "/xdg-open " + home + "/big.txt"));
+  CHECK(has(run_action(a), "Launched"));
+  for (int i = 0; i < 200 && get(home + "/opened").empty(); i++) usleep(10000);
+  CHECK(get(home + "/opened") == home + "/big.txt\n");
+
+  script(bin + "/zzfakeapp", "echo \"$@\" > launched");
+  a = plan("open_app", {{"app", "zzfakeapp"}});
+  CHECK(a.error.empty() && a.detach && a.argv == std::vector<string>({bin + "/zzfakeapp"}));
+
+  string apps = home + "/.local/share/applications";
+  fs::create_directories(apps);
+  put(apps + "/zz.fake.desktop",
+      "[Desktop Entry]\nType=Application\nName=Zz Fake Editor\nExec=zzfakeapp --title \"My App\" %U\n"
+      "[Desktop Action new]\nName=Other\nExec=zzfakeapp --wrong\n");
+  put(apps + "/zz2.desktop", "[Desktop Entry]\nName=Zz Fake Editor Plus\nExec=zzfakeapp --plus\n");
+  put(apps + "/zz3.desktop", "[Desktop Entry]\nName=Zz Root Thing\nExec=pkexec zzfakeapp\n");
+  script(bin + "/pkexec", "true");
+  a = plan("open_app", {{"app", "zz fake editor"}});
+  CHECK(a.argv == std::vector<string>({bin + "/zzfakeapp", "--title", "My App"}));
+  CHECK(plan("open_app", {{"app", "ZZ.FAKE"}}).argv == a.argv);
+  CHECK(plan("open_app", {{"app", "zz fake"}}).argv == a.argv);
+  CHECK(plan("open_app", {{"app", "editor plus"}}).argv.back() == "--plus");
+  CHECK(!plan("open_app", {{"app", "zz root thing"}}).error.empty());
+  CHECK(has(run_action(a), "Launched"));
+  for (int i = 0; i < 200 && get(home + "/launched").empty(); i++) usleep(10000);
+  CHECK(get(home + "/launched") == "--title My App\n");
+  setenv("PATH", old.c_str(), 1);
+}
+
+int main() {
+  char tmpl[] = "/tmp/test_tools_home_XXXXXX";
+  if (!mkdtemp(tmpl)) return 1;
+  string home = fs::canonical(tmpl).string();
+  setenv("HOME", home.c_str(), 1);
+  test_prompts();
+  test_parse();
+  test_visible();
+  test_plan(home);
+  test_files(home);
+  test_exec(home);
+  fs::remove_all(home);
+  if (failures) {
+    std::fprintf(stderr, "%d failure(s)\n", failures);
+    return 1;
+  }
+  std::puts("all tests passed");
+  return 0;
+}

@@ -1,0 +1,43 @@
+#pragma once
+#include "tools.h"
+
+#include <ctime>
+#include <string>
+#include <vector>
+
+struct Task {
+  int id = 0;
+  int every = 0;    // interval in seconds, or 0 for a daily time
+  int at = -1;      // minutes after midnight for daily tasks
+  bool paused = false;
+  time_t next = 0;
+  std::string prompt;
+  std::vector<std::string> approved;  // action keys allowed to run unattended
+};
+
+struct Queued {
+  int task = 0;
+  ToolCall call;
+};
+
+struct Tasks {
+  std::string dir;
+  std::vector<Task> list;
+  std::vector<Queued> queue;
+
+  void load(const std::string &data_dir);
+  void save();
+  Task *find(int id);
+  // spec is "every 30m <prompt>" or "at 09:00 <prompt>". Returns the new id or 0 with error.
+  int add(const std::string &spec, time_t now, std::string &error);
+  Task *due(time_t now);
+  void advance(Task &t, time_t now);
+  void remove(int id);
+  void enqueue(int id, const ToolCall &call);
+  void log(int id, const std::string &text);
+  std::string results(int id, int count);
+};
+
+std::string describe(const Task &t);
+std::string action_key(const Action &a);
+bool is_approved(const Task &t, const Action &a);

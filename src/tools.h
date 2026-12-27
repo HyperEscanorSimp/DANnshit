@@ -1,0 +1,29 @@
+#pragma once
+#include <map>
+#include <string>
+#include <vector>
+
+struct ToolCall {
+  std::string name;
+  std::map<std::string, std::string> args;
+};
+
+struct Action {
+  std::string tool;
+  std::string summary;            // exactly what will happen, shown for confirmation
+  std::vector<std::string> argv;  // program to run, empty for built-in file operations
+  std::string a, b;               // resolved operands
+  bool detach = false;            // launch and leave running
+  std::string error;              // non-empty if the call cannot be run
+};
+
+// Tool definitions as an OpenAI-style JSON array.
+std::string tools_json();
+// Wraps the system prompt with the tool definitions for templates without tool support.
+std::string with_tools(const std::string &system);
+// Extracts the first tool call from raw model output.
+bool parse_tool_call(const std::string &raw, ToolCall &out);
+// Removes reasoning and tool-call markup for display.
+std::string visible_text(const std::string &raw, bool streaming);
+Action plan_action(const ToolCall &call);
+std::string run_action(const Action &act);

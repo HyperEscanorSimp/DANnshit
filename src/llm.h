@@ -1,0 +1,63 @@
+#pragma once
+#include "chat.h"
+#include "store.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+enum class LlmState { Empty, Loading, Ready, Busy };
+
+struct LlmEvent {
+  enum Kind { Loaded, Failed, Piece, Done } kind;
+  std::string text;
+};
+
+class Llm {
+ public:
+  explicit Llm(const Config &cfg);
+  ~Llm();
+  void load(const std::string &path, const std::string &format = "auto");
+  void unload_model();
+  void generate(const std::string &system, const std::vector<Message> &history, bool tools = false);
+  // Prefills the shared prompt prefix in the background so the first reply starts sooner.
+  void warm(const std::string &system, bool tools);
+  void stop() { cancel_ = true; }
+  LlmState state() const { return state_; }
+  std::vector<LlmEvent> poll();
+
+ private:
+  void run();
+  void do_load(const std::string &path, const std::string &format);
+  void do_generate(const std::string &system, const std::vector<Message> &history, bool tools);
+  void do_warm(const std::string &system, bool tools);
+  void unload();
+  void emit(LlmEvent::Kind k, std::string t = "");
+  bool decode(const int32_t *toks, int n, int pos);
+
+  Config cfg_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::vector<LlmEvent> events_;
+  std::string pending_load_, pending_format_, pending_system_;
+  std::vector<Message> pending_history_;
+  bool has_warm_ = false, has_gen_ = false, quit_ = false, pending_tools_ = false, pending_unload_ = false;
+  std::atomic<bool> cancel_{false};
+  std::atomic<LlmState> state_{LlmState::Empty};
+  std::thread thread_;
+
+  struct llama_model *model_ = nullptr;
+  struct llama_context *ctx_ = nullptr;
+  struct llama_sampler *smpl_ = nullptr;
+  struct llama_batch_ext *batch_ = nullptr;
+  std::unique_ptr<ChatTemplate> chat_;
+  std::vector<int32_t> cached_;
+  // Hybrid models cannot drop part of their cache, so keep a checkpoint of the last prompt.
+  bool hybrid_ = false;
+  std::vector<int32_t> snap_toks_;
+  std::vector<uint8_t> snap_;
+};

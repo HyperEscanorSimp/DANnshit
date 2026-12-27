@@ -1,0 +1,1862 @@
+#include "llm.h"
+#include "models.h"
+#include "store.h"
+#include "tasks.h"
+#include "tools.h"
+
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#include <algorithm>
+#include <chrono>
+#include <clocale>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <poll.h>
+#include <thread>
+#include <unordered_map>
+#include <unistd.h>
+
+// ---------- UTF-8 ----------
+
+static uint32_t next_cp(const std::string &s, size_t &i) {
+  unsigned char c = s[i++];
+  if (c < 0x80) return c;
+  int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+  if (!n) return '?';
+  uint32_t cp = c & (0x3F >> n);
+  for (int k = 0; k < n; k++) {
+    if (i >= s.size() || ((unsigned char)s[i] & 0xC0) != 0x80) return '?';
+    cp = (cp << 6) | ((unsigned char)s[i++] & 0x3F);
+  }
+  return cp;
+}
+
+static size_t prev_cp(const std::string &s, size_t i) {
+  if (!i) return 0;
+  i--;
+  while (i && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+  return i;
+}
+
+static size_t fwd_cp(const std::string &s, size_t i) {
+  if (i >= s.size()) return s.size();
+  i++;
+  while (i < s.size() && ((unsigned char)s[i] & 0xC0) == 0x80) i++;
+  return i;
+}
+
+// ---------- Face ----------
+
+struct Glyph {
+  int w = 0, h = 0, left = 0, top = 0;
+  std::vector<uint8_t> a;
+};
+
+struct Face {
+  FT_Face face = nullptr;
+  int adv = 10, asc = 14, height = 18;
+  std::unordered_map<uint32_t, Glyph> cache;
+
+  bool open(FT_Library lib, const std::string &path, int px) {
+    if (FT_New_Face(lib, path.c_str(), 0, &face)) return false;
+    FT_Set_Pixel_Sizes(face, 0, px);
+    asc = face->size->metrics.ascender >> 6;
+    height = face->size->metrics.height >> 6;
+    FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
+    adv = std::max(1, (int)(face->glyph->advance.x >> 6));
+    return true;
+  }
+  bool has(uint32_t cp) { return FT_Get_Char_Index(face, cp) != 0; }
+  const Glyph &get(uint32_t cp) {
+    auto it = cache.find(cp);
+    if (it != cache.end()) return it->second;
+    Glyph g;
+    if (!FT_Load_Char(face, cp, FT_LOAD_RENDER)) {
+      FT_GlyphSlot s = face->glyph;
+      g.w = s->bitmap.width;
+      g.h = s->bitmap.rows;
+      g.left = s->bitmap_left;
+      g.top = s->bitmap_top;
+      g.a.resize(g.w * g.h);
+      if (g.w)
+        for (int y = 0; y < g.h; y++) std::memcpy(&g.a[y * g.w], s->bitmap.buffer + y * s->bitmap.pitch, g.w);
+    }
+    return cache.emplace(cp, std::move(g)).first->second;
+  }
+};
+
+static std::string find_font() {
+  if (const char *f = std::getenv("MATRIXCHAT_FONT"))
+    if (file_exists(f)) return f;
+  if (FILE *p = popen("fc-match -f '%{file}' 'monospace:bold' 2>/dev/null", "r")) {
+    char buf[1024] = {0};
+    size_t n = fread(buf, 1, sizeof buf - 1, p);
+    pclose(p);
+    std::string s(buf, n);
+    if (file_exists(s)) return s;
+  }
+  for (const char *f : {"/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"})
+    if (file_exists(f)) return f;
+  return "";
+}
+
+// ---------- Framebuffer ----------
+
+struct Canvas {
+  int w = 0, h = 0;
+  uint32_t *px = nullptr;
+
+  void rect(int x, int y, int rw, int rh, uint32_t c) {
+    int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(w, x + rw), y1 = std::min(h, y + rh);
+    for (int j = y0; j < y1; j++) std::fill(px + j * w + x0, px + j * w + std::max(x0, x1), c);
+  }
+  // Scales a colour by k/256, two channels at a time.
+  static inline uint32_t scale(uint32_t c, uint32_t k) {
+    return ((((c & 0xFF00FF) * k) >> 8) & 0xFF00FF) | ((((c & 0x00FF00) * k) >> 8) & 0x00FF00);
+  }
+  static inline uint32_t mix(uint32_t d, uint32_t s, int a) {
+    uint32_t k = a + (a >> 7), n = 256 - k;
+    uint32_t rb = (((s & 0xFF00FF) * k + (d & 0xFF00FF) * n) >> 8) & 0xFF00FF;
+    uint32_t g = (((s & 0x00FF00) * k + (d & 0x00FF00) * n) >> 8) & 0x00FF00;
+    return rb | g;
+  }
+  void glyph(Face &f, uint32_t cp, int x, int base, uint32_t c, int alpha = 255) {
+    const Glyph &g = f.get(cp);
+    int gx = x + g.left, gy = base - g.top;
+    int i0 = std::max(0, -gx), i1 = std::min(g.w, w - gx);
+    int j0 = std::max(0, -gy), j1 = std::min(g.h, h - gy);
+    for (int j = j0; j < j1; j++) {
+      const uint8_t *src = g.a.data() + j * g.w;
+      uint32_t *dst = px + (gy + j) * w;
+      for (int i = i0; i < i1; i++) {
+        int a = src[i];
+        if (!a) continue;
+        if (alpha < 255) a = (a * (alpha + 1)) >> 8;
+        uint32_t &d = dst[gx + i];
+        d = d ? mix(d, c, a) : scale(c, a + (a >> 7));
+      }
+    }
+  }
+  int text(Face &f, const std::string &s, int x, int base, uint32_t c, int maxx = 1 << 30) {
+    for (size_t i = 0; i < s.size();) {
+      uint32_t cp = next_cp(s, i);
+      if (x + f.adv > maxx) break;
+      glyph(f, cp, x, base, c);
+      x += f.adv;
+    }
+    return x;
+  }
+};
+
+static const uint32_t kGreen = 0x30FF60, kUser = 0xA8F0C0, kNotice = 0xC8D860, kDim = 0x1C8A3A;
+
+// ---------- Crawl layout ----------
+
+struct Line {
+  std::vector<uint32_t> cps;
+  std::vector<uint32_t> ends;  // byte offset in the message after each glyph
+  int msg = -1;
+};
+
+static void wrap(const Message &m, int idx, int cols, bool live, std::vector<Line> &out) {
+  if (m.view.empty() && !live) return;
+  std::string prefix = m.role == Role::User ? "> " : m.role == Role::Notice ? "# " : m.role == Role::Tool ? "$ " : "";
+  Line cur;
+  cur.msg = idx;
+  for (char c : prefix) {
+    cur.cps.push_back(c);
+    cur.ends.push_back(0);
+  }
+  auto flush = [&] {
+    out.push_back(std::move(cur));
+    cur = Line();
+    cur.msg = idx;
+  };
+  const std::string &s = m.view;
+  for (size_t i = 0; i < s.size();) {
+    uint32_t cp = next_cp(s, i);
+    if (cp == '\r' || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x1F000 && cp <= 0x1FAFF)) continue;
+    if (cp == '\n') {
+      flush();
+      continue;
+    }
+    if (cp == '\t') cp = ' ';
+    if ((int)cur.cps.size() >= cols) {
+      if (cp == ' ') {
+        flush();
+        continue;
+      }
+      int sp = -1;
+      for (int k = (int)cur.cps.size() - 1; k > cols / 3; k--)
+        if (cur.cps[k] == ' ') {
+          sp = k;
+          break;
+        }
+      if (sp < 0) {
+        flush();
+      } else {
+        Line rest;
+        rest.msg = idx;
+        rest.cps.assign(cur.cps.begin() + sp + 1, cur.cps.end());
+        rest.ends.assign(cur.ends.begin() + sp + 1, cur.ends.end());
+        cur.cps.resize(sp);
+        cur.ends.resize(sp);
+        flush();
+        cur = std::move(rest);
+      }
+    }
+    cur.cps.push_back(cp);
+    cur.ends.push_back((uint32_t)i);
+  }
+  if (!cur.cps.empty() || m.role == Role::Assistant) flush();
+  out.push_back(Line());
+}
+
+// ---------- App ----------
+
+struct Drop {
+  float y, speed;
+  int len;
+};
+
+struct App {
+  Store store;
+  Llm *llm = nullptr;
+  std::vector<Message> msgs;
+  std::vector<Line> lines;
+  bool dirty = true;
+  int active = -1;  // index of the reply being streamed
+  std::string model_path, model_desc, prev_model;
+  bool save_model = false;
+  Download dl;
+  std::thread picker;
+  std::atomic<bool> picker_done{false};
+  bool picking = false;
+  std::string picked;
+  std::string delete_target;  // set while confirming a model deletion
+  std::string format_used;
+  std::thread lister;
+  std::atomic<bool> lister_done{false};
+  bool listing = false;
+  std::string repo, repo_err;
+  std::vector<RepoFile> repo_files;
+
+  // Pending PC action awaiting the user's confirmation.
+  bool confirming = false;
+  Action pending;
+  float confirm_at = 0;
+  int tool_steps = 0;
+  std::thread worker;
+  std::atomic<bool> worker_done{false};
+  bool working = false;
+  std::string worker_result;
+  int yes_x = 0, no_x = 0, btn_y = 0, btn_w = 0, btn_h = 0;
+  int panel_off = 0, panel_max = 0;
+
+  bool stopped = false;
+
+  // Recurring tasks share the model with the chat and run one at a time while idle.
+  Tasks tasks;
+  int task_id = 0;  // task currently running
+  bool task_gen = false, task_abort = false;
+  std::vector<Message> task_msgs;
+  std::string task_log;
+  int task_steps = 0;
+  time_t task_check = 0;
+  std::string deferred;  // user message waiting for a task to stop
+  int review_task = 0;   // task whose queued action is being confirmed
+  ToolCall review_call;
+  int always_x = -1000, always_y = 0, reviewed = 0;
+  bool task_acted = false, review_after = false, task_queued = false;
+
+  // Background notices leave the user's scroll position alone.
+  void quiet_notice(const std::string &t) {
+    bool f = follow;
+    notice(t);
+    follow = f;
+  }
+
+  void abort_task() {
+    task_abort = true;
+    if (task_gen) llm->stop();
+  }
+
+  void start_task(Task &t) {
+    task_id = t.id;
+    task_abort = task_acted = false;
+    task_steps = 0;
+    task_log.clear();
+    task_msgs = {{Role::User, t.prompt, 0, ""}};
+    tasks.advance(t, time(nullptr));
+    tasks.save();
+    task_reply();
+  }
+
+  void task_reply() {
+    llm->generate(system_prompt(), task_msgs, store.cfg.tools);
+    task_msgs.push_back({Role::Assistant, "", 0, ""});
+    task_gen = true;
+  }
+
+  void end_task() {
+    int id = task_id;
+    task_id = 0;
+    if (tasks.find(id)) {
+      if (task_abort) {
+        if (!deferred.empty() && !task_acted) {
+          tasks.find(id)->next = time(nullptr) + 30;
+          tasks.save();
+        } else {
+          tasks.log(id, trim(task_log + "\n(stopped)"));
+        }
+      } else {
+        tasks.log(id, task_log.empty() ? "(no output)" : trim(task_log));
+        if (!task_queued) quiet_notice("Task " + std::to_string(id) + " finished. /task results " + std::to_string(id) + " shows it.");
+      }
+    }
+    if (review_after) {
+      review_after = false;
+      if (deferred.empty()) review_next();
+    }
+    if (!deferred.empty()) {
+      std::string d;
+      d.swap(deferred);
+      std::string keep = input;
+      size_t kc = cursor;
+      input = d;
+      cursor = d.size();
+      submit();
+      if (input.empty()) input = keep, cursor = kc;
+    }
+  }
+
+  void task_done(const std::string &err) {
+    task_gen = false;
+    std::string &raw = task_msgs.back().text;
+    raw = trim(raw);
+    std::string shown_text = trim(visible_text(raw, false));
+    if (!shown_text.empty()) task_log += shown_text + "\n";
+    if (!err.empty()) task_log += err + "\n";
+    Task *t = tasks.find(task_id);
+    ToolCall call;
+    if (task_abort || !t || !err.empty() || !store.cfg.tools || !parse_tool_call(raw, call)) return end_task();
+    if (++task_steps > 5) {
+      task_log += "Stopped after 5 actions.\n";
+      return end_task();
+    }
+    Action act = plan_action(call);
+    if (!act.error.empty()) {
+      task_result("Error: " + act.error);
+      return;
+    }
+    if (!is_approved(*t, act)) {
+      tasks.enqueue(task_id, call);
+      task_log += "Waiting for your approval: " + act.summary + "\n";
+      int id = task_id;
+      task_queued = true;
+      end_task();
+      task_queued = false;
+      if (!confirming) quiet_notice("Task " + std::to_string(id) + " needs your approval for an action. Type /task review.");
+      return;
+    }
+    task_log += "Ran approved action: " + act.summary + "\n";
+    task_acted = true;
+    pending = act;
+    run_pending();
+  }
+
+  void task_result(const std::string &r) {
+    std::string res = r.empty() ? "Done." : r;
+    task_log += res + "\n";
+    task_msgs.push_back({Role::Tool, res, 0, ""});
+    if (task_abort || !tasks.find(task_id)) end_task();
+    else task_reply();
+  }
+
+  void run_pending() {
+    working = true;
+    worker_done = false;
+    Action act = pending;
+    worker = std::thread([this, act] {
+      worker_result = run_action(act);
+      worker_done = true;
+    });
+  }
+
+  void review_next() {
+    if (!store.cfg.tools) return notice("PC actions are off. Turn them on with /tools on to review task actions.");
+    while (!tasks.queue.empty()) {
+      Queued q = tasks.queue.front();
+      Action act = plan_action(q.call);
+      if (!tasks.find(q.task) || !act.error.empty()) {
+        tasks.queue.erase(tasks.queue.begin());
+        tasks.save();
+        if (!act.error.empty()) notice("Dropped a queued action: " + act.error);
+        continue;
+      }
+      review_task = q.task;
+      review_call = q.call;
+      pending = act;
+      confirming = true;
+      panel_off = 0;
+      confirm_at = time_s;
+      return;
+    }
+    notice("No task actions are waiting for approval.");
+  }
+
+  bool busy() const { return active >= 0 || confirming || working; }
+
+  void start_reply() {
+    stopped = false;
+    llm->generate(system_prompt(), msgs, store.cfg.tools);
+    msgs.push_back({Role::Assistant, "", 0, ""});
+    active = (int)msgs.size() - 1;
+    dirty = true;
+    follow = true;
+  }
+
+  void stop_reply() {
+    if (active < 0) return;
+    stopped = true;
+    llm->stop();
+  }
+
+  void handle_tool_call(const std::string &raw) {
+    ToolCall call;
+    if (!store.cfg.tools || !parse_tool_call(raw, call)) return;
+    if (tool_steps >= 5) {
+      notice("Stopped after 5 actions in a row.");
+      return;
+    }
+    tool_steps++;
+    pending = plan_action(call);
+    if (!pending.error.empty()) {
+      finish_action("Error: " + pending.error, true);
+      return;
+    }
+    confirming = true;
+    panel_off = 0;
+    confirm_at = time_s;
+  }
+
+  void decide(bool yes, bool always = false) {
+    if (!confirming) return;
+    if (yes && time_s - confirm_at < 0.4f) return;  // ignore keys already being pressed
+    confirming = false;
+    if (review_task) {
+      int id = review_task;
+      review_task = 0;
+      for (size_t i = 0; i < tasks.queue.size(); i++)
+        if (tasks.queue[i].task == id && tasks.queue[i].call.name == review_call.name &&
+            tasks.queue[i].call.args == review_call.args) {
+          tasks.queue.erase(tasks.queue.begin() + i);
+          break;
+        }
+      Task *t = tasks.find(id);
+      if (t && yes && always && !is_approved(*t, pending)) t->approved.push_back(action_key(pending));
+      tasks.save();
+      if (!t) return;
+      if (!yes) {
+        tasks.log(id, "Declined: " + pending.summary);
+        notice("Declined the action for task " + std::to_string(id) + ".");
+        return;
+      }
+      if (always) notice("Task " + std::to_string(id) + " may now run this exact action on its own.");
+      reviewed = id;
+      run_pending();
+      return;
+    }
+    if (!delete_target.empty()) {
+      std::string target;
+      target.swap(delete_target);
+      if (yes) delete_model(target);
+      else notice("Kept " + base_name(target) + ".");
+      return;
+    }
+    if (!yes) {
+      finish_action("The user declined this action: " + pending.summary, false);
+      return;
+    }
+    run_pending();
+  }
+
+  void finish_action(const std::string &result, bool proceed) {
+    Message m{Role::Tool, result.empty() ? "Done." : result, 0, ""};
+    refresh_view(m, false);
+    m.shown = m.view.size();
+    store.append_history(m);
+    msgs.push_back(std::move(m));
+    dirty = true;
+    follow = true;
+    if (proceed) start_reply();
+  }
+
+  static void refresh_view(Message &m, bool streaming) {
+    if (m.role == Role::Assistant) {
+      m.view = visible_text(m.text, streaming);
+      for (size_t k; (k = m.view.find("**")) != std::string::npos;) m.view.erase(k, 2);
+    }
+    else if (m.role == Role::Tool) m.view = m.text.size() > 600 ? m.text.substr(0, 600) + "..." : m.text;
+    else m.view = m.text;
+    m.shown = std::min(m.shown, m.view.size());
+  }
+
+  Display *dpy = nullptr;
+  Window win = 0;
+  GC gc = nullptr;
+  XImage *img = nullptr;
+  XIC xic = nullptr;
+  Atom wm_delete = 0, clipboard = 0, utf8 = 0, paste_prop = 0;
+  Canvas cv;
+  Face big, small;
+  int W = 1100, H = 800;
+
+  std::string input;
+  size_t cursor = 0;
+  bool running = true;
+
+  int cols = 52, lh = 30, plane_w = 0, view_h = 0;
+  std::vector<float> row_scale, row_off;
+  std::vector<uint8_t> plane;
+  int plane_base = 0;
+  bool plane_dirty = true, plane_caret = false;
+  float scroll = 0;
+  bool follow = true;
+  float reveal_acc = 0;
+  float time_s = 0;
+  std::vector<Drop> drops;
+  std::vector<uint32_t> rain_chars;
+
+  // Crawl rendering state.
+  struct Row {
+    int x0, x1;        // screen span of the plane on this row
+    int fade;          // text opacity 0..256
+    int keep;          // rain brightness behind the plane 0..256
+  };
+  struct Span {
+    int x0, x1;
+    int32_t fx, step;  // 16.16 plane x at x0 and per screen pixel
+  };
+  std::vector<Row> rows;
+  float depth = 1, vscale = 1;
+  std::vector<int> ink_l, ink_r;  // occupied plane columns per plane row
+  std::vector<uint8_t> scan;
+  std::unordered_map<uint32_t, Glyph> glow_cache;
+  std::vector<uint8_t> crawl;     // cached projection opacity
+  std::vector<uint32_t> crawl_col;
+  std::vector<int> crawl_l, crawl_r;
+  float crawl_scroll = -1;
+  bool crawl_dirty = true;
+  float scroll_v = 0;
+  std::vector<const Glyph *> rain_glyphs;
+  uint32_t rain_lut[32][256];
+  uint32_t head_lut[256];
+  float active_until = 0;
+
+  void notice(const std::string &t) {
+    msgs.push_back({Role::Notice, t, t.size(), t});
+    dirty = true;
+    follow = true;
+  }
+
+  void relayout() {
+    lines.clear();
+    for (size_t i = 0; i < msgs.size(); i++) wrap(msgs[i], (int)i, cols, (int)i == active, lines);
+    dirty = false;
+    plane_dirty = true;
+  }
+
+  // Plane y just below the last revealed line.
+  float content_end() {
+    for (int i = (int)lines.size() - 1; i >= 0; i--) {
+      const Line &l = lines[i];
+      if (l.msg < 0) continue;
+      const Message &m = msgs[l.msg];
+      if (m.shown >= m.view.size()) return (float)(i + 1) * lh;
+      if (!l.ends.empty() && l.ends[0] <= m.shown) return (float)(i + 1) * lh;
+    }
+    return 0;
+  }
+
+  float bottom_target() { return content_end() + lh * 1.8f; }
+
+  // Like bottom_target(), but advances continuously while a line is being typed.
+  float crawl_target() {
+    float target = bottom_target();
+    int tip = (int)(content_end() / lh) - 1;
+    if (tip < 0) return target;
+    const Line &l = lines[tip];
+    const Message &m = msgs[l.msg];
+    if (m.role != Role::Assistant || (m.shown >= m.view.size() && l.msg != active)) return target;
+    size_t k = 0;
+    while (k < l.ends.size() && l.ends[k] <= m.shown) k++;
+    float p = std::min(1.0f, (float)k / cols);
+    return std::max(target - lh * 0.5f * (1.0f - p), std::min(scroll, target));
+  }
+
+  void resize(int w, int h) {
+    W = std::max(w, 320);
+    H = std::max(h, 240);
+    if (img) XDestroyImage(img);
+    int scr = DefaultScreen(dpy);
+    char *data = (char *)std::calloc((size_t)W * H, 4);
+    img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr), ZPixmap, 0, data, W, H, 32, 0);
+    cv.w = W;
+    cv.h = H;
+    cv.px = (uint32_t *)data;
+
+    view_h = H - 92;
+    int new_cols = std::clamp((int)(W * 0.80f) / big.adv, 20, 56);
+    if (new_cols != cols) {
+      cols = new_cols;
+      dirty = true;
+    }
+    plane_w = cols * big.adv + 8;
+    lh = (int)(big.height * 1.3f);
+
+    // Perspective: the plane recedes toward a horizon above the window.
+    // The top row keeps about 47% of the near scale so far text stays legible.
+    row_scale.assign(view_h, 1);
+    row_off.assign(view_h, 0);
+    rows.assign(view_h, Row{});
+    depth = 1.9f * view_h;
+    vscale = 0.92f;
+    for (int y = view_h - 1; y >= 0; y--) {
+      float s = 1.0f - (view_h - 1 - y) / depth;
+      row_scale[y] = s;
+      row_off[y] = -std::log(s) * depth / vscale;
+      float t = (float)y / view_h;
+      float f = std::clamp(t / 0.2f, 0.0f, 1.0f);
+      f = f * f * (3 - 2 * f);
+      Row &r = rows[y];
+      Span sp = row_span(s);
+      r.x0 = sp.x0;
+      r.x1 = sp.x1;
+      r.fade = (int)(256 * f * (0.78f + 0.22f * t));
+      r.keep = 256 - (int)(205 * f);
+    }
+    size_t ph = (size_t)row_off[0] + lh * 4 + 8;
+    plane.assign((size_t)plane_w * ph, 0);
+    ink_l.assign(ph, plane_w);
+    ink_r.assign(ph, 0);
+    scan.assign(plane_w + 1, 0);
+    crawl.assign((size_t)W * view_h, 0);
+    crawl_col.assign(view_h, 0);
+    crawl_l.assign(view_h, 0);
+    crawl_r.assign(view_h, 0);
+    plane_dirty = crawl_dirty = true;
+
+    if (rain_glyphs.empty()) {
+      for (uint32_t c : rain_chars) rain_glyphs.push_back(&small.get(c));
+      for (int a = 0; a < 256; a++) {
+        head_lut[a] = Canvas::scale(0x80FFA0, (a * 120 + 128) >> 8);
+        for (int l = 0; l < 32; l++) rain_lut[l][a] = Canvas::scale(0x00C040, (a * l * 72 / 31 + 128) >> 8);
+      }
+    }
+    int ncols = W / small.adv + 1;
+    drops.resize(ncols);
+    for (auto &d : drops)
+      if (d.len == 0) reset_drop(d, true);
+  }
+
+  // Screen span and fixed-point mapping of the plane at scale s.
+  Span row_span(float s) {
+    Span r;
+    float left = (W - plane_w * s) / 2.0f;
+    r.x0 = std::max(0, (int)std::ceil(left));
+    r.x1 = std::min(W, (int)(left + (plane_w - 1) * s));
+    r.step = (int32_t)(65536.0f / s);
+    r.fx = (int32_t)((r.x0 - left) / s * 65536.0f);
+    r.x1 = std::min(r.x1, r.x0 + (((plane_w - 1) << 16) - r.fx + r.step - 1) / r.step);
+    return r;
+  }
+
+  void reset_drop(Drop &d, bool anywhere) {
+    d.len = 6 + rand() % 18;
+    d.speed = 3 + (rand() % 100) / 12.0f;
+    d.y = anywhere ? (float)(rand() % (H / small.height + 40) - 20) : -(float)(rand() % 60);
+  }
+
+  void scroll_by(float dy) {
+    if (dirty) relayout();
+    float top = std::min(bottom_target(), (float)lh * 6);
+    scroll = std::clamp(scroll + dy, top, bottom_target());
+    follow = scroll >= bottom_target() - 1;
+  }
+
+  void update(float dt) {
+    time_s += dt;
+    for (auto &e : llm->poll()) {
+      switch (e.kind) {
+        case LlmEvent::Loaded:
+          model_desc = base_name(model_path);
+          format_used = e.text;
+          if (save_model) {
+            store.cfg.model = model_path;
+            store.save_config();
+            save_model = false;
+            notice("Now using " + model_desc + ".");
+          }
+          if (format_used != "model")
+            notice("Using the " + format_used + " prompt format. Change it with /template <name>.");
+          prev_model.clear();
+          llm->warm(system_prompt(), store.cfg.tools);
+          break;
+        case LlmEvent::Failed:
+          model_desc.clear();
+          save_model = false;
+          notice(e.text);
+          model_path.clear();
+          if (!prev_model.empty() && file_exists(prev_model)) {
+            std::string back;
+            back.swap(prev_model);
+            use_model(back);
+          } else {
+            prompt_for_model();
+          }
+          break;
+        case LlmEvent::Piece:
+          if (task_gen) {
+            task_msgs.back().text += e.text;
+          } else if (active >= 0) {
+            Message &m = msgs[active];
+            if (m.text.empty()) {
+              size_t k = e.text.find_first_not_of(" \n");
+              e.text = k == std::string::npos ? "" : e.text.substr(k);
+            }
+            m.text += e.text;
+            refresh_view(m, true);
+            dirty = true;
+          }
+          break;
+        case LlmEvent::Done:
+          if (task_gen) {
+            task_done(e.text);
+          } else if (active >= 0) {
+            Message &m = msgs[active];
+            m.text = trim(m.text);
+            refresh_view(m, false);
+            std::string raw = m.text;
+            if (m.text.empty()) {
+              msgs.erase(msgs.begin() + active);
+            } else {
+              store.append_history(m);
+            }
+            active = -1;
+            dirty = true;
+            if (!e.text.empty()) notice(e.text);
+            else if (!stopped) handle_tool_call(raw);
+          }
+          break;
+      }
+    }
+
+    if (dl.active() && dl.finished() && !busy() && !task_id && llm->state() != LlmState::Loading) {
+      std::string err, path = dl.finish(err);
+      if (path.empty()) notice(err);
+      else {
+        notice("Downloaded " + base_name(path) + ".");
+        switch_model(path);
+      }
+    }
+    if (listing && lister_done) {
+      lister.join();
+      listing = false;
+      if (!repo_err.empty()) notice(repo_err);
+      else {
+        std::string o = repo + ":";
+        for (size_t i = 0; i < repo_files.size(); i++)
+          o += "\n" + std::to_string(i + 1) + ". " + repo_files[i].path + "  " + human_size((double)repo_files[i].size);
+        notice(o + "\nType /hf <n> to download and load one.");
+      }
+    }
+    if (picking && picker_done && !busy() && !task_id) {
+      picker.join();
+      picking = false;
+      if (!picked.empty()) switch_model(picked);
+    }
+
+    if (working && worker_done) {
+      worker.join();
+      working = false;
+      if (task_id) {
+        task_result(worker_result);
+      } else if (reviewed) {
+        std::string r = worker_result.empty() ? "Done." : worker_result;
+        if (tasks.find(reviewed)) tasks.log(reviewed, "Ran: " + pending.summary + "\n" + r);
+        reviewed = 0;
+        notice(r);
+      } else {
+        finish_action(worker_result, true);
+      }
+    }
+
+    time_t now = time(nullptr);
+    if (now != task_check) {
+      task_check = now;
+      if (!task_id && !busy() && llm->state() == LlmState::Ready)
+        if (Task *t = tasks.due(now)) start_task(*t);
+    }
+
+    // Reveal replies left to right.
+    for (size_t i = 0; i < msgs.size(); i++) {
+      Message &m = msgs[i];
+      if (m.shown >= m.view.size()) continue;
+      size_t backlog = m.view.size() - m.shown;
+      reveal_acc += dt * std::max(38.0f, backlog * 1.6f);
+      while (reveal_acc >= 1 && m.shown < m.view.size()) {
+        size_t nx = fwd_cp(m.view, m.shown);
+        if ((int)i == active && nx == m.view.size() && (unsigned char)m.view[m.shown] >= 0xC0) {
+          unsigned char c = m.view[m.shown];
+          size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+          if (nx - m.shown < need) break;
+        }
+        m.shown = nx;
+        reveal_acc -= 1;
+        plane_dirty = true;
+      }
+      break;
+    }
+    reveal_acc = std::min(reveal_acc, 1.0f);
+
+    if (dirty) relayout();
+    if (follow) {
+      float target = crawl_target();
+      float d = target - scroll;
+      if (d > 0) {
+        // Crawl upward at a steady pace, speeding up only when far behind.
+        // Velocity is eased so the motion starts and settles smoothly.
+        float want = std::max(lh * 1.5f, (d - lh * 0.4f) * 5.0f);
+        want = std::min(want, d * 6.0f + lh * 0.25f);
+        scroll_v += (want - scroll_v) * std::min(1.0f, dt * 8.0f);
+        scroll += std::min(d, scroll_v * dt);
+        scroll = std::max(scroll, target - lh * 0.9f);
+        if (target - scroll < 0.05f) scroll = target;
+      } else {
+        scroll = target;
+      }
+      if (scroll == target) scroll_v = 0;
+    } else {
+      scroll_v = 0;
+    }
+    for (auto &d : drops) {
+      d.y += d.speed * dt;
+      if ((d.y - d.len) * small.height > view_h) reset_drop(d, false);
+    }
+  }
+
+  void draw_rain() {
+    size_t n = rain_glyphs.size();
+    for (size_t c = 0; c < drops.size(); c++) {
+      const Drop &d = drops[c];
+      int head = (int)d.y;
+      int x = (int)c * small.adv;
+      for (int k = 0; k < d.len; k++) {
+        int r = head - k;
+        int base = r * small.height;
+        if (base < 0) break;
+        if (base > view_h) continue;
+        uint32_t hsh = (uint32_t)(c * 7919 + r * 104729 + (int)(time_s * 2 + c) * (k == 0 ? 31 : 0));
+        const Glyph &g = *rain_glyphs[hsh % n];
+        const uint32_t *lut = k == 0 ? head_lut : rain_lut[31 * (d.len - k) / d.len];
+        int gx = x + g.left, gy = base - g.top;
+        int i0 = std::max(0, -gx), i1 = std::min(g.w, W - gx);
+        for (int j = std::max(0, -gy); j < g.h; j++) {
+          int yy = gy + j;
+          if (yy >= view_h) break;
+          const Row &rw = rows[yy];
+          const uint8_t *src = g.a.data() + j * g.w;
+          uint32_t *dst = cv.px + yy * W;
+          // Darken the rain behind the text plane so the words stay legible.
+          if (gx + i0 >= rw.x0 && gx + i1 <= rw.x1) {
+            for (int i = i0; i < i1; i++)
+              if (src[i]) dst[gx + i] = Canvas::scale(lut[src[i]], rw.keep);
+          } else if (gx + i1 <= rw.x0 || gx + i0 >= rw.x1) {
+            for (int i = i0; i < i1; i++)
+              if (src[i]) dst[gx + i] = lut[src[i]];
+          } else {
+            for (int i = i0; i < i1; i++) {
+              if (!src[i]) continue;
+              int xx = gx + i;
+              dst[xx] = xx >= rw.x0 && xx < rw.x1 ? Canvas::scale(lut[src[i]], rw.keep) : lut[src[i]];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  void draw_crawl() {
+    int ph = (int)(plane.size() / plane_w);
+    int need_top = (int)std::floor(scroll - row_off[0]);
+    int need_bot = (int)std::ceil(scroll) + 2;
+    int tip = (int)(content_end() / lh) - 1;
+    bool blink = (int)(time_s * 3) % 2 == 0;
+    bool typing = tip >= 0 && msgs[lines[tip].msg].role == Role::Assistant &&
+                  (lines[tip].msg == active || msgs[lines[tip].msg].shown < msgs[lines[tip].msg].view.size());
+    bool caret = typing && blink;
+    if (caret != plane_caret) plane_dirty = true;
+    if (need_top < plane_base || need_bot >= plane_base + ph) plane_dirty = true;
+    if (plane_dirty) {
+      plane_dirty = false;
+      plane_caret = caret;
+      plane_base = need_top - lh;
+      raster_plane(ph, tip, caret);
+      crawl_dirty = true;
+    }
+    int base_y = plane_base;
+    project_plane(ph, base_y);
+  }
+
+  void raster_plane(int ph, int tip, bool caret) {
+    int base_y = plane_base;
+    std::fill(plane.begin(), plane.end(), 0);
+    int first = std::max(0, base_y / lh);
+    int last = std::min((int)lines.size() - 1, (base_y + ph) / lh);
+    for (int li = first; li <= last; li++) {
+      const Line &l = lines[li];
+      if (l.msg < 0) continue;
+      const Message &m = msgs[l.msg];
+      int baseline = li * lh - base_y + big.asc + (lh - big.height) / 2;
+      size_t k = 0;
+      for (; k < l.cps.size(); k++) {
+        if (l.ends[k] > m.shown) break;
+        if (l.cps[k] == ' ') continue;
+        const Glyph &g = crawl_glyph(l.cps[k]);
+        int x0 = 4 + (int)k * big.adv + g.left;
+        for (int j = 0; j < g.h; j++) {
+          int yy = baseline - g.top + j;
+          if (yy < 0 || yy >= ph) continue;
+          for (int i = 0; i < g.w; i++) {
+            int xx = x0 + i;
+            if (xx < 0 || xx >= plane_w) continue;
+            uint8_t &p = plane[(size_t)yy * plane_w + xx];
+            p = std::max(p, g.a[j * g.w + i]);
+          }
+        }
+      }
+      if (caret && li == tip) {
+        for (int j = 0; j < big.asc; j++) {
+          int yy = baseline - big.asc + j;
+          if (yy < 0 || yy >= ph) continue;
+          for (int i = 0; i < big.adv - 2; i++) {
+            int xx = 4 + (int)k * big.adv + i;
+            if (xx < plane_w) plane[(size_t)yy * plane_w + xx] = 200;
+          }
+        }
+      }
+    }
+    finish_plane(ph, first, last);
+  }
+
+  // Returns a glyph with a faint glow baked around it, padded by kGlow pixels.
+  static constexpr int kGlow = 3;
+  const Glyph &crawl_glyph(uint32_t cp) {
+    auto it = glow_cache.find(cp);
+    if (it != glow_cache.end()) return it->second;
+    const Glyph &g = big.get(cp);
+    Glyph o;
+    if (g.w && g.h) {
+      const int R = kGlow;
+      o.w = g.w + 2 * R;
+      o.h = g.h + 2 * R;
+      o.left = g.left - R;
+      o.top = g.top + R;
+      std::vector<int> src(o.w * o.h, 0), tmp(o.w * o.h, 0);
+      for (int y = 0; y < g.h; y++)
+        for (int x = 0; x < g.w; x++) src[(y + R) * o.w + x + R] = g.a[y * g.w + x];
+      for (int y = 0; y < o.h; y++)
+        for (int x = 0; x < o.w; x++) {
+          int v = 0;
+          for (int k = std::max(0, x - R); k <= std::min(o.w - 1, x + R); k++) v += src[y * o.w + k];
+          tmp[y * o.w + x] = v;
+        }
+      o.a.resize(o.w * o.h);
+      for (int y = 0; y < o.h; y++)
+        for (int x = 0; x < o.w; x++) {
+          int v = 0;
+          for (int k = std::max(0, y - R); k <= std::min(o.h - 1, y + R); k++) v += tmp[k * o.w + x];
+          o.a[y * o.w + x] = (uint8_t)std::max(src[y * o.w + x], v / 110);
+        }
+    }
+    return glow_cache.emplace(cp, std::move(o)).first->second;
+  }
+
+  // Records which columns hold ink on each plane row.
+  void finish_plane(int ph, int first, int last) {
+    std::fill(ink_l.begin(), ink_l.end(), plane_w);
+    std::fill(ink_r.begin(), ink_r.end(), 0);
+    for (int li = first; li <= last; li++) {
+      if (lines[li].msg < 0) continue;
+      int y0 = std::max(0, li * lh - plane_base), y1 = std::min(ph, (li + 1) * lh - plane_base);
+      int xw = std::min(plane_w, 4 + ((int)lines[li].cps.size() + 2) * big.adv + kGlow);
+      for (int y = y0; y < y1; y++) {
+        const uint8_t *p = &plane[(size_t)y * plane_w];
+        int l = 0;
+        while (l < xw && !p[l]) l++;
+        if (l == xw) continue;
+        int r = xw - 1;
+        while (!p[r]) r--;
+        ink_l[y] = l;
+        ink_r[y] = r;
+      }
+    }
+  }
+
+  void project_plane(int ph, int base_y) {
+    if (crawl_dirty || crawl_scroll != scroll) {
+      crawl_dirty = false;
+      crawl_scroll = scroll;
+      render_crawl(ph, base_y);
+    }
+    for (int y = 0; y < view_h; y++) {
+      int x0 = crawl_l[y], x1 = crawl_r[y];
+      if (x1 <= x0) continue;
+      const uint8_t *src = &crawl[(size_t)y * W];
+      uint32_t *dst = cv.px + (size_t)y * W;
+      uint32_t c = crawl_col[y];
+      for (int x = x0; x < x1; x++) {
+        int a = src[x];
+        if (!a) continue;
+        uint32_t d = dst[x];
+        dst[x] = d ? Canvas::mix(d, c, a) : Canvas::scale(c, a + (a >> 7));
+      }
+    }
+  }
+
+  void render_crawl(int ph, int base_y) {
+    uint8_t *sc = scan.data();
+    for (int y = 0; y < view_h; y++) {
+      crawl_l[y] = crawl_r[y] = 0;
+      const Row &rw = rows[y];
+      if (rw.fade <= 0) continue;
+      float py = scroll - row_off[y];
+      float fy = py - base_y;
+      int iy = (int)std::floor(fy);
+      if (iy < 1 || iy + 2 >= ph || py < 0) continue;
+      int li = (int)(py / lh);
+      if (li >= (int)lines.size() || lines[li].msg < 0) continue;
+
+      // Vertical footprint of this screen row on the plane.
+      float s = row_scale[y];
+      float foot = 1.0f / (s * vscale);
+      int wide = foot > 1.4f;
+      int l = plane_w, r = 0;
+      for (int k = iy - wide; k <= iy + 1 + wide; k++) {
+        l = std::min(l, ink_l[k]);
+        r = std::max(r, ink_r[k]);
+      }
+      if (l > r) continue;
+      l = std::max(0, l - 1);
+      r = std::min(plane_w - 1, r + 1);
+
+      const uint8_t *r0 = &plane[(size_t)iy * plane_w];
+      const uint8_t *r1 = r0 + plane_w;
+      int wy = (int)((fy - iy) * 256), ny = 256 - wy;
+      if (wide) {
+        // A 4-tap filter keeps shrinking text from shimmering.
+        const uint8_t *rm = r0 - plane_w, *r2 = r1 + plane_w;
+        int w0 = ny >> 2, w3 = wy >> 2, w2 = 64 + (wy >> 2);
+        int w1 = 256 - w0 - w2 - w3;
+        for (int i = l; i <= r; i++) sc[i] = (uint8_t)((rm[i] * w0 + r0[i] * w1 + r1[i] * w2 + r2[i] * w3) >> 8);
+      } else {
+        for (int i = l; i <= r; i++) sc[i] = (uint8_t)((r0[i] * ny + r1[i] * wy) >> 8);
+      }
+
+      // Hold most of the horizontal scale steady within a line so glyphs stay upright.
+      float mid = (li + 0.5f) * lh;
+      float sm = std::min(1.0f, std::exp(-(scroll - mid) * vscale / depth));
+      Span ln = row_span(sm + (s - sm) * 0.25f);
+
+      Role role = msgs[lines[li].msg].role;
+      uint32_t col = role == Role::User ? kUser : role == Role::Notice ? kNotice : role == Role::Tool ? 0x60D8B0 : kGreen;
+      int fa = rw.fade;
+      uint8_t *out = &crawl[(size_t)y * W];
+      crawl_col[y] = col;
+      int xa = ln.x0 + std::max(0, ((l << 16) - ln.fx + ln.step - 1) / ln.step);
+      int xb = std::min(ln.x1, ln.x0 + std::max(0, ((r << 16) - ln.fx + ln.step - 1) / ln.step));
+      if (xb <= xa) continue;
+      int32_t fx = ln.fx + (xa - ln.x0) * ln.step;
+      for (int x = xa; x < xb; x++, fx += ln.step) {
+        int ix = fx >> 16;
+        int a0 = sc[ix], a1 = sc[ix + 1];
+        if (!(a0 | a1)) {
+          out[x] = 0;
+          continue;
+        }
+        int wx = (fx >> 8) & 255;
+        int a = (a0 * (256 - wx) + a1 * wx) >> 8;
+        a = std::min(255, a + (a >> 2));
+        a = (a * fa) >> 8;
+        out[x] = (uint8_t)a;
+      }
+      crawl_l[y] = xa;
+      crawl_r[y] = xb;
+    }
+  }
+
+  void draw_input() {
+    cv.rect(0, view_h, W, H - view_h, 0);
+    std::string status;
+    switch (llm->state()) {
+      case LlmState::Empty: status = "no model"; break;
+      case LlmState::Loading: status = "loading model..."; break;
+      case LlmState::Ready: status = model_desc; break;
+      case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + "  (Esc to stop)"; break;
+    }
+    if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
+    if (working) status = "running action...";
+    if (task_id) status = "running task " + std::to_string(task_id) + " in the background  (Esc to stop)";
+    if (!tasks.queue.empty() && !confirming)
+      status = "[" + std::to_string(tasks.queue.size()) + " task action(s) to review: /task review]   " + status;
+    if (confirming) status = "waiting for your confirmation";
+    if (!follow) status += "   [scrolled back - Ctrl+End to return]";
+    cv.text(small, status, 18, view_h + 22, kDim, W - 18);
+
+    int bx = 14, by = view_h + 32, bw = W - 28, bh = 46;
+    cv.rect(bx, by, bw, bh, kGreen);
+    cv.rect(bx + 1, by + 1, bw - 2, bh - 2, 0x020A04);
+    int base = by + (bh - small.height) / 2 + small.asc;
+    int x = cv.text(small, "> ", bx + 12, base, kGreen);
+    int avail = (bx + bw - 12 - x) / small.adv;
+    if (input.empty()) {
+      cv.text(small, "Ask anything...  /help for commands", x, base, 0x1E6A34, bx + bw - 12);
+      if ((int)(time_s * 2) % 2 == 0) cv.rect(x, base - small.asc, 2, small.height, kGreen);
+      return;
+    }
+    std::vector<uint32_t> cps;
+    int ci = 0;
+    for (size_t i = 0; i < input.size();) {
+      if (i == cursor) ci = (int)cps.size();
+      cps.push_back(next_cp(input, i));
+    }
+    if (cursor >= input.size()) ci = (int)cps.size();
+    int start = std::max(0, ci - avail + 1);
+    for (int i = start; i < (int)cps.size() && i - start < avail; i++)
+      cv.glyph(small, cps[i], x + (i - start) * small.adv, base, kGreen);
+    if ((int)(time_s * 2) % 2 == 0) cv.rect(x + (ci - start) * small.adv, base - small.asc, 2, small.height, kGreen);
+  }
+
+  void draw_confirm() {
+    int pw = std::min(W - 40, 860);
+    int pcols = std::max(20, (pw - 40) / small.adv);
+    std::string body = pending.summary;
+    if (review_task) body += "\n\nAlways lets this task repeat exactly this action without asking.";
+    Message tmp{Role::Assistant, body, 0, body};
+    std::vector<Line> ls;
+    wrap(tmp, 0, pcols, false, ls);
+    ls.pop_back();
+    int row = small.height + 4;
+    int fit = std::max(1, (H - 20 - 140) / row);
+    int shown_rows = std::min((int)ls.size(), fit);
+    panel_max = (int)ls.size() - shown_rows;
+    panel_off = std::clamp(panel_off, 0, panel_max);
+    int ph = 70 + shown_rows * row + 70;
+    int px = (W - pw) / 2, py = std::max(10, (H - ph) / 2);
+    cv.rect(px, py, pw, ph, kGreen);
+    cv.rect(px + 2, py + 2, pw - 4, ph - 4, 0x031208);
+    cv.text(small, review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
+                   : !delete_target.empty() ? "Delete this model?"
+                   : panel_max            ? "Allow this action? (scroll to read all)"
+                                          : "Allow this action on your PC?",
+            px + 20,
+            py + 20 + small.asc, kNotice, px + pw - 20);
+    int y = py + 56 + small.asc;
+    for (int i = panel_off; i < panel_off + shown_rows; i++) {
+      auto &l = ls[i];
+      for (size_t k = 0; k < l.cps.size(); k++) cv.glyph(small, l.cps[k], px + 20 + (int)k * small.adv, y, kGreen);
+      y += row;
+    }
+    btn_h = 34;
+    btn_w = std::min(16 * small.adv, (pw - 40 - 32) / (review_task ? 3 : 2));
+    btn_y = py + ph - btn_h - 16;
+    yes_x = px + 20;
+    no_x = yes_x + btn_w + 16;
+    cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
+    cv.text(small, delete_target.empty() ? "[Y] Run" : "[Y] Delete", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
+    cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
+    cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
+    always_x = -1000;
+    if (review_task) {
+      always_x = no_x + btn_w + 16;
+      always_y = btn_y;
+      cv.rect(always_x, always_y, btn_w, btn_h, kGreen);
+      cv.rect(always_x + 1, always_y + 1, btn_w - 2, btn_h - 2, 0x031208);
+      cv.text(small, "[A] Always", always_x + small.adv, always_y + (btn_h - small.height) / 2 + small.asc, kGreen);
+    }
+  }
+
+  // Full frame rate while anything moves; a slower one when only the rain does.
+  int frame_ms() {
+    if (active >= 0 || time_s < active_until) return 33;
+    LlmState st = llm->state();
+    if (st == LlmState::Loading || (st == LlmState::Busy && !task_id)) return 33;
+    if (follow && scroll != bottom_target()) return 33;
+    for (const Message &m : msgs)
+      if (m.shown < m.view.size()) return 33;
+    return 80;
+  }
+
+  void draw() {
+    std::memset(cv.px, 0, (size_t)W * H * 4);
+    draw_rain();
+    draw_crawl();
+    draw_input();
+    if (confirming) draw_confirm();
+    XPutImage(dpy, win, gc, img, 0, 0, 0, 0, W, H);
+    XFlush(dpy);
+  }
+
+  std::string system_prompt() {
+    std::string s = store.personality;
+    if (!store.memory.empty()) {
+      s += "\n\nThings you remember about the user:";
+      for (auto &m : store.memory) s += "\n- " + m;
+    }
+    return s;
+  }
+
+  void use_model(const std::string &p) {
+    model_path = real_path(p);
+    model_desc.clear();
+    llm->load(model_path, store.cfg.format);
+  }
+
+  void switch_model(const std::string &p) {
+    if (llm->state() == LlmState::Loading) return notice("A model is still loading.");
+    std::string path = real_path(expand_path(p));
+    if (!file_exists(path)) return notice("No such file: " + path);
+    if (!is_gguf(path)) return notice(path + " is not a GGUF model.");
+    if (path == model_path && llm->state() == LlmState::Ready) return notice("Already using " + base_name(path) + ".");
+    prev_model = llm->state() == LlmState::Ready ? model_path : "";
+    save_model = true;
+    store.cfg.format = "auto";
+    use_model(path);
+    notice("Loading " + base_name(path) + "...");
+  }
+
+  std::vector<std::string> known_models() {
+    auto list = list_models(store.data_dir);
+    if (!model_path.empty() && file_exists(model_path) && std::find(list.begin(), list.end(), model_path) == list.end())
+      list.insert(list.begin(), model_path);
+    return list;
+  }
+
+  void choose_model() {
+    if (picking) return;
+    if (!has_file_picker()) return notice("Type /model <path-to-file.gguf> to choose a model.");
+    picking = true;
+    picker_done = false;
+    picker = std::thread([this] {
+      picked = pick_model_file();
+      picker_done = true;
+    });
+  }
+
+  void prompt_for_model() {
+    auto list = list_models(store.data_dir);
+    if (!list.empty()) {
+      std::string o = "Choose a model with /model <number>:";
+      for (size_t i = 0; i < list.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]);
+      return notice(o);
+    }
+    notice("No model is installed. Choose a GGUF file with /model choose (or Ctrl+O), type /model <path>, "
+           "or download one with /download.");
+    if (has_file_picker()) choose_model();
+  }
+
+  void ask_delete(const std::string &path) {
+    if (llm->state() == LlmState::Loading) return notice("A model is still loading.");
+    delete_target = path;
+    pending = Action();
+    pending.summary = "Delete the model file " + path + " (" + file_size(path) + ")?" +
+                      (path == model_path ? "\nThis is the model currently in use." : "");
+    confirming = true;
+    panel_off = 0;
+    confirm_at = time_s;
+  }
+
+  void delete_model(const std::string &path) {
+    bool current = path == model_path;
+    if (current) {
+      llm->unload_model();
+      model_path.clear();
+      model_desc.clear();
+    }
+    if (std::remove(path.c_str()) != 0) {
+      notice("Could not delete " + path + ".");
+      if (current) use_model(path);
+      return;
+    }
+    if (!store.cfg.model.empty() && real_path(expand_path(store.cfg.model)) == path) {
+      store.cfg.model.clear();
+      store.save_config();
+    }
+    notice("Deleted " + base_name(path) + ".");
+    if (!current) return;
+    auto list = list_models(store.data_dir);
+    if (list.empty()) prompt_for_model();
+    else switch_model(list[0]);
+  }
+
+  void download_model(const std::string &url) {
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    std::string name = url_model_name(url);
+    if (name.empty()) return notice("Give an https:// link that ends in .gguf.");
+    std::string dest = models_dir(store.data_dir) + "/" + name;
+    if (file_exists(dest)) return switch_model(dest);
+    dl.start(url, dest);
+    notice("Downloading " + name + "...");
+  }
+
+  static int index_arg(const std::string &s, size_t count) {
+    if (s.empty() || s.size() > 3 || s.find_first_not_of("0123456789") != std::string::npos) return -1;
+    int i = std::atoi(s.c_str()) - 1;
+    return i >= 0 && i < (int)count ? i : -1;
+  }
+
+  void task_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp));
+    std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    time_t now = time(nullptr);
+    if (sub.empty() || sub == "list") {
+      if (tasks.list.empty()) return notice("No recurring tasks. Add one with /task every 1h <prompt> or /task at 09:00 <prompt>.");
+      std::string o = "Recurring tasks:";
+      for (auto &t : tasks.list) o += "\n" + describe(t);
+      return notice(o);
+    }
+    if (sub == "every" || sub == "at") {
+      std::string err;
+      int id = tasks.add(arg, now, err);
+      return notice(id ? "Scheduled task " + describe(*tasks.find(id)) : err);
+    }
+    if (sub == "review" || sub == "queue") {
+      if (!task_id) return review_next();
+      review_after = true;
+      return notice("Reviewing once task " + std::to_string(task_id) + " finishes.");
+    }
+    Task *t = rest.find_first_not_of("0123456789") == std::string::npos ? tasks.find(std::atoi(rest.c_str())) : nullptr;
+    if (!t) return notice("No such task. /tasks lists them.");
+    int id = t->id;
+    if (sub == "pause") {
+      t->paused = true;
+      tasks.save();
+      if (task_id == id) abort_task();
+      notice("Paused task " + std::to_string(id) + ".");
+    } else if (sub == "resume") {
+      t->paused = false;
+      tasks.advance(*t, now);
+      tasks.save();
+      notice("Resumed task " + describe(*t));
+    } else if (sub == "delete" || sub == "remove") {
+      tasks.remove(id);
+      if (task_id == id) abort_task();
+      notice("Deleted task " + std::to_string(id) + ".");
+    } else if (sub == "run") {
+      if (task_id || llm->state() != LlmState::Ready) return notice("The model is busy or not loaded.");
+      start_task(*t);
+    } else if (sub == "results") {
+      std::string r = tasks.results(id, 3);
+      notice(r.empty() ? "Task " + std::to_string(id) + " has no results yet." : "Task " + std::to_string(id) + " results:\n" + r);
+    } else if (sub == "revoke") {
+      t->approved.clear();
+      tasks.save();
+      notice("Task " + std::to_string(id) + " will ask before every action again.");
+    } else {
+      notice("Unknown /task option. Try /help.");
+    }
+  }
+
+  bool command(const std::string &line) {
+    if (line.empty() || line[0] != '/') return false;
+    size_t sp = line.find(' ');
+    std::string cmd = lower(line.substr(0, sp));
+    std::string arg = sp == std::string::npos ? "" : trim(line.substr(sp + 1));
+    if (cmd == "/help") {
+      notice(
+          "/memory            show long-term memory\n"
+          "/remember <fact>   save a fact to memory\n"
+          "/forget <n|all>    remove one memory or clear all\n"
+          "/personality       show the current personality\n"
+          "/personality <txt> set a new personality (or 'reset')\n"
+          "/model [n|path]    list models or switch to one\n"
+          "/model choose      pick a GGUF file (Ctrl+O)\n"
+          "/model delete [n]  delete a model file\n"
+          "/download [n|url]  download and load a model\n"
+          "/hf <owner/repo>   list a Hugging Face repo's GGUF files\n"
+          "/hf <n>            download a file from that list\n"
+          "/template [name]   choose the prompt format\n"
+          "/tools [on|off]    allow or block PC actions\n"
+          "/task every 30m <prompt>  repeat a prompt on an interval\n"
+          "/task at 09:00 <prompt>   run a prompt daily\n"
+          "/tasks             list recurring tasks\n"
+          "/task pause|resume|delete|run|results|revoke <n>\n"
+          "/task review       approve or decline queued task actions\n"
+          "/clear             erase conversation history\n"
+          "/quit              exit\n"
+          "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply.");
+    } else if (cmd == "/memory") {
+      if (lower(arg) == "clear") {
+        store.memory.clear();
+        store.save_memory();
+        notice("Memory cleared.");
+      } else if (store.memory.empty()) {
+        notice("Memory is empty. Use /remember <fact> to save something.");
+      } else {
+        std::string o = "Long-term memory:";
+        for (size_t i = 0; i < store.memory.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + store.memory[i];
+        notice(o);
+      }
+    } else if (cmd == "/remember") {
+      if (arg.empty()) notice("Usage: /remember <fact>");
+      else notice(store.remember(arg) ? "Remembered: " + arg : "Already remembered.");
+    } else if (cmd == "/forget") {
+      if (lower(arg) == "all") {
+        store.memory.clear();
+        store.save_memory();
+        notice("Memory cleared.");
+      } else {
+        int n = std::atoi(arg.c_str());
+        if (n < 1 || n > (int)store.memory.size()) notice("Usage: /forget <number from /memory> or /forget all");
+        else {
+          std::string gone = store.memory[n - 1];
+          store.memory.erase(store.memory.begin() + n - 1);
+          store.save_memory();
+          notice("Forgot: " + gone);
+        }
+      }
+    } else if (cmd == "/personality") {
+      if (arg.empty()) notice("Personality: " + store.personality);
+      else {
+        store.set_personality(lower(arg) == "reset" ? kDefaultPersonality : arg);
+        notice("Personality set: " + store.personality);
+      }
+    } else if (cmd == "/model" || cmd == "/models") {
+      auto list = known_models();
+      std::string a = lower(arg);
+      if (arg.empty()) {
+        std::string o = list.empty() ? "No models found." : "Models:";
+        for (size_t i = 0; i < list.size(); i++)
+          o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + "  " + file_size(list[i]) +
+               (list[i] == model_path ? "  (in use)" : "");
+        notice(o + "\n/model <n> switches, /model choose picks a file, /model delete <n> removes one, "
+                   "/download gets another.");
+      } else if (a == "choose" || a == "open" || a == "browse") {
+        choose_model();
+      } else if (a == "delete" || a.rfind("delete ", 0) == 0) {
+        std::string which = trim(arg.substr(6));
+        int i = index_arg(which, list.size());
+        if (which.empty() && !model_path.empty()) ask_delete(model_path);
+        else if (i >= 0) ask_delete(list[i]);
+        else notice("Usage: /model delete <number from /model>");
+      } else {
+        int i = index_arg(arg, list.size());
+        if (i >= 0) switch_model(list[i]);
+        else if (a.rfind("https://", 0) == 0) download_model(arg);
+        else switch_model(arg);
+      }
+    } else if (cmd == "/download") {
+      if (arg.empty()) {
+        std::string o = "Available downloads:";
+        for (size_t i = 0; i < kCatalog.size(); i++)
+          o += "\n" + std::to_string(i + 1) + ". " + kCatalog[i].name + "  " + kCatalog[i].size;
+        notice(o + "\nType /download <n> or /download https://.../model.gguf");
+      } else {
+        int i = index_arg(arg, kCatalog.size());
+        download_model(i >= 0 ? kCatalog[i].url : arg);
+      }
+    } else if (cmd == "/hf") {
+      int i = index_arg(arg, listing ? 0 : repo_files.size());
+      std::string id = hf_repo_id(arg);
+      if (listing) notice("Still fetching the file list.");
+      else if (i >= 0) download_model(hf_file_url(repo, repo_files[i].path));
+      else if (id.empty()) notice("Usage: /hf owner/repository, for example /hf TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF");
+      else {
+        repo = id;
+        repo_err.clear();
+        repo_files.clear();
+        listing = true;
+        lister_done = false;
+        lister = std::thread([this, id] {
+          repo_files = hf_list(id, repo_err);
+          lister_done = true;
+        });
+        notice("Looking up " + id + "...");
+      }
+    } else if (cmd == "/template") {
+      std::string v = lower(arg);
+      if (v.empty() || std::find(kFormats.begin(), kFormats.end(), v) == kFormats.end()) {
+        std::string names;
+        for (auto &f : kFormats) names += " " + f;
+        notice("Prompt format in use: " + (format_used == "model" ? std::string("the model's own") : format_used) +
+               "\nChoose with /template <name>:" + names);
+      } else if (model_path.empty() || llm->state() != LlmState::Ready) {
+        notice("Load a model first.");
+      } else {
+        store.cfg.format = v;
+        store.cfg.model = model_path;
+        store.save_config();
+        use_model(model_path);
+        notice("Prompt format set to " + v + ".");
+      }
+    } else if (cmd == "/tools") {
+      std::string v = lower(arg);
+      if (v == "on" || v == "off") {
+        store.cfg.tools = v == "on";
+        store.save_config();
+      }
+      notice(store.cfg.tools ? "PC actions are on. Each action needs your confirmation."
+                             : "PC actions are off.");
+    } else if (cmd == "/task" || cmd == "/tasks") {
+      task_command(arg);
+    } else if (cmd == "/clear") {
+      msgs.clear();
+      store.clear_history();
+      scroll = 0;
+      notice("Conversation history cleared.");
+    } else if (cmd == "/quit" || cmd == "/exit") {
+      running = false;
+    } else {
+      notice("Unknown command " + cmd + ". Type /help for the list.");
+    }
+    return true;
+  }
+
+  void submit() {
+    std::string line = trim(input);
+    if (line.empty()) return;
+    if (task_id && !confirming) {
+      std::string c = lower(line.substr(0, line.find(' ')));
+      if (!deferred.empty()) return;
+      if (c == "/task" || c == "/tasks" || c == "/help" || c == "/quit" || c == "/exit") {
+        input.clear();
+        cursor = 0;
+        command(line);
+        return;
+      }
+      deferred = line;
+      input.clear();
+      cursor = 0;
+      abort_task();
+      return;
+    }
+    if (!confirming && (lower(line) == "/quit" || lower(line) == "/exit")) {
+      running = false;
+      return;
+    }
+    if (busy()) return;  // keep the text until the reply finishes
+    if (line[0] != '/' && llm->state() != LlmState::Ready) {
+      if (llm->state() == LlmState::Loading) notice("The model is still loading.");
+      else prompt_for_model();
+      return;
+    }
+    input.clear();
+    cursor = 0;
+    for (auto &m : msgs) m.shown = m.view.size();
+    plane_dirty = true;
+    if (command(line)) return;
+
+    std::string fact = auto_memory(line);
+    msgs.push_back({Role::User, line, line.size(), line});
+    store.append_history(msgs.back());
+    if (!fact.empty()) store.remember(fact);
+    tool_steps = 0;
+    start_reply();
+  }
+
+  void insert(const std::string &s) {
+    if (confirming) return;
+    std::string clean;
+    for (char c : s) {
+      if (c == '\n' || c == '\r' || c == '\t') clean += ' ';
+      else if ((unsigned char)c >= 32 && c != 127) clean += c;
+    }
+    input.insert(cursor, clean);
+    cursor += clean.size();
+  }
+
+  void key(XKeyEvent &e) {
+    char buf[64];
+    KeySym ks = 0;
+    int n;
+    if (xic) {
+      Status st;
+      n = Xutf8LookupString(xic, &e, buf, sizeof buf, &ks, &st);
+    } else {
+      n = XLookupString(&e, buf, sizeof buf, &ks, nullptr);
+    }
+    bool ctrl = e.state & ControlMask;
+    if (confirming) {
+      switch (ks) {
+        case XK_y:
+        case XK_Y: decide(true); break;
+        case XK_a:
+        case XK_A:
+          if (review_task && !ctrl) decide(true, true);
+          break;
+        case XK_n:
+        case XK_N:
+        case XK_Escape: decide(false); break;
+        case XK_Up: panel_off--; break;
+        case XK_Down: panel_off++; break;
+        case XK_q:
+          if (ctrl) running = false;
+          break;
+      }
+      return;
+    }
+    if (ctrl) {
+      switch (ks) {
+        case XK_v: XConvertSelection(dpy, clipboard, utf8, paste_prop, win, CurrentTime); return;
+        case XK_u: input.clear(); cursor = 0; return;
+        case XK_a: cursor = 0; return;
+        case XK_e: cursor = input.size(); return;
+        case XK_c: stop_reply(); return;
+        case XK_o:
+          if (!busy() && !task_id) choose_model();
+          return;
+        case XK_q: running = false; return;
+        case XK_End: follow = true; return;
+        case XK_Home: scroll_by(-1e9f); return;
+      }
+      return;
+    }
+    switch (ks) {
+      case XK_Return:
+      case XK_KP_Enter: submit(); return;
+      case XK_Escape:
+        if (active >= 0) stop_reply();
+        else if (task_id) abort_task();
+        else if (dl.active()) dl.cancel();
+        return;
+      case XK_BackSpace:
+        if (cursor) {
+          size_t p = prev_cp(input, cursor);
+          input.erase(p, cursor - p);
+          cursor = p;
+        }
+        return;
+      case XK_Delete:
+        if (cursor < input.size()) input.erase(cursor, fwd_cp(input, cursor) - cursor);
+        return;
+      case XK_Left: cursor = prev_cp(input, cursor); return;
+      case XK_Right: cursor = fwd_cp(input, cursor); return;
+      case XK_Home: cursor = 0; return;
+      case XK_End: cursor = input.size(); return;
+      case XK_Up: scroll_by(-lh * 2.0f); return;
+      case XK_Down: scroll_by(lh * 2.0f); return;
+      case XK_Page_Up: scroll_by(-lh * 10.0f); return;
+      case XK_Page_Down: scroll_by(lh * 10.0f); return;
+    }
+    if (n > 0) insert(std::string(buf, n));
+  }
+
+  void paste(XSelectionEvent &e) {
+    if (e.property == None) return;
+    Atom type;
+    int fmt;
+    unsigned long n, rest;
+    unsigned char *data = nullptr;
+    if (XGetWindowProperty(dpy, win, e.property, 0, 1 << 16, True, AnyPropertyType, &type, &fmt, &n, &rest, &data) ==
+            Success &&
+        data) {
+      if (fmt == 8) insert(std::string((char *)data, n));
+      XFree(data);
+    }
+  }
+
+  int run() {
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+      std::fprintf(stderr, "matrixchat: cannot open X display\n");
+      return 1;
+    }
+    int scr = DefaultScreen(dpy);
+    if (DefaultDepth(dpy, scr) < 24) {
+      std::fprintf(stderr, "matrixchat: a 24-bit display is required\n");
+      return 1;
+    }
+    FT_Library ft;
+    FT_Init_FreeType(&ft);
+    std::string font = find_font();
+    if (font.empty() || !big.open(ft, font, 26) || !small.open(ft, font, 16)) {
+      std::fprintf(stderr, "matrixchat: no usable font found; set MATRIXCHAT_FONT to a .ttf file\n");
+      return 1;
+    }
+    for (uint32_t c = 0xFF66; c <= 0xFF9D; c++)
+      if (big.has(c)) rain_chars.push_back(c);
+    if (rain_chars.size() < 10) {
+      rain_chars.clear();
+      for (char c : std::string("0123456789ABCDEFZ:.=*+-<>|")) rain_chars.push_back(c);
+    }
+
+    W = std::min(W, DisplayWidth(dpy, scr) - 40);
+    H = std::min(H, DisplayHeight(dpy, scr) - 80);
+    win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, W, H, 0, 0, BlackPixel(dpy, scr));
+    XStoreName(dpy, win, "Matrix Chat");
+    XClassHint ch{(char *)"matrixchat", (char *)"MatrixChat"};
+    XSetClassHint(dpy, win, &ch);
+    XSizeHints sh{};
+    sh.flags = PMinSize;
+    sh.min_width = 480;
+    sh.min_height = 360;
+    XSetWMNormalHints(dpy, win, &sh);
+    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask);
+    wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    clipboard = XInternAtom(dpy, "CLIPBOARD", False);
+    utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+    paste_prop = XInternAtom(dpy, "MATRIXCHAT_PASTE", False);
+    XSetWMProtocols(dpy, win, &wm_delete, 1);
+    XSetLocaleModifiers("");
+    if (XIM xim = XOpenIM(dpy, nullptr, nullptr, nullptr))
+      xic = XCreateIC(xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing, XNClientWindow, win, XNFocusWindow, win,
+                      nullptr);
+    gc = XCreateGC(dpy, win, 0, nullptr);
+    XMapWindow(dpy, win);
+    resize(W, H);
+
+    tasks.load(store.data_dir);
+    msgs = store.load_history();
+    for (auto &m : msgs) {
+      refresh_view(m, false);
+      m.shown = m.view.size();
+    }
+    if (msgs.empty())
+      notice("Welcome to Matrix Chat. Everything runs locally on this machine. Type a message below, or /help.");
+    if (model_path.empty()) prompt_for_model();
+    else use_model(model_path);
+    relayout();
+    scroll = bottom_target();
+
+    using clock = std::chrono::steady_clock;
+    auto last = clock::now();
+    while (running) {
+      while (XPending(dpy)) {
+        XEvent e;
+        XNextEvent(dpy, &e);
+        if (XFilterEvent(&e, None)) continue;
+        active_until = time_s + 1.0f;
+        switch (e.type) {
+          case KeyPress: key(e.xkey); break;
+          case ButtonPress:
+            if (confirming) {
+              int bx = e.xbutton.x, by = e.xbutton.y;
+              if (e.xbutton.button == Button4) panel_off--;
+              if (e.xbutton.button == Button5) panel_off++;
+              if (review_task && e.xbutton.button == Button1 && by >= always_y && by < always_y + btn_h &&
+                  bx >= always_x && bx < always_x + btn_w) {
+                decide(true, true);
+                break;
+              }
+              if (e.xbutton.button == Button1 && by >= btn_y && by < btn_y + btn_h) {
+                if (bx >= yes_x && bx < yes_x + btn_w) decide(true);
+                else if (bx >= no_x && bx < no_x + btn_w) decide(false);
+              }
+              break;
+            }
+            if (e.xbutton.button == Button4) scroll_by(-lh * 3.0f);
+            if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);
+            break;
+          case ConfigureNotify:
+            if (e.xconfigure.width != W || e.xconfigure.height != H) resize(e.xconfigure.width, e.xconfigure.height);
+            break;
+          case SelectionNotify: paste(e.xselection); break;
+          case ClientMessage:
+            if ((Atom)e.xclient.data.l[0] == wm_delete) running = false;
+            break;
+        }
+      }
+      auto now = clock::now();
+      float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
+      last = now;
+      update(dt);
+      draw();
+      auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - now).count();
+      pollfd pfd{ConnectionNumber(dpy), POLLIN, 0};
+      poll(&pfd, 1, (int)std::max<long long>(1, frame_ms() - spent));
+    }
+    if (working) {
+      worker.join();
+      std::string r = worker_result.empty() ? "Done." : worker_result;
+      if (task_id || reviewed) {
+        int id = task_id ? task_id : reviewed;
+        if (tasks.find(id)) tasks.log(id, (task_id ? task_log : "Ran: " + pending.summary + "\n") + r);
+      } else {
+        store.append_history({Role::Tool, r, 0, ""});
+      }
+    }
+    if (task_gen && tasks.find(task_id)) {
+      llm->stop();
+      if (task_acted) tasks.log(task_id, trim(task_log + "(stopped)"));
+      else {
+        tasks.find(task_id)->next = time(nullptr);
+        tasks.save();
+      }
+    }
+    if (active >= 0) {
+      llm->stop();
+      Message m = msgs[active];
+      m.text = trim(m.text);
+      if (!m.text.empty()) store.append_history(m);
+    }
+    XDestroyImage(img);
+    XCloseDisplay(dpy);
+    if (picking || listing) {
+      dl.cancel();
+      std::_Exit(0);
+    }
+    return 0;
+  }
+};
+
+static std::string find_model(const Store &st) {
+  if (const char *e = std::getenv("MATRIXCHAT_MODEL"))
+    if (*e) return expand_path(e);
+  if (!st.cfg.model.empty() && file_exists(expand_path(st.cfg.model))) return expand_path(st.cfg.model);
+  auto list = list_models(st.data_dir);
+  return list.empty() ? "" : list[0];
+}
+
+int main(int argc, char **argv) {
+  std::setlocale(LC_CTYPE, "");
+  if (getuid() == 0 || geteuid() == 0) {
+    std::fprintf(stderr, "matrixchat: refusing to run as root. Start it as your normal user.\n");
+    return 1;
+  }
+  App app;
+  std::string arg;
+  if (argc > 1) {
+    arg = argv[1];
+    if (arg == "-h" || arg == "--help" || argc > 2) {
+      std::printf("usage: matrixchat [model.gguf]\n");
+      return argc > 2 ? 1 : 0;
+    }
+  }
+  app.store.init();
+  app.model_path = arg.empty() ? find_model(app.store) : expand_path(arg);
+  if (real_path(app.model_path) != real_path(expand_path(app.store.cfg.model))) app.store.cfg.format = "auto";
+  if (!arg.empty()) {
+    if (!is_gguf(app.model_path)) {
+      std::fprintf(stderr, "matrixchat: %s is not a GGUF model\n", arg.c_str());
+      return 1;
+    }
+    app.save_model = true;
+  }
+  Llm llm(app.store.cfg);
+  app.llm = &llm;
+  return app.run();
+}

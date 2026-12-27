@@ -1,0 +1,250 @@
+#include "chat.h"
+#include "tools.h"
+
+#include "jinja/caps.h"
+#include "jinja/lexer.h"
+#include "jinja/parser.h"
+#include "jinja/runtime.h"
+#include "json.h"
+#include "llama.h"
+
+#include <cstdio>
+
+using json = common_json;
+
+namespace {
+
+const char *kChatml =
+    "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + "
+    "'\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
+
+struct Format {
+  const char *name, *src;
+  std::vector<std::string> stops;
+};
+
+const std::vector<Format> kBuiltins = {
+    {"chatml", kChatml, {}},
+    {"alpaca",
+     "{{ bos_token }}{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}\n\n{% elif m.role == 'user' %}"
+     "### Instruction:\n{{ m.content }}\n\n{% else %}### Response:\n{{ m.content }}\n\n{% endif %}{% endfor %}"
+     "{% if add_generation_prompt %}### Response:\n{% endif %}",
+     {"### Instruction:", "### Response:", "### Input:"}},
+    {"vicuna",
+     "{{ bos_token }}{% for m in messages %}{% if m.role == 'system' %}{{ m.content }} {% elif m.role == 'user' %}"
+     "USER: {{ m.content }} {% else %}ASSISTANT: {{ m.content }}{{ eos_token }}{% endif %}{% endfor %}"
+     "{% if add_generation_prompt %}ASSISTANT:{% endif %}",
+     {"USER:", "ASSISTANT:"}},
+    {"llama2",
+     "{% for m in messages %}{% if m.role == 'system' %}{{ bos_token }}[INST] <<SYS>>\n{{ m.content }}\n<</SYS>>\n\n"
+     "{% elif m.role == 'user' %}{% if loop.index > 2 %}{{ bos_token }}[INST] {% endif %}{{ m.content }} [/INST]"
+     "{% else %} {{ m.content }} {{ eos_token }}{% endif %}{% endfor %}",
+     {"[INST]"}},
+    {"mistral",
+     "{{ bos_token }}{% for m in messages %}{% if m.role == 'system' %}[INST] {{ m.content }}\n\n"
+     "{% elif m.role == 'user' %}{% if loop.index > 2 %}[INST] {% endif %}{{ m.content }} [/INST]"
+     "{% else %}{{ m.content }}{{ eos_token }}{% endif %}{% endfor %}",
+     {"[INST]"}},
+    {"zephyr",
+     "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}{{ eos_token }}\n{% endfor %}"
+     "{% if add_generation_prompt %}<|assistant|>\n{% endif %}",
+     {"<|user|>", "<|system|>"}},
+};
+
+struct Tmpl {
+  std::string src;
+  jinja::program prog;
+  jinja::caps caps;
+};
+
+std::unique_ptr<Tmpl> compile(const std::string &src) {
+  if (src.empty()) return nullptr;
+  try {
+    auto t = std::make_unique<Tmpl>();
+    jinja::lexer lexer;
+    auto res = lexer.tokenize(src);
+    t->prog = jinja::parse_from_tokens(res);
+    t->src = res.source;
+    t->caps = jinja::caps_get(t->prog);
+    return t;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "matrixchat: cannot parse chat template: %s\n", e.what());
+    return nullptr;
+  }
+}
+
+json content_of(const Tmpl &t, const std::string &s) {
+  if (!t.caps.supports_string_content && t.caps.supports_typed_content)
+    return json::array({json::object({{"type", "text"}, {"text", s}})});
+  return json::make(s);
+}
+
+json message(const Tmpl &t, const char *role, const std::string &content) {
+  json m = json::object();
+  m["role"] = role;
+  m["content"] = content_of(t, content);
+  return m;
+}
+
+}  // namespace
+
+struct ChatTemplate::Impl {
+  std::unique_ptr<Tmpl> base, tool;
+  std::string src, bos, eos;
+  json tools = json::parse(tools_json());
+};
+
+const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
+
+std::string guess_format(const std::string &filename) {
+  std::string f = lower(filename);
+  auto has = [&](const char *s) { return f.find(s) != std::string::npos; };
+  if (has("vicuna") || has("wizard-vicuna")) return "vicuna";
+  if (has("alpaca") || has("wizardlm") || has("guanaco") || has("airoboros")) return "alpaca";
+  if (has("zephyr")) return "zephyr";
+  if (has("llama-2") || has("llama2")) return "llama2";
+  if (has("mistral")) return "mistral";
+  return "";
+}
+
+ChatTemplate::ChatTemplate(const std::string &src, const std::string &tool_src, const std::string &bos,
+                           const std::string &eos, const std::string &format)
+    : impl_(new Impl) {
+  impl_->src = src;
+  impl_->bos = bos;
+  impl_->eos = eos;
+  const Format *chosen = nullptr;
+  for (auto &f : kBuiltins)
+    if (format == f.name) chosen = &f;
+  if (!chosen) {
+    impl_->base = compile(src.empty() ? tool_src : src);
+    if (impl_->base) {
+      format_ = "model";
+      if (!src.empty() && !tool_src.empty()) impl_->tool = compile(tool_src);
+      return;
+    }
+    chosen = &kBuiltins[0];
+  }
+  impl_->base = compile(chosen->src);
+  impl_->src.clear();
+  format_ = chosen->name;
+  stops_ = chosen->stops;
+}
+
+ChatTemplate::~ChatTemplate() = default;
+
+std::vector<PromptPart> ChatTemplate::render(const std::string &system, const std::vector<const Message *> &turns,
+                                             bool tools, bool think) {
+  Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
+  bool python = t->src.find("List of tools: [") != std::string::npos;
+  bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
+  std::string sys = tools && !native_tools ? with_tools(system) : system;
+
+  auto build = [&](bool structured) {
+    json msgs = json::array();
+    bool fold_system = !t->caps.supports_system_role;
+    if (!fold_system) msgs.push_back(message(*t, "system", sys));
+    std::string last_call, last_id;
+    int n = 0;
+    for (const Message *m : turns) {
+      if (m->role == Role::User) {
+        msgs.push_back(message(*t, "user", fold_system ? sys + "\n\n" + m->text : m->text));
+        fold_system = false;
+      } else if (m->role == Role::Assistant) {
+        std::string body = m->text, reasoning;
+        size_t end = body.find("</think>");
+        if (end != std::string::npos) {
+          size_t b = body.find("<think>");
+          b = b < end ? b + 7 : 0;
+          reasoning = trim(body.substr(b, end - b));
+          body = trim(body.substr(end + 8));
+        }
+        ToolCall call;
+        json j;
+        if (structured && python && parse_tool_call(body, call)) {
+          j = message(*t, "assistant", body);
+          last_call = call.name;
+          last_id = "call" + std::to_string(++n);
+        } else if (structured && parse_tool_call(body, call)) {
+          j = message(*t, "assistant", trim(visible_text(body, false)));
+          json args = json::object();
+          for (auto &kv : call.args) args[kv.first] = kv.second;
+          json fn = json::object({{"name", call.name}});
+          fn["arguments"] = t->caps.supports_object_arguments ? args : json::make(args.dump_safe());
+          last_call = call.name;
+          last_id = "call" + std::to_string(++n);
+          json tc = json::object({{"type", "function"}, {"id", last_id}});
+          tc["function"] = fn;
+          json calls = json::array();
+          calls.push_back(tc);
+          j["tool_calls"] = calls;
+        } else {
+          j = message(*t, "assistant", body);
+        }
+        if (!reasoning.empty()) j["reasoning_content"] = reasoning;
+        msgs.push_back(j);
+      } else if (m->role == Role::Tool) {
+        if (structured && !last_id.empty()) {
+          json j = message(*t, "tool", m->text);
+          j["name"] = last_call;
+          j["tool_call_id"] = last_id;
+          msgs.push_back(j);
+        } else {
+          msgs.push_back(message(*t, "user", "Result of the action:\n" + m->text));
+        }
+      }
+    }
+    json inp = json::object();
+    inp["messages"] = msgs;
+    inp["add_generation_prompt"] = true;
+    inp["enable_thinking"] = think;
+    if (structured) inp["tools"] = impl_->tools;
+
+    jinja::context ctx(t->src);
+    jinja::global_from_json(ctx, inp, true);
+    // Fallback tool instructions carry tag tokens the model expects to see as tags.
+    if (tools && !structured && t->caps.supports_system_role)
+      jinja::value_mark_input(ctx.get_val("messages")->at(0)->at("content"), 0);
+    ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(impl_->bos));
+    ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(impl_->eos));
+    jinja::runtime rt(ctx);
+    auto parts = jinja::runtime::gather_string_parts(rt.execute(t->prog));
+    std::vector<PromptPart> out;
+    for (auto &p : parts->val_str.parts) out.push_back({p.val, p.is_input()});
+    return out;
+  };
+
+  try {
+    return build(native_tools);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "matrixchat: chat template error: %s\n", e.what());
+  }
+  if (native_tools) {
+    sys = with_tools(system);
+    try {
+      return build(false);
+    } catch (const std::exception &) {
+    }
+  }
+
+  // Fall back to llama.cpp's built-in templates.
+  std::vector<llama_chat_message> chat{{"system", sys.c_str()}};
+  size_t total = sys.size();
+  for (const Message *m : turns) {
+    chat.push_back({m->role == Role::Assistant ? "assistant" : "user", m->text.c_str()});
+    total += m->text.size();
+  }
+  std::string out(total * 2 + 1024, '\0');
+  const char *name = impl_->src.empty() ? "chatml" : impl_->src.c_str();
+  int len = llama_chat_apply_template(name, chat.data(), chat.size(), true, &out[0], (int)out.size());
+  if (len < 0) {
+    name = "chatml";
+    len = llama_chat_apply_template(name, chat.data(), chat.size(), true, &out[0], (int)out.size());
+  }
+  if (len > (int)out.size()) {
+    out.resize(len);
+    len = llama_chat_apply_template(name, chat.data(), chat.size(), true, &out[0], (int)out.size());
+  }
+  out.resize(len > 0 ? len : 0);
+  return {{out, false}};
+}
