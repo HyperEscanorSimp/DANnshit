@@ -4,6 +4,7 @@
 #include "store.h"
 #include "tasks.h"
 #include "tools.h"
+#include "update.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -129,6 +130,27 @@ struct Canvas {
   void rect(int x, int y, int rw, int rh, uint32_t c) {
     int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(w, x + rw), y1 = std::min(h, y + rh);
     for (int j = y0; j < y1; j++) std::fill(px + j * w + x0, px + j * w + std::max(x0, x1), c);
+  }
+  // Fills a rectangle with anti-aliased rounded corners.
+  void round_rect(int x, int y, int rw, int rh, int rad, uint32_t c) {
+    rad = std::max(0, std::min(rad, std::min(rw, rh) / 2));
+    rect(x, y + rad, rw, rh - 2 * rad, c);
+    rect(x + rad, y, rw - 2 * rad, rad, c);
+    rect(x + rad, y + rh - rad, rw - 2 * rad, rad, c);
+    for (int j = 0; j < rad; j++)
+      for (int i = 0; i < rad; i++) {
+        float dx = rad - i - 0.5f, dy = rad - j - 0.5f;
+        float cov = std::clamp(rad + 0.5f - std::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
+        int a = (int)(cov * 255);
+        if (!a) continue;
+        int xs[2] = {x + i, x + rw - 1 - i}, ys[2] = {y + j, y + rh - 1 - j};
+        for (int py : ys)
+          for (int px_ : xs)
+            if (px_ >= 0 && px_ < w && py >= 0 && py < h) {
+              uint32_t &d = px[py * w + px_];
+              d = a == 255 ? c : mix(d, c, a);
+            }
+      }
   }
   // Scales a colour by k/256, two channels at a time.
   static inline uint32_t scale(uint32_t c, uint32_t k) {
@@ -275,6 +297,21 @@ struct App {
 
   bool stopped = false;
   Permissions perms;
+  bool saving = false;
+  Updater updater;
+  bool restart = false;
+  float restart_at = -1;
+  int eta_seen = -1;
+  float eta_at = 0;
+
+  std::string eta_text() {
+    int e = llm->eta();
+    if (e < 0) return "";
+    if (e != eta_seen) eta_seen = e, eta_at = time_s;
+    int left = std::max(1, e - (int)(time_s - eta_at));
+    if (left >= 60) return "  ETA " + std::to_string(left / 60) + "m " + std::to_string(left % 60) + "s";
+    return "  ETA " + std::to_string(left) + "s";
+  }
 
   // Recurring tasks share the model with the chat and run one at a time while idle.
   Tasks tasks;
@@ -284,7 +321,8 @@ struct App {
   std::string task_log;
   int task_steps = 0;
   time_t task_check = 0;
-  std::string deferred;  // user message waiting for a task to stop
+  std::vector<std::string> queued;  // user input waiting for the model
+  std::vector<int> task_queue;      // tasks the user asked to run next
   int review_task = 0;   // task whose queued action is being confirmed
   ToolCall review_call;
   int always_x = -1000, always_y = 0, reviewed = 0;
@@ -341,14 +379,10 @@ struct App {
   void end_task() {
     int id = task_id;
     task_id = 0;
+    runs_away++;
     if (tasks.find(id)) {
       if (task_abort) {
-        if (!deferred.empty() && !task_acted) {
-          tasks.find(id)->next = time(nullptr) + 30;
-          tasks.save();
-        } else {
-          tasks.log(id, trim(task_log + "\n(stopped)"));
-        }
+        tasks.log(id, trim(task_log + "\n(stopped)"));
       } else {
         tasks.log(id, task_log.empty() ? "(no output)" : trim(task_log));
         if (!task_queued) quiet_notice("Task " + std::to_string(id) + " finished. /task results " + std::to_string(id) + " shows it.");
@@ -356,18 +390,41 @@ struct App {
     }
     if (review_after) {
       review_after = false;
-      if (deferred.empty()) review_next();
+      review_next();
     }
-    if (!deferred.empty()) {
-      std::string d;
-      d.swap(deferred);
-      std::string keep = input;
-      size_t kc = cursor;
-      input = d;
-      cursor = d.size();
-      submit();
-      if (input.empty()) input = keep, cursor = kc;
+  }
+
+  time_t last_input = time(nullptr);
+  int runs_away = 0;
+
+  // After a long absence, tell the user what the tasks did meanwhile.
+  void user_back() {
+    time_t now = time(nullptr);
+    if (runs_away >= 2 && now - last_input >= 3600) {
+      std::string o = tasks.summary(last_input);
+      if (!o.empty()) quiet_notice(o);
     }
+    last_input = now;
+    runs_away = 0;
+  }
+
+  // Sends the next queued message once the model is free.
+  void drain_queue() {
+    if (queued.empty() || task_id || busy() || llm->state() == LlmState::Loading || llm->state() == LlmState::Busy)
+      return;
+    std::string d = queued.front();
+    queued.erase(queued.begin());
+    std::string keep = input;
+    size_t kc = cursor;
+    input = d;
+    cursor = d.size();
+    submit();
+    if (!input.empty()) {
+      queued.clear();
+      if (!keep.empty()) input = keep, cursor = kc;
+      return;
+    }
+    input = keep, cursor = kc;
   }
 
   void task_done(const std::string &err) {
@@ -388,7 +445,7 @@ struct App {
       task_log += "Stopped after 5 actions.\n";
       return end_task();
     }
-    if (call.name == "write_file" && t->progress_pinned && !t->progress.empty()) {
+    if (writes_file(call.name) && t->progress_pinned && !t->progress.empty()) {
       auto base = [](const std::string &p) { return p.substr(p.find_last_of('/') + 1); };
       if (base(trim(call.args["path"])) == base(t->progress)) call.args["path"] = t->progress;
     }
@@ -432,7 +489,7 @@ struct App {
     task_log += "Ran approved action: " + brief(act.summary) + "\n";
     task_acted = true;
     pending = act;
-    run_pending();
+    run_pending("", true);
   }
 
   static constexpr const char *kCutOff = "Action failed: the model's action was cut off or malformed, so nothing was run.";
@@ -441,7 +498,7 @@ struct App {
 
   void remember_progress(int id) {
     Task *t = tasks.find(id);
-    if (!t || pending.tool != "write_file" || t->progress == pending.a) return;
+    if (!t || !writes_file(pending.tool) || t->progress == pending.a) return;
     if (!t->progress.empty() && t->progress_pinned) return;
     t->progress = pending.a;
     tasks.save();
@@ -453,24 +510,27 @@ struct App {
     task_log += (failed ? "Action failed (" + pending.tool + "): " : std::string()) + res + "\n";
     task_msgs.push_back({Role::Tool, res, 0, ""});
     if (!failed) remember_progress(task_id);
-    if (task_abort || !tasks.find(task_id) || (failed && pending.tool == "write_file")) end_task();
+    Task *t = tasks.find(task_id);
+    if (task_abort || !t || (writes_file(pending.tool) && (failed || !multi_step(t->prompt)))) end_task();
     else task_reply();
   }
 
   // A non-empty `permitted` names the source of an action allowed by the user's permissions.
-  void run_pending(const std::string &permitted = "") {
+  void run_pending(const std::string &permitted = "", bool keep_backup = false) {
     working = true;
     worker_done = false;
     Action act = pending;
-    Permissions allowed = permitted.empty() ? Permissions() : perms;
-    worker = std::thread([this, act, allowed, permitted]() mutable {
+    Permissions allowed = perms;
+    worker = std::thread([this, act, allowed, permitted, keep_backup]() mutable {
       if (permitted.empty()) {
-        worker_result = run_action(act);
+        std::string err = keep_backup ? allowed.backup(act) : "";
+        worker_result = err.empty() ? run_action(act) : "Error: " + err;
       } else {
         // Check again right before running in case the paths changed.
         Action again = act;
         if (allowed.approve(again) && again.a == act.a && again.b == act.b) {
-          worker_result = run_action(again);
+          std::string err = allowed.backup(again);
+          worker_result = err.empty() ? run_action(again) : "Error: " + err;
           allowed.log(permitted, again, worker_result);
         } else {
           worker_result = "Error: the path changed, so this action needs confirmation.";
@@ -566,7 +626,7 @@ struct App {
       tasks.save();
       if (!t) return;
       if (!yes) {
-        tasks.log(id, "Declined: " + pending.summary);
+        tasks.log(id, "Declined: " + brief(pending.summary));
         notice("Declined the action for task " + std::to_string(id) + ".");
         return;
       }
@@ -583,18 +643,44 @@ struct App {
       return;
     }
     if (!yes) {
-      finish_action("The user declined this action: " + brief(pending.summary), false);
+      if (saving) {
+        saving = false;
+        notice("Not saved.");
+      } else {
+        finish_action("The user declined this action: " + brief(pending.summary), false);
+      }
       return;
     }
     run_pending();
   }
 
   void action_done(const std::string &result) {
-    if (result.rfind("Error: ", 0) != 0) return finish_action(result, true);
-    bool stop = pending.tool == "write_file";
+    if (result.rfind("Error: ", 0) != 0) {
+      bool more = true;
+      if (writes_file(pending.tool)) {
+        more = false;
+        for (size_t i = msgs.size(); i-- > 0;)
+          if (msgs[i].role == Role::User) {
+            more = multi_step(msgs[i].text);
+            break;
+          }
+      }
+      return finish_action(result, more);
+    }
+    bool stop = writes_file(pending.tool);
     finish_action(result, false);
     notice("Action failed (" + pending.tool + "): " + result.substr(7));
     if (!stop) start_reply();
+  }
+
+  // Whether a request likely needs another action after a file write.
+  static bool multi_step(const std::string &prompt) {
+    std::string l = " " + lower(prompt) + " ";
+    for (const char *w : {" then ", " after that", " afterwards", " files ", " and open", " and read", " and run",
+                          " and create", " and write", " and make", " and save", " and copy", " and move",
+                          " and delete", " each "})
+      if (l.find(w) != std::string::npos) return true;
+    return false;
   }
 
   void finish_action(const std::string &result, bool proceed) {
@@ -606,6 +692,16 @@ struct App {
     dirty = true;
     follow = true;
     if (proceed) start_reply();
+  }
+
+  static std::string action_progress(const std::string &raw) {
+    size_t at = raw.rfind("<tool_call>");
+    if (at == std::string::npos) at = raw.rfind("<|tool_call_start|>");
+    if (at == std::string::npos) return "";
+    bool write = raw.find("write_file", at) != std::string::npos || raw.find("append_file", at) != std::string::npos ||
+                 raw.find("edit_file", at) != std::string::npos;
+    return std::string(write ? "writing file contents... " : "preparing action... ") +
+           std::to_string(raw.size() - at) + " characters";
   }
 
   static void refresh_view(Message &m, bool streaming) {
@@ -630,6 +726,12 @@ struct App {
 
   std::string input;
   size_t cursor = 0;
+  std::vector<std::string> inputs;  // earlier inputs for recall
+  int recall = -1;
+  std::string draft, clip;
+  std::vector<std::string> completions;
+  size_t completion = 0;
+  std::string completed;
   bool running = true;
 
   int cols = 52, lh = 30, plane_w = 0, view_h = 0;
@@ -713,7 +815,7 @@ struct App {
 
   // ---------- Maximize / restore ----------
 
-  Atom wm_state = 0, max_h = 0, max_v = 0;
+  Atom wm_state = 0, fullscreen = 0;
   bool maximized = false, wm_max = false;
   int saved_x = 0, saved_y = 0, saved_w = 0, saved_h = 0;
   int max_bx = 0, max_by = 0, max_bw = 0, max_bh = 0;
@@ -738,7 +840,7 @@ struct App {
   void read_maximized() {
     if (!wm_max) return;
     auto st = atoms(win, wm_state);
-    maximized = std::count(st.begin(), st.end(), max_h) && std::count(st.begin(), st.end(), max_v);
+    maximized = std::count(st.begin(), st.end(), fullscreen) > 0;
   }
 
   void toggle_maximize() {
@@ -751,13 +853,17 @@ struct App {
       e.xclient.message_type = wm_state;
       e.xclient.format = 32;
       e.xclient.data.l[0] = maximized ? 0 : 1;
-      e.xclient.data.l[1] = max_h;
-      e.xclient.data.l[2] = max_v;
+      e.xclient.data.l[1] = fullscreen;
+      e.xclient.data.l[2] = 0;
       e.xclient.data.l[3] = 1;
       XSendEvent(dpy, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
       XFlush(dpy);
       return;
     }
+    // Without fullscreen support, drop the decorations and cover the whole screen.
+    Atom motif = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
+    long hints[5] = {2, 0, maximized ? 1 : 0, 0, 0};
+    XChangeProperty(dpy, win, motif, motif, 32, PropModeReplace, (unsigned char *)hints, 5);
     if (maximized) {
       XMoveResizeWindow(dpy, win, saved_x, saved_y, saved_w, saved_h);
     } else {
@@ -767,6 +873,7 @@ struct App {
       saved_h = H;
       int scr = DefaultScreen(dpy);
       XMoveResizeWindow(dpy, win, 0, 0, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr));
+      XRaiseWindow(dpy, win);
     }
     maximized = !maximized;
   }
@@ -1008,14 +1115,35 @@ struct App {
         reviewed = 0;
         notice(r);
       } else {
-        action_done(worker_result);
+        if (saving) {
+          saving = false;
+          notice(worker_result);
+        } else {
+          action_done(worker_result);
+        }
       }
     }
 
+    bool installed = false;
+    std::string up = updater.poll(installed);
+    if (!up.empty()) quiet_notice(up);
+    if (installed) restart_at = time_s + 2;
+    if (restart_at >= 0 && time_s >= restart_at && !task_id && !busy() && queued.empty() && task_queue.empty() &&
+        input.empty() && !dl.active() && !picking && !listing) {
+      restart = true;
+      running = false;
+      return;
+    }
+    drain_queue();
+    while (!task_queue.empty() && queued.empty() && !task_id && !busy() && llm->state() == LlmState::Ready) {
+      int id = task_queue.front();
+      task_queue.erase(task_queue.begin());
+      if (Task *t = tasks.find(id)) start_task(*t);
+    }
     time_t now = time(nullptr);
     if (now != task_check) {
       task_check = now;
-      if (!task_id && !busy() && llm->state() == LlmState::Ready)
+      if (!task_id && queued.empty() && restart_at < 0 && !busy() && llm->state() == LlmState::Ready)
         if (Task *t = tasks.due(now)) start_task(*t);
     }
 
@@ -1323,13 +1451,25 @@ struct App {
       case LlmState::Empty: status = "no model"; break;
       case LlmState::Loading: status = "loading model..."; break;
       case LlmState::Ready: status = model_desc; break;
-      case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + "  (Esc to stop)"; break;
+      case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
     if (working) status = "running action...";
-    if (task_id) status = "running task " + std::to_string(task_id) + " in the background  (Esc to stop)";
+    if (active >= 0) {
+      std::string p = action_progress(msgs[active].text);
+      if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
+    }
+    if (task_id) {
+      std::string p = task_gen && !task_msgs.empty() ? action_progress(task_msgs.back().text) : "";
+      status = "running task " + std::to_string(task_id) + (p.empty() ? " in the background" : ": " + p) +
+               (task_gen ? eta_text() : "") + "  (Esc to stop)";
+    }
+    if (!queued.empty() || !task_queue.empty())
+      status = "[" + std::to_string(queued.size() + task_queue.size()) + " queued]  " + status;
     if (!tasks.queue.empty() && !confirming)
       status = "[" + std::to_string(tasks.queue.size()) + " task action(s) to review: /task review]   " + status;
+    if (updater.state() == UpdateState::Building) status = "[" + updater.progress() + "]  " + status;
+    else if (restart_at >= 0) status = "[update ready, restarting when idle]  " + status;
     if (confirming) status = "waiting for your confirmation";
     if (!follow) status += "   [scrolled back - Ctrl+End to return]";
     const char *label = maximized ? "Restore (F11)" : "Maximize (F11)";
@@ -1339,8 +1479,8 @@ struct App {
     max_bx = W - u(14) - max_bw;
     max_by = view_h + u(3);
     cv.text(small, status, u(18), view_h + u(22), kDim, max_bx - u(10));
-    cv.rect(max_bx, max_by, max_bw, max_bh, kDim);
-    cv.rect(max_bx + 1, max_by + 1, max_bw - 2, max_bh - 2, 0x020A04);
+    cv.round_rect(max_bx, max_by, max_bw, max_bh, u(8), kDim);
+    cv.round_rect(max_bx + 1, max_by + 1, max_bw - 2, max_bh - 2, u(8) - 1, 0x020A04);
     int ix = max_bx + u(8), iy = max_by + (max_bh - icon) / 2;
     auto box = [&](int x, int y, int n) {
       cv.rect(x, y, n, n, kGreen);
@@ -1356,13 +1496,15 @@ struct App {
     cv.text(small, label, ix + icon + u(8), max_by + (max_bh - small.height) / 2 + small.asc, kGreen);
 
     int bx = u(14), by = view_h + u(32), bw = W - 2 * bx, bh = u(46);
-    cv.rect(bx, by, bw, bh, kGreen);
-    cv.rect(bx + 1, by + 1, bw - 2, bh - 2, 0x020A04);
+    int rad = u(16), edge = std::max(1, u(2)), pad = u(18);
+    cv.round_rect(bx, by, bw, bh, rad, kGreen);
+    cv.round_rect(bx + edge, by + edge, bw - 2 * edge, bh - 2 * edge, rad - edge, 0x020A04);
     int base = by + (bh - small.height) / 2 + small.asc;
-    int x = cv.text(small, "> ", bx + 12, base, kGreen);
-    int avail = (bx + bw - 12 - x) / small.adv;
+    int x = cv.text(small, "> ", bx + pad, base, kGreen);
+    int avail = (bx + bw - pad - x) / small.adv;
     if (input.empty()) {
-      cv.text(small, "Ask anything...  /help for commands", x, base, 0x1E6A34, bx + bw - 12);
+      cv.text(small, task_id || active >= 0 ? "Type to queue a message..." : "Ask anything...  /help for commands", x,
+              base, 0x1E6A34, bx + bw - pad);
       if ((int)(time_s * 2) % 2 == 0) cv.rect(x, base - small.asc, 2, small.height, kGreen);
       return;
     }
@@ -1451,7 +1593,7 @@ struct App {
   }
 
   std::string system_prompt() {
-    std::string s = store.personality;
+    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.";
     if (!store.memory.empty()) {
       s += "\n\nThings you remember about the user:";
       for (auto &m : store.memory) s += "\n- " + m;
@@ -1569,12 +1711,24 @@ struct App {
       for (auto &t : tasks.list) o += "\n" + describe(t);
       return notice(o);
     }
-    if (sub == "every" || sub == "at") {
+    if (sub == "every" || sub == "at" || sub == "now") {
       std::string err;
       int id = tasks.add(arg, now, err);
-      return notice(id ? "Scheduled task " + describe(*tasks.find(id)) : err);
+      if (!id) return notice(err);
+      if (sub == "now") {
+        task_queue.push_back(id);
+        return notice("Queued task " + describe(*tasks.find(id)));
+      }
+      return notice("Scheduled task " + describe(*tasks.find(id)));
+    }
+    if (sub == "summary") {
+      int hours = rest.empty() ? 12 : std::atoi(rest.c_str());
+      if (hours < 1 || hours > 24 * 30) return notice("Usage: /task summary [hours]");
+      std::string o = tasks.summary(now - hours * 3600);
+      return notice(o.empty() ? "No tasks ran in the last " + std::to_string(hours) + " hours." : o);
     }
     if (sub == "review" || sub == "queue") {
+      if (busy() && !task_id) return notice("Wait for the current reply to finish.");
       if (!task_id) return review_next();
       review_after = true;
       return notice("Reviewing once task " + std::to_string(task_id) + " finishes.");
@@ -1586,19 +1740,28 @@ struct App {
     if (sub == "pause") {
       t->paused = true;
       tasks.save();
+      task_queue.erase(std::remove(task_queue.begin(), task_queue.end(), id), task_queue.end());
       if (task_id == id) abort_task();
       notice("Paused task " + std::to_string(id) + ".");
     } else if (sub == "resume") {
       t->paused = false;
-      tasks.advance(*t, now);
+      if (t->every == 0 && t->at < 0) t->next = now;
+      else tasks.advance(*t, now);
       tasks.save();
       notice("Resumed task " + describe(*t));
     } else if (sub == "delete" || sub == "remove") {
       tasks.remove(id);
+      task_queue.erase(std::remove(task_queue.begin(), task_queue.end(), id), task_queue.end());
       if (task_id == id) abort_task();
       notice("Deleted task " + std::to_string(id) + ".");
     } else if (sub == "run") {
-      if (task_id || llm->state() != LlmState::Ready) return notice("The model is busy or not loaded.");
+      if (llm->state() == LlmState::Empty) return notice("Load a model first.");
+      if (task_id || busy() || llm->state() != LlmState::Ready || !queued.empty()) {
+        if (task_id == id || std::find(task_queue.begin(), task_queue.end(), id) != task_queue.end())
+          return notice("Task " + std::to_string(id) + " is already running or queued.");
+        task_queue.push_back(id);
+        return notice("Queued task " + std::to_string(id) + ".");
+      }
       start_task(*t);
     } else if (sub == "results") {
       std::string r = tasks.results(id, 3);
@@ -1689,13 +1852,23 @@ struct App {
           "/permissions       let some file actions run without asking\n"
           "/task every 30m <prompt>  repeat a prompt on an interval\n"
           "/task at 09:00 <prompt>   run a prompt daily\n"
+          "/task now <prompt>        queue a one-off task\n"
           "/tasks             list recurring tasks\n"
           "/task pause|resume|delete|run|results|revoke <n>\n"
           "/task progress <n> <file>  keep a progress file updated\n"
+          "/task summary [h]  summarize what tasks did in the last hours\n"
           "/task review       approve or decline queued task actions\n"
+          "/backups [restore <n>]  list or restore backed-up files\n"
+          "/save <file>       save the last reply to a file\n"
+          "/copy [n]          copy the last reply (or the nth most recent)\n"
+          "/retry             send your last message again\n"
+          "/update [rollback] install the latest version of this app\n"
+          "/queue [clear]     show or clear queued messages and tasks\n"
           "/clear             erase conversation history\n"
           "/quit              exit\n"
-          "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply. F11 maximizes or restores.");
+          "Messages typed while the model is busy are queued.\n"
+          "Tab completes commands. Ctrl+Up/Down recalls earlier inputs. Ctrl+C copies the last reply.\n"
+          "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply. F11 toggles fullscreen.");
     } else if (cmd == "/memory") {
       if (lower(arg) == "clear") {
         store.memory.clear();
@@ -1810,6 +1983,94 @@ struct App {
                              : "PC actions are off.");
     } else if (cmd == "/permissions" || cmd == "/permission") {
       permission_command(arg);
+    } else if (cmd == "/queue") {
+      if (lower(arg) == "clear") {
+        queued.clear();
+        for (int id : task_queue)
+          if (Task *t = tasks.find(id); t && t->every == 0 && t->at < 0) t->paused = true;
+        if (!task_queue.empty()) tasks.save();
+        task_queue.clear();
+        notice("Queue cleared.");
+      } else if (queued.empty() && task_queue.empty()) {
+        notice("Nothing is queued.");
+      } else {
+        std::string o = "Queued:";
+        for (auto &q : queued) o += "\n- " + brief(q);
+        for (int id : task_queue) o += "\n- task " + std::to_string(id);
+        notice(o + "\n/queue clear empties the queue.");
+      }
+    } else if (cmd == "/save") {
+      if (arg.empty()) {
+        notice("Usage: /save <file.txt> saves the last reply to a file.");
+      } else {
+        std::string text;
+        for (size_t i = msgs.size(); i-- > 0 && text.empty();)
+          if (msgs[i].role == Role::Assistant) text = trim(msgs[i].view);
+        if (text.empty()) notice("There is no reply to save yet.");
+        else {
+          pending = plan_action({"write_file", {{"path", arg}, {"content", text + "\n"}}});
+          if (!pending.error.empty()) notice("Could not save: " + pending.error);
+          else {
+            saving = true;
+            if (pending.summary.rfind("Overwrite", 0) != 0) {
+              run_pending();
+            } else {
+              confirming = true;
+              panel_off = 0;
+              confirm_at = time_s;
+            }
+          }
+        }
+      }
+    } else if (cmd == "/update") {
+      std::string a = lower(arg);
+      if (a.empty()) {
+        std::string err = updater.start();
+        notice(err.empty() ? "Updating from " + updater.install().branch + " in the background..." : err);
+      } else if (a == "rollback") {
+        std::string err = updater.rollback();
+        if (err.empty()) {
+          restart_at = time_s + 2;
+          notice("Restored the previous version. Matrix Chat will restart when it is idle.");
+        } else {
+          notice(err);
+        }
+      } else {
+        notice("Usage: /update or /update rollback");
+      }
+    } else if (cmd == "/backups" || cmd == "/backup") {
+      auto list = perms.backups();
+      std::string a = lower(arg);
+      if (arg.empty()) {
+        if (list.empty()) notice("No backups yet. Files changed without asking in granted folders are backed up here.");
+        else {
+          std::string o = "Recent backups:";
+          for (size_t i = 0; i < list.size() && i < 10; i++)
+            o += "\n" + std::to_string(i + 1) + ". " + list[i].when + "  " + list[i].path;
+          notice(o + "\n/backups restore <n> puts one back.");
+        }
+      } else {
+        int i = a.rfind("restore ", 0) == 0 ? index_arg(trim(a.substr(8)), std::min<size_t>(list.size(), 10)) : -1;
+        if (i < 0) notice("Usage: /backups restore <number from /backups>");
+        else {
+          std::string err = perms.restore(list[i]);
+          notice(err.empty() ? "Restored " + list[i].path + " from " + list[i].when + "." : err);
+        }
+      }
+    } else if (cmd == "/copy") {
+      copy_reply(arg);
+    } else if (cmd == "/retry") {
+      std::string last;
+      for (size_t i = msgs.size(); i-- > 0 && last.empty();)
+        if (msgs[i].role == Role::User) last = msgs[i].text;
+      if (last.empty()) notice("There is no message to retry.");
+      else if (llm->state() != LlmState::Ready) notice("Load a model first.");
+      else {
+        msgs.push_back({Role::User, last, last.size(), last});
+        store.append_history(msgs.back());
+        tool_steps = 0;
+        start_reply();
+      }
     } else if (cmd == "/task" || cmd == "/tasks") {
       task_command(arg);
     } else if (cmd == "/clear") {
@@ -1825,22 +2086,145 @@ struct App {
     return true;
   }
 
+  void remember_input(const std::string &line) {
+    recall = -1;
+    if (inputs.empty() || inputs.back() != line) inputs.push_back(line);
+    if (inputs.size() > 100) inputs.erase(inputs.begin());
+  }
+
+  void recall_input(int dir) {
+    if (inputs.empty()) return;
+    if (recall < 0) {
+      if (dir > 0) return;
+      draft = input;
+      recall = (int)inputs.size();
+    }
+    recall = std::max(0, recall + dir);
+    if (recall >= (int)inputs.size()) {
+      recall = -1;
+      input = draft;
+    } else {
+      input = inputs[recall];
+    }
+    cursor = input.size();
+  }
+
+  void copy_text(const std::string &t) {
+    clip = t;
+    XSetSelectionOwner(dpy, clipboard, win, CurrentTime);
+    XSetSelectionOwner(dpy, XA_PRIMARY, win, CurrentTime);
+  }
+
+  void copy_reply(const std::string &arg) {
+    int n = arg.empty() ? 1 : std::atoi(arg.c_str());
+    if (n < 1) return notice("Usage: /copy [n] copies the last reply, or the nth most recent one.");
+    for (size_t i = msgs.size(); i-- > 0;) {
+      if ((int)i == active || msgs[i].role != Role::Assistant) continue;
+      std::string t = trim(msgs[i].view);
+      if (t.empty() || --n > 0) continue;
+      copy_text(t);
+      return notice("Copied the reply to the clipboard.");
+    }
+    notice("There is no such reply to copy.");
+  }
+
+  void serve_clip(XSelectionRequestEvent &rq) {
+    XEvent e{};
+    e.xselection.type = SelectionNotify;
+    e.xselection.requestor = rq.requestor;
+    e.xselection.selection = rq.selection;
+    e.xselection.target = rq.target;
+    e.xselection.time = rq.time;
+    e.xselection.property = None;
+    Atom prop = rq.property ? rq.property : rq.target;
+    Atom targets = XInternAtom(dpy, "TARGETS", False);
+    if (rq.target == targets) {
+      Atom list[] = {targets, utf8, XA_STRING};
+      XChangeProperty(dpy, rq.requestor, prop, XA_ATOM, 32, PropModeReplace, (unsigned char *)list, 3);
+      e.xselection.property = prop;
+    } else if (rq.target == utf8 || rq.target == XA_STRING) {
+      XChangeProperty(dpy, rq.requestor, prop, rq.target, 8, PropModeReplace, (const unsigned char *)clip.data(),
+                      (int)clip.size());
+      e.xselection.property = prop;
+    }
+    XSendEvent(dpy, rq.requestor, False, 0, &e);
+  }
+
+  void complete() {
+    if (input.empty() || input[0] != '/') return;
+    if (!completions.empty() && input == completed) {
+      completion = (completion + 1) % completions.size();
+      input = completed = completions[completion];
+      cursor = input.size();
+      return;
+    }
+    static const std::vector<std::string> cmds = {
+        "/backups", "/clear", "/copy", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/permissions",
+        "/personality", "/queue", "/quit", "/remember", "/retry", "/save", "/task", "/tasks", "/template",
+        "/tools", "/update"};
+    static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
+        {"/task", {"at", "delete", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary"}},
+        {"/permissions", {"grant", "log", "mkdir", "revoke"}},
+        {"/model", {"choose", "delete"}},
+        {"/tools", {"off", "on"}},
+        {"/update", {"rollback"}},
+        {"/queue", {"clear"}},
+        {"/backups", {"restore"}},
+        {"/memory", {"clear"}},
+        {"/forget", {"all"}},
+        {"/personality", {"reset"}},
+        {"/template", kFormats}};
+    std::vector<std::string> options;
+    size_t sp = input.find(' ');
+    if (sp == std::string::npos) {
+      options = cmds;
+    } else {
+      std::string c = lower(input.substr(0, sp));
+      for (auto &s : subs)
+        if (s.first == c)
+          for (auto &o : s.second) options.push_back(c + " " + o);
+    }
+    std::string typed = lower(input);
+    completions.clear();
+    for (auto &o : options)
+      if (o.rfind(typed, 0) == 0) completions.push_back(o);
+    if (completions.empty()) return;
+    completion = 0;
+    if (completions.size() == 1) {
+      input = completions[0] + " ";
+      completions.clear();
+    } else {
+      std::string common = completions[0];
+      for (auto &o : completions) {
+        size_t k = 0;
+        while (k < common.size() && k < o.size() && common[k] == o[k]) k++;
+        common.resize(k);
+      }
+      input = completed = common.size() > typed.size() ? common : completions[0];
+      if (input != completions[0]) completion = completions.size() - 1;
+    }
+    cursor = input.size();
+  }
+
   void submit() {
     std::string line = trim(input);
     if (line.empty()) return;
-    if (task_id && !confirming) {
+    if (!confirming && (task_id || active >= 0 || working)) {
       std::string c = lower(line.substr(0, line.find(' ')));
-      if (!deferred.empty()) return;
-      if (c == "/task" || c == "/tasks" || c == "/help" || c == "/quit" || c == "/exit") {
+      if (c == "/quit" || c == "/exit") {
+        running = false;
+        return;
+      }
+      if (c == "/task" || c == "/tasks" || c == "/help" || c == "/queue" || c == "/update" || c == "/copy") {
         input.clear();
         cursor = 0;
         command(line);
         return;
       }
-      deferred = line;
+      queued.push_back(line);
       input.clear();
       cursor = 0;
-      abort_task();
+      notice("Queued: " + brief(line));
       return;
     }
     if (!confirming && (lower(line) == "/quit" || lower(line) == "/exit")) {
@@ -1918,7 +2302,24 @@ struct App {
         case XK_u: input.clear(); cursor = 0; return;
         case XK_a: cursor = 0; return;
         case XK_e: cursor = input.size(); return;
-        case XK_c: stop_reply(); return;
+        case XK_c:
+          if (active >= 0) stop_reply();
+          else if (!input.empty()) copy_text(input);
+          else copy_reply("");
+          return;
+        case XK_Up:
+        case XK_p: recall_input(-1); return;
+        case XK_Down:
+        case XK_n: recall_input(1); return;
+        case XK_BackSpace:
+        case XK_w: {
+          size_t p = cursor;
+          while (p > 0 && input[p - 1] == ' ') p--;
+          while (p > 0 && input[p - 1] != ' ') p--;
+          input.erase(p, cursor - p);
+          cursor = p;
+          return;
+        }
         case XK_o:
           if (!busy() && !task_id) choose_model();
           return;
@@ -1930,7 +2331,13 @@ struct App {
     }
     switch (ks) {
       case XK_Return:
-      case XK_KP_Enter: submit(); return;
+      case XK_KP_Enter: {
+        std::string line = trim(input);
+        submit();
+        if (!line.empty() && input.empty()) remember_input(line);
+        return;
+      }
+      case XK_Tab: complete(); return;
       case XK_Escape:
         if (active >= 0) stop_reply();
         else if (task_id) abort_task();
@@ -2010,10 +2417,9 @@ struct App {
     XSetWMNormalHints(dpy, win, &sh);
     XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask | PropertyChangeMask);
     wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
-    max_h = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
-    max_v = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    fullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
     auto supported = atoms(DefaultRootWindow(dpy), XInternAtom(dpy, "_NET_SUPPORTED", False));
-    wm_max = std::count(supported.begin(), supported.end(), max_h) && std::count(supported.begin(), supported.end(), max_v);
+    wm_max = std::count(supported.begin(), supported.end(), fullscreen) > 0;
     wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     clipboard = XInternAtom(dpy, "CLIPBOARD", False);
     utf8 = XInternAtom(dpy, "UTF8_STRING", False);
@@ -2027,12 +2433,15 @@ struct App {
     XMapWindow(dpy, win);
     resize(W, H);
 
+    updater.init(store.data_dir, self_exe());
+    updater.check();
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
     msgs = store.load_history();
     for (auto &m : msgs) {
       refresh_view(m, false);
       m.shown = m.view.size();
+      if (m.role == Role::User) remember_input(m.text);
     }
     if (msgs.empty())
       notice("Welcome to Matrix Chat. Everything runs locally on this machine. Type a message below, or /help.");
@@ -2049,6 +2458,7 @@ struct App {
         XNextEvent(dpy, &e);
         if (XFilterEvent(&e, None)) continue;
         active_until = time_s + 1.0f;
+        if (e.type == KeyPress || e.type == ButtonPress) user_back();
         switch (e.type) {
           case KeyPress: key(e.xkey); break;
           case ButtonPress:
@@ -2081,6 +2491,7 @@ struct App {
             if (e.xconfigure.width != W || e.xconfigure.height != H) resize(e.xconfigure.width, e.xconfigure.height);
             break;
           case SelectionNotify: paste(e.xselection); break;
+          case SelectionRequest: serve_clip(e.xselectionrequest); break;
           case ClientMessage:
             if ((Atom)e.xclient.data.l[0] == wm_delete) running = false;
             break;
@@ -2101,7 +2512,7 @@ struct App {
       if (task_id || reviewed) {
         int id = task_id ? task_id : reviewed;
         if (tasks.find(id)) tasks.log(id, (task_id ? task_log : "Ran: " + pending.summary + "\n") + r);
-      } else {
+      } else if (!saving) {
         store.append_history({Role::Tool, r, 0, ""});
       }
     }
@@ -2109,7 +2520,9 @@ struct App {
       llm->stop();
       if (task_acted) tasks.log(task_id, trim(task_log + "(stopped)"));
       else {
-        tasks.find(task_id)->next = time(nullptr);
+        Task *t = tasks.find(task_id);
+        t->next = time(nullptr);
+        if (t->every == 0 && t->at < 0) t->paused = false;
         tasks.save();
       }
     }
@@ -2143,26 +2556,42 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "matrixchat: refusing to run as root. Start it as your normal user.\n");
     return 1;
   }
-  App app;
   std::string arg;
   if (argc > 1) {
     arg = argv[1];
+    if (arg == "--version" && argc == 2) {
+      std::printf("matrixchat 2\n");
+      return 0;
+    }
     if (arg == "-h" || arg == "--help" || argc > 2) {
       std::printf("usage: matrixchat [model.gguf]\n");
       return argc > 2 ? 1 : 0;
     }
   }
-  app.store.init();
-  app.model_path = arg.empty() ? find_model(app.store) : expand_path(arg);
-  if (real_path(app.model_path) != real_path(expand_path(app.store.cfg.model))) app.store.cfg.format = "auto";
-  if (!arg.empty()) {
-    if (!is_gguf(app.model_path)) {
-      std::fprintf(stderr, "matrixchat: %s is not a GGUF model\n", arg.c_str());
-      return 1;
+  std::string again;
+  int rc;
+  {
+    App app;
+    app.store.init();
+    app.model_path = arg.empty() ? find_model(app.store) : expand_path(arg);
+    if (real_path(app.model_path) != real_path(expand_path(app.store.cfg.model))) app.store.cfg.format = "auto";
+    if (!arg.empty()) {
+      if (!is_gguf(app.model_path)) {
+        std::fprintf(stderr, "matrixchat: %s is not a GGUF model\n", arg.c_str());
+        return 1;
+      }
+      app.save_model = true;
     }
-    app.save_model = true;
+    Llm llm(app.store.cfg);
+    app.llm = &llm;
+    rc = app.run();
+    if (app.restart) again = app.updater.exe();
   }
-  Llm llm(app.store.cfg);
-  app.llm = &llm;
-  return app.run();
+  if (!again.empty()) {
+    char *args[] = {const_cast<char *>(again.c_str()), nullptr};
+    execv(again.c_str(), args);
+    std::fprintf(stderr, "matrixchat: could not restart %s\n", again.c_str());
+    return 1;
+  }
+  return rc;
 }

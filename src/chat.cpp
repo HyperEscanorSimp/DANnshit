@@ -168,7 +168,10 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
         } else if (structured && parse_tool_call(body, call)) {
           j = message(*t, "assistant", trim(visible_text(body, false)));
           json args = json::object();
-          for (auto &kv : call.args) args[kv.first] = kv.second;
+          if (call.order.size() == call.args.size())
+            for (auto &k : call.order) args[k] = call.args[k];
+          else
+            for (auto &kv : call.args) args[kv.first] = kv.second;
           json fn = json::object({{"name", call.name}});
           fn["arguments"] = t->caps.supports_object_arguments ? args : json::make(args.dump_safe());
           last_call = call.name;

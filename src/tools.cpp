@@ -24,12 +24,13 @@ using std::vector;
 
 namespace {
 
-const size_t kMaxSummary = 700, kMaxWrite = 64000, kMaxOutput = 2000;
+const size_t kMaxSummary = 700, kMaxWrite = 64000, kMaxOutput = 2000, kMaxEdit = 1 << 20;
 const int kTimeoutMs = 20000;
 
 struct Tool {
   const char *name, *desc;
   const char *p1, *d1, *p2, *d2;
+  const char *p3 = nullptr, *d3 = nullptr;
 };
 
 const char *const kPath = "Path to the file. Relative paths are relative to the user's home directory; absolute paths start with /.";
@@ -42,6 +43,10 @@ const Tool kTools[] = {
     {"read_file", "Read the text contents of a file.", "path", kPath, nullptr, nullptr},
     {"write_file", "Write text content to a file, creating or overwriting it.", "path", kPath, "content",
      "Text to write into the file."},
+    {"append_file", "Add text to the end of a file, creating the file if needed.", "path", kPath, "content",
+     "Text to add to the end of the file."},
+    {"edit_file", "Replace one exact passage of text inside an existing file.", "path", kPath, "old_text",
+     "The exact text to replace. It must appear once in the file.", "new_text", "The text to put in its place."},
     {"create_folder", "Create a new folder.", "path",
      "Path of the folder to create, relative to the home directory unless absolute.", nullptr, nullptr},
     {"copy_file", "Copy a file to a new location.", "source",
@@ -66,6 +71,7 @@ string schema(const Tool &t) {
   };
   string props = prop(t.p1, t.d1), req = q(t.p1);
   if (t.p2) props += ", " + prop(t.p2, t.d2), req += ", " + q(t.p2);
+  if (t.p3) props += ", " + prop(t.p3, t.d3), req += ", " + q(t.p3);
   return "{\"name\": " + q(t.name) + ", \"description\": " + q(t.desc) +
          ", \"parameters\": {\"type\": \"object\", \"properties\": {" + props + "}, \"required\": [" + req + "]}}";
 }
@@ -521,7 +527,69 @@ bool nonempty_dir(const string &p) {
   return !fs::is_symlink(p, ec) && is_dir(p) && !fs::is_empty(p, ec);
 }
 
+bool binary(const string &s, bool truncated) {
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = s[i];
+    if (c < 0x80) {
+      if (c == 0 || (c < 0x20 && !strchr("\t\n\r\f\v\x1b", c))) return true;
+      i++;
+      continue;
+    }
+    int n = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : -1;
+    if (n < 0) return true;
+    for (int k = 1; k <= n; k++) {
+      if (i + k >= s.size()) return !truncated;
+      if (((unsigned char)s[i + k] & 0xC0) != 0x80) return true;
+    }
+    i += n + 1;
+  }
+  return false;
+}
+
+// Reads a whole text file for editing. Returns "" or an error.
+string load_text(const string &p, string &out) {
+  int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return p + ": " + strerror(errno);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return "Not a regular file: " + p;
+  }
+  if ((size_t)st.st_size > kMaxEdit) {
+    close(fd);
+    return p + " is too large to edit";
+  }
+  out.assign((size_t)st.st_size, '\0');
+  size_t got = 0;
+  while (got < out.size()) {
+    ssize_t n = read(fd, &out[got], out.size() - got);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    got += n;
+  }
+  close(fd);
+  if (got != out.size()) return "Could not read " + p;
+  if (binary(out, false)) return p + " looks like a binary file";
+  return "";
+}
+
 }  // namespace
+
+string write_summary(const string &path, const string &content, bool overwrite, bool make_dirs) {
+  return (overwrite ? "Overwrite the existing file " : "Create the new file ") + path +
+         (make_dirs ? " (and its missing folders)" : "") + " with:\n" + content;
+}
+
+bool writes_file(const string &t) { return t == "write_file" || t == "append_file" || t == "edit_file"; }
+
+string file_write_summary(const Action &act, const string &path) {
+  string dir = fs::path(path).parent_path().string();
+  bool make = !is_dir(dir);
+  if (act.tool == "append_file")
+    return "Append to " + path + (make ? " (creating its missing folders)" : "") + ":\n" + act.b;
+  if (act.tool == "edit_file") return "Edit " + path + " by replacing:\n" + act.b + "\nwith:\n" + act.c;
+  return write_summary(path, act.b, act.summary.rfind("Overwrite", 0) == 0, make);
+}
 
 string tools_json() {
   vector<string> v;
@@ -570,7 +638,17 @@ bool parse_tool_call(const string &raw, ToolCall &out) {
     }
     ok = at(raw, i, "<function=") ? parse_xml(raw, i, t) : parse_json(raw, i, t);
   }
-  if (ok) out = std::move(t);
+  if (ok) {
+    std::vector<std::pair<size_t, string>> at_;
+    for (auto &kv : t.args) {
+      size_t k = raw.find("<parameter=" + kv.first + ">", i);
+      if (k == string::npos) k = raw.find(kv.first, i);
+      at_.push_back({k, kv.first});
+    }
+    std::sort(at_.begin(), at_.end());
+    for (auto &kv : at_) t.order.push_back(kv.second);
+    out = std::move(t);
+  }
   return ok;
 }
 
@@ -615,16 +693,16 @@ Action plan_action(const ToolCall &call) {
   if (!tool) return fail("Unknown tool: " + call.name);
   if (home().empty()) return fail("HOME is not set");
 
-  string x, y;
-  for (int n = 0; n < 2; n++) {
-    const char *p = n ? tool->p2 : tool->p1;
+  string x, y, z;
+  for (int n = 0; n < 3; n++) {
+    const char *p = n == 2 ? tool->p3 : n ? tool->p2 : tool->p1;
     if (!p) break;
     auto it = call.args.find(p);
-    bool content = !strcmp(p, "content");
+    bool content = !strcmp(p, "content") || !strcmp(p, "old_text") || !strcmp(p, "new_text");
     if (it == call.args.end() || (!content && trim(it->second).empty())) return fail(string("Missing argument: ") + p);
     for (unsigned char c : it->second)
       if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f) return fail(string("Invalid characters in ") + p);
-    (n ? y : x) = content ? it->second : trim(it->second);
+    (n == 2 ? z : n ? y : x) = content ? it->second : trim(it->second);
   }
 
   const string &t = act.tool;
@@ -701,11 +779,27 @@ Action plan_action(const ToolCall &call) {
     } else if (t == "read_file") {
       if (!is_file(a)) return fail("Not a file: " + a);
       act.summary = "Read the file " + a;
-    } else if (t == "write_file") {
-      if (exists(a) && !is_file(a)) return fail("Not a regular file: " + a);
-      if (!is_dir(fs::path(a).parent_path().string())) return fail("Folder does not exist: " + fs::path(a).parent_path().string());
+    } else if (t == "edit_file") {
+      if (!is_file(a)) return fail("Not a file: " + a);
+      if (y.empty()) return fail("Missing argument: old_text");
+      string text, err = load_text(a, text);
+      if (!err.empty()) return fail(err);
+      size_t k = text.find(y);
+      if (k == string::npos) return fail("The text to replace was not found in " + a);
+      if (text.find(y, k + 1) != string::npos) return fail("The text to replace appears more than once in " + a);
       act.b = y;
-      act.summary = (exists(a) ? "Overwrite the existing file " : "Create the new file ") + a + " with:\n" + y;
+      act.c = z;
+      act.summary = file_write_summary(act, a);
+    } else if (t == "write_file" || t == "append_file") {
+      if (exists(a) && !is_file(a)) return fail("Not a regular file: " + a);
+      fs::path dir = fs::path(a).parent_path();
+      bool make = !is_dir(dir.string());
+      for (fs::path d = dir; make && !exists(d.string()); d = d.parent_path())
+        if (exists(d.parent_path().string()) && !is_dir(d.parent_path().string()))
+          return fail("Not a folder: " + d.parent_path().string());
+      if (make && exists(dir.string())) return fail("Not a folder: " + dir.string());
+      act.b = y;
+      act.summary = t == "append_file" ? file_write_summary(act, a) : write_summary(a, y, exists(a), make);
     } else if (t == "create_folder") {
       if (exists(a)) return fail("Already exists: " + a);
       act.summary = "Create the folder " + a;
@@ -727,8 +821,8 @@ Action plan_action(const ToolCall &call) {
       act.summary = (is_dir(a) && !fs::is_symlink(a, ec) ? "Delete the empty folder " : "Delete the file ") + a;
     }
   }
-  if (t == "write_file") {
-    if (act.b.size() > kMaxWrite) return fail("File content is too long (limit " + std::to_string(kMaxWrite) + " bytes)");
+  if (writes_file(t)) {
+    if (act.b.size() + act.c.size() > kMaxWrite) return fail("File content is too long (limit " + std::to_string(kMaxWrite) + " bytes)");
   } else if (act.summary.size() > kMaxSummary) {
     return fail("Action is too long to review");
   }
@@ -865,25 +959,6 @@ string run_captured(char *const *argv, const string &dir) {
   return out + "\n" + status;
 }
 
-bool binary(const string &s, bool truncated) {
-  for (size_t i = 0; i < s.size();) {
-    unsigned char c = s[i];
-    if (c < 0x80) {
-      if (c == 0 || (c < 0x20 && !strchr("\t\n\r\f\v\x1b", c))) return true;
-      i++;
-      continue;
-    }
-    int n = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : -1;
-    if (n < 0) return true;
-    for (int k = 1; k <= n; k++) {
-      if (i + k >= s.size()) return !truncated;
-      if (((unsigned char)s[i + k] & 0xC0) != 0x80) return true;
-    }
-    i += n + 1;
-  }
-  return false;
-}
-
 string read_text(const string &p) {
   int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return "Error: " + p + ": " + strerror(errno);
@@ -904,6 +979,16 @@ string read_text(const string &p) {
   s.resize(got);
   if (binary(s, got > kMaxOutput)) return "Error: " + p + " looks like a binary file";
   return s.empty() ? "(empty file)" : s;
+}
+
+string write_all(int fd, const string &data) {
+  for (size_t off = 0; off < data.size();) {
+    ssize_t n = write(fd, data.data() + off, data.size() - off);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return strerror(errno);
+    off += n;
+  }
+  return "";
 }
 
 string write_text(const string &p, const string &data, bool overwrite) {
@@ -957,8 +1042,44 @@ string run_action(const Action &act) {
     return cap(names.empty() ? "(empty folder)" : join(names, "\n"));
   } else if (t == "read_file") {
     done = read_text(a);
+  } else if (t == "append_file") {
+    fs::path dir = fs::path(a).parent_path();
+    if (!is_dir(dir.string())) {
+      fs::create_directories(dir, ec);
+      if (ec) return cap("Error: " + dir.string() + ": " + ec.message());
+    }
+    string text;
+    if (exists(a)) {
+      string err = load_text(a, text);
+      if (!err.empty()) return cap("Error: " + err);
+    }
+    string add = b;
+    if (!text.empty() && text.back() != '\n' && !add.empty() && add[0] != '\n') add = "\n" + add;
+    if (text.size() + add.size() > kMaxEdit) return cap("Error: " + a + " is too large to append to");
+    int fd = open(a.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return cap("Error: " + a + ": " + strerror(errno));
+    string err = write_all(fd, add);
+    if (close(fd) != 0 && err.empty()) err = strerror(errno);
+    if (!err.empty()) return cap("Error: " + a + ": " + err);
+    done = "Appended " + std::to_string(add.size()) + " bytes to " + a;
+  } else if (t == "edit_file") {
+    string text, err = load_text(a, text);
+    if (!err.empty()) return cap("Error: " + err);
+    size_t k = b.empty() ? string::npos : text.find(b);
+    if (k == string::npos || text.find(b, k + 1) != string::npos)
+      return cap("Error: " + a + " changed, so the edit was not applied");
+    text.replace(k, b.size(), act.c);
+    if (text.size() > kMaxEdit) return cap("Error: " + a + " would be too large");
+    done = write_text(a, text, true);
+    if (done.rfind("Error: ", 0) != 0) done = "Edited " + a;
   } else if (t == "write_file") {
-    done = write_text(a, b, act.summary.rfind("Overwrite", 0) == 0);
+    bool over = act.summary.rfind("Overwrite", 0) == 0;
+    fs::path dir = fs::path(a).parent_path();
+    if (!over && !is_dir(dir.string())) {
+      fs::create_directories(dir, ec);
+      if (ec) return cap("Error: " + dir.string() + ": " + ec.message());
+    }
+    done = write_text(a, b, over);
   } else if (t == "create_folder") {
     if (exists(a)) return "Error: already exists: " + a;
     fs::create_directories(a, ec);

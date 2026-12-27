@@ -66,7 +66,7 @@ refresh_menu() {
 }
 
 if [ "$MODE" = uninstall ]; then
-  rm -f "$BIN" "$DESKTOP"
+  rm -f "$BIN" "$BIN.previous" "$DESKTOP" "$DATA_DIR/install"
   refresh_menu
   echo "Removed $BIN and $DESKTOP."
   if [ "$PURGE" -eq 1 ]; then
@@ -203,6 +203,21 @@ mkdir -p "$BIN_DIR" "$APP_DIR"
 cp build/matrixchat "$BIN.new"
 chmod 755 "$BIN.new"
 mv -f "$BIN.new" "$BIN"
+rm -f "$BIN.previous"
+
+# Remember where this copy came from so /update can follow the same branch.
+rm -f "$DATA_DIR/install"
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+commit=$(git rev-parse HEAD 2>/dev/null || true)
+if [ -n "$branch" ] && [ -n "$commit" ]; then
+  remote=$(git config --get "branch.$branch.remote" || true)
+  upstream=$(git config --get "branch.$branch.merge" || true)
+  upstream=${upstream#refs/heads/}
+  case "$remote" in ''|.) remote=origin; upstream=$branch ;; esac
+  [ -n "$upstream" ] || upstream=$branch
+  printf 'repo=%s\nbranch=%s\nremote=%s\nupstream=%s\ncommit=%s\nprevious=\n' \
+    "$REPO_DIR" "$branch" "$remote" "$upstream" "$commit" > "$DATA_DIR/install"
+fi
 
 # Quote a path for a desktop entry Exec key.
 exec_path=$(printf '%s' "$BIN" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')

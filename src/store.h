@@ -15,7 +15,7 @@ struct Config {
   std::string model;
   std::string format = "auto";
   int context = 4096;
-  int max_tokens = 512;
+  int max_tokens = 320;
   float temperature = 0.3f;
   int threads = 0;
   bool tools = true;

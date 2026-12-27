@@ -29,6 +29,8 @@ class Llm {
   void stop() { cancel_ = true; }
   LlmState state() const { return state_; }
   std::vector<LlmEvent> poll();
+  // Estimated seconds left in the current reply, or -1 if unknown.
+  int eta() const { return eta_; }
 
  private:
   void run();
@@ -48,6 +50,11 @@ class Llm {
   bool has_warm_ = false, has_gen_ = false, quit_ = false, pending_tools_ = false, pending_unload_ = false;
   std::atomic<bool> cancel_{false};
   std::atomic<LlmState> state_{LlmState::Empty};
+  std::atomic<int> eta_{-1};
+  double prompt_rate_ = 0, gen_rate_ = 0;  // tokens per second
+  double typical_ = 0;                     // usual reply length in tokens
+  int prompt_left_ = 0;
+  void update_eta(int done, int limit);
   std::thread thread_;
 
   struct llama_model *model_ = nullptr;
@@ -58,6 +65,12 @@ class Llm {
   std::vector<int32_t> cached_;
   // Hybrid models cannot drop part of their cache, so keep a checkpoint of the last prompt.
   bool hybrid_ = false;
-  std::vector<int32_t> snap_toks_;
-  std::vector<uint8_t> snap_;
+  struct Snap {
+    std::vector<int32_t> toks;
+    std::vector<uint8_t> data;
+  };
+  Snap base_, snap_, other_;  // system prompt prefix, latest prompt, and the previous conversation
+  void checkpoint(Snap &s);
+  size_t window_ = 0;  // first history turn kept in the prompt
+  std::string window_text_;
 };

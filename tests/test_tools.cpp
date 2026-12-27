@@ -57,6 +57,7 @@ static void test_parse() {
                         "\"content\": \"hi\\n\\\"there\\\" \\u00e9 \\ud83d\\ude00 \\\\\"}}\n</tool_call>", c));
   CHECK(c.name == "write_file" && c.args["path"] == "a.txt");
   CHECK(c.args["content"] == "hi\n\"there\" \xc3\xa9 \xf0\x9f\x98\x80 \\");
+  CHECK(c.order == std::vector<string>({"path", "content"}));
 
   CHECK(parse_tool_call("<tool_call>{\"arguments\": {\"level\": 42}, \"name\": \"set_volume\"}</tool_call>", c));
   CHECK(c.name == "set_volume" && c.args["level"] == "42");
@@ -64,6 +65,7 @@ static void test_parse() {
   CHECK(parse_tool_call("<tool_call>\n<function=write_file>\n<parameter=path>\nnotes/x.md\n</parameter>\n"
                         "<parameter=content>\nline1\n  line2\n\n</parameter>\n</function>\n</tool_call>", c));
   CHECK(c.name == "write_file" && c.args["path"] == "notes/x.md" && c.args["content"] == "line1\n  line2\n");
+  CHECK(c.order == std::vector<string>({"path", "content"}));
   CHECK(parse_tool_call("<function=read_file><parameter=path>\nv\n</parameter></function>", c));
   CHECK(c.name == "read_file" && c.args["path"] == "v");
 
@@ -372,6 +374,45 @@ static void test_writes(const string &home) {
   CHECK(cut_off_tool_call("<tool_call>\n<function=write_file>\n<parameter=content>\nhalf"));
   CHECK(!cut_off_tool_call("plain text"));
   CHECK(!cut_off_tool_call("<tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>"));
+  Action nested = plan("write_file", {{"path", "game/ideas/levels/one.txt"}, {"content", "level"}});
+  CHECK(nested.error.empty() && has(nested.summary, "missing folders"));
+  CHECK(!fs::exists(game + "/ideas"));
+  CHECK(p.approve(nested) && has(nested.summary, "missing folders"));
+  CHECK(has(run_action(nested), "Wrote"));
+  CHECK(get(game + "/ideas/levels/one.txt") == "level");
+  CHECK(!ok("write_file", {{"path", "elsewhere/new/x.txt"}, {"content", "x"}}));
+  CHECK(!plan("write_file", {{"path", "game/progress.txt/sub/x.txt"}, {"content", "x"}}).error.empty());
+  put(game + "/log.txt", "one");
+  CHECK(has(run("append_file", {{"path", "game/log.txt"}, {"content", "two\n"}}), "Appended"));
+  CHECK(get(game + "/log.txt") == "one\ntwo\n");
+  CHECK(has(run("append_file", {{"path", "game/fresh/new.txt"}, {"content", "hi"}}), "Appended"));
+  CHECK(get(game + "/fresh/new.txt") == "hi");
+  Action ed = plan("edit_file", {{"path", "game/log.txt"}, {"old_text", "two"}, {"new_text", "2"}});
+  CHECK(ed.error.empty() && p.approve(ed) && has(ed.summary, "Edit " + game + "/log.txt"));
+  CHECK(p.backup(ed).empty());
+  CHECK(has(run_action(ed), "Edited"));
+  CHECK(get(game + "/log.txt") == "one\n2\n");
+  CHECK(run_action(ed).rfind("Error: ", 0) == 0);
+  CHECK(!plan("edit_file", {{"path", "game/log.txt"}, {"old_text", "zzz"}, {"new_text", "x"}}).error.empty());
+  put(game + "/dup.txt", "a a");
+  CHECK(!plan("edit_file", {{"path", "game/dup.txt"}, {"old_text", "a"}, {"new_text", "b"}}).error.empty());
+  CHECK(ok("append_file", {{"path", "game/log.txt"}, {"content", "x"}}));
+  CHECK(!ok("append_file", {{"path", "outside.txt"}, {"content", "x"}}));
+  CHECK(!ok("append_file", {{"path", "game/../outside.txt"}, {"content", "x"}}));
+  put(home + "/outside.txt", "secret");
+  fs::create_symlink(home + "/outside.txt", game + "/out-link.txt");
+  CHECK(!ok("append_file", {{"path", "game/out-link.txt"}, {"content", "x"}}));
+  CHECK(!ok("edit_file", {{"path", "game/out-link.txt"}, {"old_text", "secret"}, {"new_text", "x"}}));
+  CHECK(!ok("edit_file", {{"path", "outside.txt"}, {"old_text", "secret"}, {"new_text", "x"}}));
+
+  auto saved = p.backups();
+  CHECK(saved.size() == 1 && saved[0].path == game + "/log.txt");
+  CHECK(p.restore(saved[0]).empty());
+  CHECK(get(game + "/log.txt") == "one\ntwo\n");
+  saved = p.backups();
+  CHECK(saved.size() == 2 && get(saved[0].dir + "/content") == "one\n2\n");
+  Action fresh = plan("write_file", {{"path", "game/brand-new.txt"}, {"content", "x"}});
+  CHECK(p.backup(fresh).empty() && p.backups().size() == 2);
   p.revoke("all");
 }
 

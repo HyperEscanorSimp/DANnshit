@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <unistd.h>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
@@ -196,7 +197,7 @@ bool Permissions::approve(Action &act) const {
   const string &t = act.tool;
   bool pair = t == "copy_file" || t == "move_file";
   bool entry = pair || t == "delete_file";
-  bool single = t == "list_files" || t == "read_file" || t == "write_file" || t == "create_folder";
+  bool single = t == "list_files" || t == "read_file" || writes_file(t) || t == "create_folder";
   if (!entry && !single) return false;
   if (dirs.empty() && !(create_dirs && t == "create_folder")) return false;
 
@@ -233,12 +234,11 @@ bool Permissions::approve(Action &act) const {
     act.a = e;
     return true;
   }
-  if (t == "write_file") {
+  if (writes_file(t)) {
     struct stat st;
     // Writing through a hard link could change a file outside the granted directory.
     if (stat(a.c_str(), &st) == 0 && (!S_ISREG(st.st_mode) || st.st_nlink > 1)) return false;
-    act.summary = (act.summary.rfind("Overwrite", 0) == 0 ? "Overwrite the existing file " : "Create the new file ") + a +
-                  " with:\n" + act.b;
+    act.summary = file_write_summary(act, a);
   } else {
     act.summary = (t == "list_files" ? "List the contents of " : "Read the file ") + a;
   }
@@ -274,4 +274,94 @@ string Permissions::recent(int count) const {
   for (size_t i = entries.size() > (size_t)count ? entries.size() - count : 0; i < entries.size(); i++)
     out += (out.empty() ? "" : "\n\n") + entries[i];
   return out;
+}
+
+static const size_t kMaxBackups = 50, kMaxBackupSize = 8 << 20;
+
+string Permissions::backup(const Action &act) const {
+  const string &t = act.tool;
+  if (!writes_file(t) && t != "delete_file") return "";
+  string src = writes_file(t) ? canonical_path(act.a) : act.a;
+  struct stat st;
+  if (src.empty() || lstat(src.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) return "";
+  if ((size_t)st.st_size > kMaxBackupSize) return src + " is too large to back up.";
+  std::error_code ec;
+  string root = data_dir + "/backups";
+  fs::create_directories(root, ec);
+  if (ec) return "Could not create the backup folder.";
+  chmod(root.c_str(), 0700);
+  time_t now = time(nullptr);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  char when[32];
+  strftime(when, sizeof when, "%Y%m%d-%H%M%S", &tm);
+  string dir;
+  for (int i = 0; i < 1000; i++) {
+    char n[8];
+    std::snprintf(n, sizeof n, "-%03d", i);
+    dir = root + "/" + when + n;
+    if (mkdir(dir.c_str(), 0700) == 0) break;
+    dir.clear();
+  }
+  if (dir.empty()) return "Could not create a backup.";
+  fs::copy_file(src, dir + "/content", ec);
+  if (ec) {
+    fs::remove_all(dir, ec);
+    return "Could not back up " + src + ".";
+  }
+  std::ofstream(dir + "/path") << src << "\n";
+  std::vector<string> all;
+  for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+    all.push_back(it->path().string());
+  std::sort(all.begin(), all.end());
+  for (size_t i = 0; i + kMaxBackups < all.size(); i++) fs::remove_all(all[i], ec);
+  return "";
+}
+
+std::vector<Backup> Permissions::backups() const {
+  std::vector<Backup> out;
+  std::error_code ec;
+  for (fs::directory_iterator it(data_dir + "/backups", ec), end; !ec && it != end; it.increment(ec)) {
+    Backup b;
+    b.dir = it->path().string();
+    std::ifstream f(b.dir + "/path");
+    std::getline(f, b.path);
+    string n = it->path().filename().string();
+    if (n.size() < 15 || b.path.empty() || b.path[0] != '/') continue;
+    b.when = n.substr(0, 4) + "-" + n.substr(4, 2) + "-" + n.substr(6, 2) + " " + n.substr(9, 2) + ":" +
+             n.substr(11, 2) + ":" + n.substr(13, 2);
+    out.push_back(b);
+  }
+  std::sort(out.begin(), out.end(), [](const Backup &x, const Backup &y) { return x.dir > y.dir; });
+  return out;
+}
+
+string Permissions::restore(const Backup &b) const {
+  string target = canonical_path(b.path);
+  if (target.empty() || target != b.path) return "The original location of " + b.path + " has changed.";
+  if (touches_app(target)) return "Cannot restore into Matrix Chat's own folders.";
+  struct stat st;
+  if (lstat(target.c_str(), &st) == 0) {
+    if (!S_ISREG(st.st_mode) || st.st_nlink > 1) return target + " is no longer a regular file.";
+  }
+  std::error_code ec;
+  fs::path parent = fs::path(target).parent_path();
+  if (!fs::is_directory(parent, ec)) return "The folder " + parent.string() + " no longer exists.";
+  string tmp = (parent / (".matrixchat-restore-" + std::to_string(getpid()))).string();
+  fs::remove(tmp, ec);
+  if (!fs::copy_file(b.dir + "/content", tmp, ec) || ec) return "Could not read the backup.";
+  // Keep what is there now so a restore can be undone.
+  Action cur;
+  cur.tool = "write_file";
+  cur.a = target;
+  string err = backup(cur);
+  if (!err.empty()) {
+    fs::remove(tmp, ec);
+    return err;
+  }
+  if (std::rename(tmp.c_str(), target.c_str()) != 0) {
+    fs::remove(tmp, ec);
+    return "Could not restore " + target + ".";
+  }
+  return "";
 }

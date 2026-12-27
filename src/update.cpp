@@ -1,0 +1,360 @@
+#include "update.h"
+#include "store.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using std::string;
+
+string self_exe() {
+  char buf[4096] = {0};
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+  return n > 0 ? string(buf, n) : "";
+}
+
+static bool safe_ref(const string &s) {
+  if (s.empty() || s[0] == '-' || s[0] == '/' || s.find("..") != string::npos) return false;
+  for (unsigned char c : s)
+    if (c <= ' ' || c == 127 || c == ':' || c == '~' || c == '^' || c == '?' || c == '*' || c == '[' || c == '\\')
+      return false;
+  return true;
+}
+
+static bool is_sha(const string &s) {
+  return (s.size() == 40 || s.size() == 64) && s.find_first_not_of("0123456789abcdef") == string::npos;
+}
+
+static string tail_of(const string &s, size_t n) {
+  string t = trim(s);
+  return t.size() > n ? "..." + t.substr(t.size() - n) : t;
+}
+
+static bool copy_binary(const string &from, const string &to) {
+  std::error_code ec;
+  string tmp = to + ".new";
+  fs::remove(tmp, ec);
+  if (!fs::copy_file(from, tmp, fs::copy_options::overwrite_existing, ec) || ec) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  chmod(tmp.c_str(), 0755);
+  if (std::rename(tmp.c_str(), to.c_str()) != 0) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
+// Runs a program in `dir` and captures its output. A negative result means it was stopped or failed to start.
+static int spawn(const std::vector<string> &args, const string &dir, string &out, int timeout,
+                 std::atomic<bool> *cancel, std::ofstream *log) {
+  int fd[2];
+  if (pipe2(fd, O_CLOEXEC) != 0) return -1;
+  std::vector<char *> argv;
+  for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fd[0]);
+    close(fd[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    setpgid(0, 0);
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || chdir(dir.c_str()) != 0) _exit(127);
+    int null = open("/dev/null", O_RDONLY);
+    dup2(null, 0);
+    dup2(fd[1], 1);
+    dup2(fd[1], 2);
+    for (int i = 3; i < 1024; i++) close(i);
+    setenv("GIT_TERMINAL_PROMPT", "0", 1);
+    setenv("GCM_INTERACTIVE", "never", 1);
+    setenv("GIT_SSH_COMMAND", "ssh -o BatchMode=yes", 0);
+    setenv("LC_ALL", "C", 1);
+    execvp(argv[0], argv.data());
+    _exit(127);
+  }
+  setpgid(pid, pid);
+  close(fd[1]);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+  bool stopped = false;
+  char buf[4096];
+  for (;;) {
+    if ((cancel && *cancel) || std::chrono::steady_clock::now() > deadline) {
+      kill(-pid, SIGKILL);
+      stopped = true;
+      break;
+    }
+    pollfd p{fd[0], POLLIN, 0};
+    int r = ::poll(&p, 1, 200);
+    if (r <= 0) continue;
+    ssize_t n = read(fd[0], buf, sizeof buf);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    if (log) log->write(buf, n).flush();
+    out.append(buf, n);
+    if (out.size() > (1u << 20)) out.erase(0, out.size() - (1u << 19));
+  }
+  close(fd[0]);
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  if (stopped) return -1;
+  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static string git_out(const string &repo, std::vector<string> args) {
+  args.insert(args.begin(), "git");
+  string out;
+  return spawn(args, repo, out, 10, nullptr, nullptr) == 0 ? trim(out) : "";
+}
+
+Install load_install(const string &data_dir, const string &exe) {
+  Install in;
+  std::ifstream f(data_dir + "/install");
+  string line;
+  while (std::getline(f, line)) {
+    size_t eq = line.find('=');
+    if (eq == string::npos) continue;
+    string k = line.substr(0, eq), v = trim(line.substr(eq + 1));
+    if (k == "repo") in.repo = v;
+    else if (k == "branch") in.branch = v;
+    else if (k == "remote") in.remote = v;
+    else if (k == "upstream") in.upstream = v;
+    else if (k == "commit") in.commit = v;
+    else if (k == "previous") in.previous = v;
+  }
+  if (in.repo.empty() && !exe.empty()) {
+    fs::path build = fs::path(exe).parent_path();
+    fs::path repo = build.parent_path();
+    std::error_code ec;
+    if (build.filename() == "build" && fs::exists(repo / ".git", ec) && fs::exists(repo / "setup.sh", ec)) {
+      in.repo = repo.string();
+      in.branch = git_out(in.repo, {"symbolic-ref", "--quiet", "--short", "HEAD"});
+      in.remote = git_out(in.repo, {"config", "--get", "branch." + in.branch + ".remote"});
+      string merge = git_out(in.repo, {"config", "--get", "branch." + in.branch + ".merge"});
+      if (merge.rfind("refs/heads/", 0) == 0) in.upstream = merge.substr(11);
+      in.commit = git_out(in.repo, {"rev-parse", "HEAD"});
+    }
+  }
+  if (in.remote.empty() || in.remote == ".") in.remote = "origin";
+  if (in.upstream.empty()) in.upstream = in.branch;
+  if (in.repo.empty() || in.repo[0] != '/' || !safe_ref(in.branch) || !safe_ref(in.remote) ||
+      !safe_ref(in.upstream) || !is_sha(in.commit))
+    return Install();
+  if (!is_sha(in.previous)) in.previous.clear();
+  return in;
+}
+
+void save_install(const string &data_dir, const Install &in) {
+  string p = data_dir + "/install";
+  {
+    std::ofstream f(p + ".tmp", std::ios::trunc);
+    f << "repo=" << in.repo << "\nbranch=" << in.branch << "\nremote=" << in.remote << "\nupstream=" << in.upstream
+      << "\ncommit=" << in.commit << "\nprevious=" << in.previous << "\n";
+  }
+  std::rename((p + ".tmp").c_str(), p.c_str());
+}
+
+Updater::~Updater() {
+  cancel_ = true;
+  if (thread_.joinable()) thread_.join();
+}
+
+void Updater::init(const string &data_dir, const string &exe) {
+  data_dir_ = data_dir;
+  exe_ = exe;
+  log_ = data_dir + "/update.log";
+  in_ = load_install(data_dir, exe);
+}
+
+int Updater::run(const std::vector<string> &args, string &out, int timeout, bool log) {
+  out.clear();
+  if (!log) return spawn(args, in_.repo, out, timeout, &cancel_, nullptr);
+  std::ofstream f(log_, std::ios::app);
+  for (auto &a : args) f << a << ' ';
+  f << '\n';
+  return spawn(args, in_.repo, out, timeout, &cancel_, &f);
+}
+
+int Updater::git(std::initializer_list<string> args, string &out, int timeout) {
+  std::vector<string> v{"git"};
+  v.insert(v.end(), args.begin(), args.end());
+  int r = run(v, out, timeout);
+  out = trim(out);
+  return r;
+}
+
+void Updater::stage(const string &s) {
+  std::lock_guard<std::mutex> l(mu_);
+  stage_ = s;
+}
+
+string Updater::progress() {
+  std::lock_guard<std::mutex> l(mu_);
+  return stage_;
+}
+
+void Updater::finish(const string &msg, bool installed) {
+  std::lock_guard<std::mutex> l(mu_);
+  message_ = msg;
+  installed_ = installed;
+  stage_.clear();
+  state_ = installed ? UpdateState::Ready : UpdateState::Idle;
+}
+
+string Updater::poll(bool &installed) {
+  std::lock_guard<std::mutex> l(mu_);
+  installed = installed_;
+  installed_ = false;
+  string m;
+  m.swap(message_);
+  return m;
+}
+
+void Updater::check() {
+  if (in_.repo.empty() || state_ != UpdateState::Idle) return;
+  if (thread_.joinable()) thread_.join();
+  state_ = UpdateState::Checking;
+  thread_ = std::thread([this] { do_check(); });
+}
+
+void Updater::do_check() {
+  string out;
+  if (git({"ls-remote", "--heads", in_.remote, "refs/heads/" + in_.upstream}, out, 20) != 0) return finish("", false);
+  string sha = out.substr(0, out.find_first_of(" \t\n"));
+  if (!is_sha(sha) || sha == in_.commit) return finish("", false);
+  // A local build that is ahead of the remote is not out of date.
+  if (git({"merge-base", "--is-ancestor", sha, in_.commit}, out, 10) == 0) return finish("", false);
+  finish("An update is available on " + in_.branch + ". Type /update to install it.", false);
+}
+
+string Updater::start() {
+  if (in_.repo.empty()) return "This copy of Matrix Chat was not installed from a git branch. Run ./setup.sh from the repository.";
+  if (state_ == UpdateState::Building) return "An update is already in progress.";
+  if (state_ == UpdateState::Ready) return "The update is ready and will restart the app when it is idle.";
+  if (state_ == UpdateState::Checking) {
+    cancel_ = true;
+    thread_.join();
+    cancel_ = false;
+    bool ignored;
+    poll(ignored);
+  }
+  if (thread_.joinable()) thread_.join();
+  stage("checking for updates...");
+  state_ = UpdateState::Building;
+  thread_ = std::thread([this] { do_update(); });
+  return "";
+}
+
+string Updater::verify_repo() {
+  std::error_code ec;
+  if (!fs::exists(in_.repo + "/.git", ec)) return "The source folder " + in_.repo + " is missing.";
+  string out;
+  if (git({"symbolic-ref", "--quiet", "--short", "HEAD"}, out) != 0 || out != in_.branch)
+    return "The source folder is no longer on " + in_.branch + ", the branch this app was installed from.";
+  if (git({"status", "--porcelain", "--untracked-files=no"}, out) != 0) return "Could not read the source folder.";
+  if (!out.empty()) return "The source folder has local changes. Commit or discard them before updating.";
+  return "";
+}
+
+void Updater::do_update() {
+  auto fail = [&](const string &why) { finish("Update failed: " + why + " The current version is still installed.", false); };
+  string err = verify_repo();
+  if (!err.empty()) return fail(err);
+  string head, out;
+  if (git({"rev-parse", "HEAD"}, head) != 0 || !is_sha(head)) return fail("Could not read the current version.");
+
+  stage("downloading update...");
+  string ref = "refs/remotes/" + in_.remote + "/" + in_.upstream;
+  if (git({"fetch", "--quiet", in_.remote, "+refs/heads/" + in_.upstream + ":" + ref}, out, 180) != 0)
+    return fail("could not download " + in_.upstream + ". " + tail_of(out, 200));
+  string target;
+  if (git({"rev-parse", ref}, target) != 0 || !is_sha(target)) return fail("could not read the downloaded version.");
+  if (target == in_.commit) return finish("Matrix Chat is up to date (" + in_.branch + ").", false);
+  if (git({"merge-base", "--is-ancestor", target, in_.commit}, out) == 0)
+    return finish("Matrix Chat is up to date (" + in_.branch + ").", false);
+  if (target != head) {
+    if (git({"merge-base", "--is-ancestor", head, target}, out) != 0)
+      return fail("the source folder has commits that are not on " + in_.upstream + ".");
+    if (git({"merge", "--ff-only", "--quiet", target}, out) != 0) return fail("could not apply the update. " + tail_of(out, 200));
+  }
+
+  string built = in_.repo + "/build/matrixchat";
+  string previous = exe_ + ".previous";
+  string backup = exe_ + ".backup";
+  auto undo = [&](const string &why) {
+    // Put the source folder back even if the app is closing.
+    string o;
+    if (target != head) spawn({"git", "reset", "--keep", "--quiet", head}, in_.repo, o, 30, nullptr, nullptr);
+    std::error_code ec;
+    if (exe_ == built && fs::exists(backup, ec)) fs::rename(backup, exe_, ec);
+    fs::remove(backup, ec);
+    fail(why);
+  };
+  if (!copy_binary(exe_, backup)) return undo("could not save a copy of the current version.");
+
+  std::ofstream(log_, std::ios::trunc);
+  stage("building update...");
+  int jobs = std::max(1, (int)std::thread::hardware_concurrency() - 1);
+  if (run({"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"}, out, 600, true) != 0 ||
+      run({"cmake", "--build", "build", "--target", "matrixchat", "-j", std::to_string(jobs)}, out, 3600, true) != 0)
+    return undo("the build failed. Details are in " + log_ + ".");
+  if (run({built, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
+    return undo("the new version did not start. Details are in " + log_ + ".");
+
+  stage("installing update...");
+  std::error_code ec;
+  if (exe_ != built && !copy_binary(built, exe_)) return undo("could not install the new version.");
+  fs::rename(backup, previous, ec);
+  in_.previous = in_.commit;
+  in_.commit = target;
+  save_install(data_dir_, in_);
+  finish("Update installed. Matrix Chat will restart when it is idle.", true);
+}
+
+string Updater::rollback() {
+  if (state_ == UpdateState::Building || state_ == UpdateState::Ready) return "Wait for the current update to finish.";
+  if (thread_.joinable()) {
+    cancel_ = true;
+    thread_.join();
+    cancel_ = false;
+    bool ignored;
+    poll(ignored);
+  }
+  string previous = exe_ + ".previous";
+  if (in_.repo.empty() || !file_exists(previous)) return "There is no previous version to restore.";
+  string err = verify_repo();
+  if (!err.empty()) return err;
+  string out, head;
+  if (git({"rev-parse", "HEAD"}, head) != 0 || head != in_.commit) return "The source folder has changed since the update.";
+  if (!in_.previous.empty() && git({"reset", "--keep", "--quiet", in_.previous}, out) != 0)
+    return "Could not restore the previous source version.";
+  string swap = exe_ + ".backup";
+  if (!copy_binary(exe_, swap) || !copy_binary(previous, exe_)) {
+    std::error_code ec;
+    fs::remove(swap, ec);
+    git({"reset", "--keep", "--quiet", head}, out);
+    return "Could not restore the previous version.";
+  }
+  std::error_code ec;
+  fs::rename(swap, previous, ec);
+  std::swap(in_.commit, in_.previous);
+  save_install(data_dir_, in_);
+  state_ = UpdateState::Ready;
+  return "";
+}

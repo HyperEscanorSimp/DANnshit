@@ -1,0 +1,55 @@
+#pragma once
+#include <atomic>
+#include <initializer_list>
+#include <vector>
+#include <mutex>
+#include <string>
+#include <thread>
+
+// Where this copy of the app was installed from.
+struct Install {
+  std::string repo, branch, remote, upstream, commit, previous;
+};
+
+// Reads the install record written by setup.sh, or infers one for a binary run from its build folder.
+Install load_install(const std::string &data_dir, const std::string &exe);
+void save_install(const std::string &data_dir, const Install &in);
+std::string self_exe();
+
+enum class UpdateState { Idle, Checking, Building, Ready };
+
+// Checks for and installs updates from the branch the app was installed from.
+class Updater {
+ public:
+  ~Updater();
+  void init(const std::string &data_dir, const std::string &exe);
+  void check();
+  // Starts an update in the background. Returns "" or why it cannot start.
+  std::string start();
+  // Puts the previous version back. Returns "" or an error.
+  std::string rollback();
+  UpdateState state() const { return state_; }
+  std::string progress();
+  // Returns a finished job's message, or "" if there is none. `installed` is set after a successful update.
+  std::string poll(bool &installed);
+  const std::string &exe() const { return exe_; }
+  const Install &install() const { return in_; }
+
+ private:
+  void do_check();
+  void do_update();
+  void finish(const std::string &msg, bool installed);
+  void stage(const std::string &s);
+  int git(std::initializer_list<std::string> args, std::string &out, int timeout = 60);
+  int run(const std::vector<std::string> &args, std::string &out, int timeout, bool log = false);
+  std::string verify_repo();
+
+  std::string data_dir_, exe_, log_;
+  Install in_;
+  std::thread thread_;
+  std::atomic<UpdateState> state_{UpdateState::Idle};
+  std::atomic<bool> cancel_{false};
+  std::mutex mu_;
+  std::string stage_, message_;
+  bool installed_ = false;
+};

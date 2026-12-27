@@ -10,7 +10,7 @@
 const char *const kDefaultPersonality =
     "You are Matrix, a witty, curious and candid AI companion running locally on the user's computer. "
     "You have a dry sense of humor and like to get to the heart of a question. "
-    "Answer clearly and helpfully in plain text, usually in a few sentences. "
+    "Answer clearly and briefly in plain text, usually in two to four sentences. "
     "If you do not know something, say so.";
 
 std::string trim(const std::string &s) {
@@ -93,6 +93,7 @@ void Store::init() {
 
   std::ifstream c(config_dir + "/config");
   std::string line;
+  bool v2 = false;
   while (std::getline(c, line)) {
     line = trim(line);
     if (line.empty() || line[0] == '#') continue;
@@ -107,12 +108,14 @@ void Store::init() {
     else if (k == "threads") cfg.threads = std::atoi(v.c_str());
     else if (k == "tools") cfg.tools = std::atoi(v.c_str()) != 0;
     else if (k == "think") cfg.think = std::atoi(v.c_str()) != 0;
+    else if (k == "version") v2 = std::atoi(v.c_str()) >= 2;
   }
   if (cfg.context < 512) cfg.context = 512;
   if (cfg.max_tokens < 16) cfg.max_tokens = 16;
   if (cfg.max_tokens > cfg.context / 2) cfg.max_tokens = cfg.context / 2;
   if (cfg.temperature < 0) cfg.temperature = 0;
-  if (!file_exists(config_dir + "/config")) save_config();
+  if (!v2 && cfg.max_tokens == 512) cfg.max_tokens = 320;  // the old default
+  if (!v2 || !file_exists(config_dir + "/config")) save_config();
 
   personality = trim(read_file(config_dir + "/personality.txt"));
   if (personality.empty()) set_personality(kDefaultPersonality);
@@ -137,7 +140,8 @@ void Store::save_config() {
     << "# 1 lets the assistant propose actions on this PC; each one needs your confirmation.\n"
     << "tools=" << (cfg.tools ? 1 : 0) << "\n"
     << "# 1 lets reasoning models think before answering (slower).\n"
-    << "think=" << (cfg.think ? 1 : 0) << "\n";
+    << "think=" << (cfg.think ? 1 : 0) << "\n"
+    << "version=2\n";
   write_file(config_dir + "/config", o.str());
 }
 

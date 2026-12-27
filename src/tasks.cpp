@@ -57,7 +57,7 @@ void Tasks::load(const std::string &data_dir) {
       t.progress = o.value("progress", "");
       t.progress_pinned = o.value("progress_pinned", false);
       if (o.contains("approved")) t.approved = o.at("approved").get<std::vector<std::string>>();
-      if (t.id > 0 && !find(t.id) && !t.prompt.empty() && (t.every >= 60 || (t.every == 0 && t.at >= 0 && t.at < 1440)))
+      if (t.id > 0 && !find(t.id) && !t.prompt.empty() && (t.every >= 60 || (t.every == 0 && t.at >= -1 && t.at < 1440)))
         list.push_back(t);
     }
     if (j.contains("queue")) {
@@ -121,7 +121,10 @@ int Tasks::add(const std::string &spec, time_t now, std::string &error) {
   kind = lower(kind);
   when = lower(when);
   Task t;
-  if (kind == "every") {
+  if (kind == "now") {
+    size_t k = trim(spec).find_first_of(" \t");
+    prompt = k == std::string::npos ? "" : trim(trim(spec).substr(k));
+  } else if (kind == "every") {
     char *end = nullptr;
     long n = std::strtol(when.c_str(), &end, 10);
     std::string unit = end;
@@ -144,7 +147,7 @@ int Tasks::add(const std::string &spec, time_t now, std::string &error) {
     }
     t.at = h * 60 + m;
   } else {
-    error = "Usage: /task every 30m <prompt> or /task at 09:00 <prompt>";
+    error = "Usage: /task every 30m <prompt>, /task at 09:00 <prompt> or /task now <prompt>";
     return 0;
   }
   if (prompt.empty()) {
@@ -155,12 +158,20 @@ int Tasks::add(const std::string &spec, time_t now, std::string &error) {
   t.id++;
   t.prompt = prompt;
   advance(t, now);
+  if (kind == "now") t.paused = false;
   list.push_back(t);
   save();
   return t.id;
 }
 
-void Tasks::advance(Task &t, time_t now) { t.next = t.every > 0 ? now + t.every : next_daily(t.at, now); }
+void Tasks::advance(Task &t, time_t now) {
+  if (t.every == 0 && t.at < 0) {
+    t.paused = true;  // a one-off task runs once
+    t.next = now;
+    return;
+  }
+  t.next = t.every > 0 ? now + t.every : next_daily(t.at, now);
+}
 
 Task *Tasks::due(time_t now) {
   Task *best = nullptr;
@@ -189,6 +200,67 @@ void Tasks::log(int id, const std::string &text) {
   std::string p = dir + "/task-" + std::to_string(id) + ".log";
   std::ofstream f(p, std::ios::app);
   f << "\x1e" << stamp(time(nullptr)) << "\n" << text << "\n";
+  // Keep long-running task logs from growing without bound.
+  if (f.tellp() > (std::streamoff)(512 << 10)) {
+    f.close();
+    std::ifstream in(p);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string all = ss.str();
+    size_t cut = all.find('\x1e', all.size() / 2);
+    if (cut == std::string::npos) return;
+    std::ofstream(p + ".tmp", std::ios::trunc) << all.substr(cut);
+    std::rename((p + ".tmp").c_str(), p.c_str());
+  }
+}
+
+static int count_of(const std::string &s, const std::string &w) {
+  int n = 0;
+  for (size_t i = s.find(w); i != std::string::npos; i = s.find(w, i + w.size())) n++;
+  return n;
+}
+
+std::string Tasks::summary(time_t since) {
+  std::string from = stamp(since), out;
+  for (auto &t : list) {
+    std::ifstream f(dir + "/task-" + std::to_string(t.id) + ".log");
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string all = ss.str(), last, last_when;
+    int runs = 0, actions = 0, failed = 0, waiting = 0;
+    for (size_t b = all.find('\x1e'); b != std::string::npos;) {
+      size_t e = all.find('\x1e', b + 1);
+      std::string entry = all.substr(b + 1, e == std::string::npos ? std::string::npos : e - b - 1);
+      b = e;
+      std::string when = entry.substr(0, 16);
+      if (when < from) continue;
+      std::string body = trim(entry.substr(std::min<size_t>(entry.size(), 16)));
+      if (body.rfind("Ran: ", 0) == 0) actions++;
+      else if (body.rfind("Declined: ", 0) != 0 && body.rfind("Action failed: ", 0) != 0) runs++;
+      actions += count_of(body, "Ran permitted action: ") + count_of(body, "Ran approved action: ");
+      failed += count_of(body, "Action failed");
+      waiting += count_of(body, "Waiting for your approval: ");
+      last = body;
+      last_when = when;
+    }
+    if (!runs) continue;
+    std::string prompt = t.prompt.size() > 60 ? t.prompt.substr(0, 60) + "..." : t.prompt;
+    out += "\n\nTask " + std::to_string(t.id) + " (" + prompt + "): " + std::to_string(runs) + " run(s), " +
+           std::to_string(actions) + " action(s)";
+    if (failed) out += ", " + std::to_string(failed) + " failed";
+    if (waiting) out += ", " + std::to_string(waiting) + " asked for approval";
+    if (last.size() > 240) {
+      size_t k = last.size() - 240;
+      while (k < last.size() && ((unsigned char)last[k] & 0xC0) == 0x80) k++;
+      last = "..." + last.substr(k);
+    }
+    out += "\nLatest at " + last_when + ": " + last;
+    if (!t.progress.empty()) {
+      std::string p = read_progress(t.progress, 240);
+      if (!p.empty()) out += "\nProgress in " + t.progress + ":\n" + trim(p);
+    }
+  }
+  return out.empty() ? "" : "Task summary since " + from + ":" + out;
 }
 
 std::string Tasks::results(int id, int count) {
@@ -210,7 +282,9 @@ std::string Tasks::results(int id, int count) {
 
 std::string describe(const Task &t) {
   char when[32];
-  if (t.every > 0) {
+  if (t.every == 0 && t.at < 0) {
+    std::snprintf(when, sizeof when, "once");
+  } else if (t.every > 0) {
     if (t.every % 86400 == 0) std::snprintf(when, sizeof when, "every %dd", t.every / 86400);
     else if (t.every % 3600 == 0) std::snprintf(when, sizeof when, "every %dh", t.every / 3600);
     else if (t.every % 60 == 0) std::snprintf(when, sizeof when, "every %dm", t.every / 60);
@@ -218,7 +292,9 @@ std::string describe(const Task &t) {
   } else {
     std::snprintf(when, sizeof when, "daily at %02d:%02d", t.at / 60, t.at % 60);
   }
-  std::string s = std::to_string(t.id) + ". [" + when + (t.paused ? ", paused" : ", next " + stamp(t.next)) + "] " +
+  bool once = t.every == 0 && t.at < 0;
+  std::string s = std::to_string(t.id) + ". [" + when +
+                  (once ? (t.paused ? ", done" : ", queued") : t.paused ? ", paused" : ", next " + stamp(t.next)) + "] " +
                   t.prompt;
   if (!t.progress.empty()) s += " (progress file " + t.progress + ")";
   if (!t.approved.empty()) s += " (" + std::to_string(t.approved.size()) + " approved action(s))";
@@ -232,6 +308,7 @@ std::string action_key(const Action &a) {
   put(a.summary);
   put(a.a);
   put(a.b);
+  if (!a.c.empty()) put(a.c);
   put(a.detach ? "1" : "0");
   for (auto &s : a.argv) put(s);
   return k;

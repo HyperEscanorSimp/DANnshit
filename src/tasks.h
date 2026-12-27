@@ -8,7 +8,7 @@
 struct Task {
   int id = 0;
   int every = 0;    // interval in seconds, or 0 for a daily time
-  int at = -1;      // minutes after midnight for daily tasks
+  int at = -1;      // minutes after midnight for daily tasks; -1 with every == 0 runs once
   bool paused = false;
   time_t next = 0;
   std::string prompt;
@@ -30,7 +30,7 @@ struct Tasks {
   void load(const std::string &data_dir);
   void save();
   Task *find(int id);
-  // spec is "every 30m <prompt>" or "at 09:00 <prompt>". Returns the new id or 0 with error.
+  // spec is "every 30m <prompt>", "at 09:00 <prompt>" or "now <prompt>". Returns the new id or 0 with error.
   int add(const std::string &spec, time_t now, std::string &error);
   Task *due(time_t now);
   void advance(Task &t, time_t now);
@@ -38,6 +38,8 @@ struct Tasks {
   void enqueue(int id, const ToolCall &call);
   void log(int id, const std::string &text);
   std::string results(int id, int count);
+  // What every task did since `since`, or "" if none ran.
+  std::string summary(time_t since);
 };
 
 std::string describe(const Task &t);

@@ -1,9 +1,13 @@
 #include "chat.h"
 #include "models.h"
 #include "tasks.h"
+#include "update.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 
@@ -20,6 +24,114 @@ static std::string join(const std::vector<PromptPart> &parts) {
   std::string s;
   for (auto &p : parts) s += p.text;
   return s;
+}
+
+
+static void sh(const std::string &c) {
+  if (std::system(c.c_str()) != 0) {
+    std::fprintf(stderr, "failed: %s\n", c.c_str());
+    failures++;
+  }
+}
+static void put(const std::string &p, const std::string &s) { std::ofstream(p) << s; }
+static std::string get(const std::string &p) {
+  std::ifstream f(p);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+static std::string out_of(const std::string &c) {
+  FILE *f = popen(c.c_str(), "r");
+  char b[256] = {0};
+  if (!fgets(b, sizeof b, f)) b[0] = 0;
+  pclose(f);
+  return trim(b);
+}
+static std::string wait_for(Updater &u, bool &installed) {
+  for (int i = 0; i < 1200; i++) {
+    UpdateState st = u.state();
+    std::string m = u.poll(installed);
+    if (!m.empty() || installed) return m;
+    if (st != UpdateState::Checking && st != UpdateState::Building) return u.poll(installed);
+    usleep(50000);
+  }
+  return "timeout";
+}
+
+static void test_update(const std::string &dir) {
+  namespace fs = std::filesystem;
+  std::string root = dir + "/up", origin = root + "/origin", work = root + "/work", repo = root + "/repo",
+              data = root + "/data", exe = root + "/bin/matrixchat";
+  fs::create_directories(work);
+  fs::create_directories(data);
+  fs::create_directories(root + "/bin");
+  std::string g = "git -c user.name=t -c user.email=t@t -C " + work + " ";
+  auto version = [&](const std::string &v) {
+    put(work + "/main.c", "#include <stdio.h>\nint main(void){puts(\"matrixchat " + v + "\");return 0;}\n");
+  };
+  put(work + "/CMakeLists.txt", "cmake_minimum_required(VERSION 3.16)\nproject(t C)\nadd_executable(matrixchat main.c)\n");
+  put(work + "/.gitignore", "/build/\n");
+  put(work + "/setup.sh", "");
+  version("1");
+  sh(g + "init -q -b feature && " + g + "add . && " + g + "commit -qm one");
+  sh("git clone -q --bare " + work + " " + origin + " && git clone -q -b feature " + origin + " " + repo);
+  sh("cmake -S " + repo + " -B " + repo + "/build >/dev/null && cmake --build " + repo + "/build >/dev/null");
+  sh("cp " + repo + "/build/matrixchat " + exe);
+  Install in;
+  in.repo = repo;
+  in.branch = in.upstream = "feature";
+  in.remote = "origin";
+  in.commit = out_of("git -C " + repo + " rev-parse HEAD");
+  save_install(data, in);
+  CHECK(load_install(data, exe).branch == "feature");
+  CHECK(load_install(root, repo + "/build/matrixchat").branch == "feature");
+
+  bool installed = false;
+  Updater u;
+  u.init(data, exe);
+  u.check();
+  CHECK(wait_for(u, installed).empty());
+
+  // Another branch moving on is not an update for this install.
+  sh(g + "checkout -qb other");
+  version("other");
+  sh(g + "commit -qam other && " + g + "push -q " + origin + " other && " + g + "checkout -q feature");
+  u.check();
+  CHECK(wait_for(u, installed).empty());
+
+  version("2");
+  sh(g + "commit -qam two && " + g + "push -q " + origin + " feature");
+  u.check();
+  CHECK(wait_for(u, installed).find("/update") != std::string::npos);
+  CHECK(out_of(exe) == "matrixchat 1");  // checking never installs
+
+  put(repo + "/setup.sh", "local change");
+  CHECK(u.start().empty());
+  CHECK(wait_for(u, installed).find("local changes") != std::string::npos && !installed);
+  sh("git -C " + repo + " checkout -q setup.sh");
+
+  CHECK(u.start().empty());
+  wait_for(u, installed);
+  CHECK(installed);
+  CHECK(out_of(exe) == "matrixchat 2");
+  CHECK(out_of(exe + ".previous") == "matrixchat 1");
+  Install now = load_install(data, exe);
+  CHECK(now.previous == in.commit && now.commit != in.commit);
+
+  // A broken update leaves the working version in place.
+  put(work + "/main.c", "this does not compile\n");
+  sh(g + "commit -qam broken && " + g + "push -q " + origin + " feature");
+  Updater v;
+  v.init(data, exe);
+  CHECK(v.start().empty());
+  CHECK(wait_for(v, installed).find("build failed") != std::string::npos && !installed);
+  CHECK(out_of(exe) == "matrixchat 2");
+  CHECK(out_of("git -C " + repo + " rev-parse HEAD") == now.commit);
+
+  CHECK(v.rollback().empty());
+  CHECK(out_of(exe) == "matrixchat 1");
+  CHECK(out_of("git -C " + repo + " rev-parse HEAD") == in.commit);
+  fs::remove_all(root);
 }
 
 int main() {
@@ -80,7 +192,22 @@ int main() {
   CHECK(is_approved(*again.find(a), act));
   again.remove(b);
   CHECK(again.list.size() == 1 && again.queue.empty());
+  std::string sum = again.summary(time(nullptr) - 3600);
+  CHECK(sum.find("Task 1") != std::string::npos && sum.find("second") != std::string::npos);
+  CHECK(again.summary(time(nullptr) + 3600).empty());
   again.remove(a);
+
+  CHECK(again.add("now", now, err) == 0);
+  int once = again.add("now Write a level idea", now, err);
+  CHECK(once > 0 && again.find(once)->prompt == "Write a level idea");
+  CHECK(again.due(now) && again.due(now)->id == once);
+  Tasks reloaded;
+  reloaded.load(dir);
+  CHECK(reloaded.find(once) && reloaded.due(now));
+  reloaded.advance(*reloaded.find(once), now);
+  CHECK(reloaded.find(once)->paused && !reloaded.due(now + 86400 * 2));
+  CHECK(describe(*reloaded.find(once)).find("once, done") != std::string::npos);
+  reloaded.remove(once);
 
   CHECK(url_model_name("https://example.com/x/model.gguf?download=1") == "model.gguf");
   CHECK(url_model_name("http://example.com/model.gguf").empty());
@@ -100,6 +227,7 @@ int main() {
   CHECK(join(own.render("S", {&u}, false, false)) == "[system]S[user]Hi");
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
+  test_update(dir);
   std::remove((dir + "/tasks.json").c_str());
   rmdir(dir.c_str());
   if (failures) return 1;

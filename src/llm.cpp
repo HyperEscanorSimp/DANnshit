@@ -3,6 +3,8 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 
@@ -64,6 +66,7 @@ void Llm::generate(const std::string &system, const std::vector<Message> &histor
   has_gen_ = true;
   has_warm_ = false;
   cancel_ = false;
+  eta_ = -1;
   state_ = LlmState::Busy;
   cv_.notify_one();
 }
@@ -130,8 +133,25 @@ void Llm::unload() {
   model_ = nullptr;
   chat_.reset();
   cached_.clear();
-  snap_toks_.clear();
-  std::vector<uint8_t>().swap(snap_);
+  base_ = Snap();
+  snap_ = Snap();
+  other_ = Snap();
+  window_ = 0;
+  prompt_rate_ = gen_rate_ = typical_ = 0;
+}
+
+static double now_s() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Llm::update_eta(int done, int limit) {
+  double gen = gen_rate_ > 0 ? gen_rate_ : 10;
+  double pre = prompt_rate_ > 0 ? prompt_rate_ : gen * 8;
+  double expect = typical_ > 0 ? typical_ : std::min(limit, 120);
+  // Once a reply runs past the usual length, expect it to go on a while longer.
+  double left = done < expect ? expect - done : std::max(20.0, done * 0.3);
+  left = std::min(left, (double)std::max(0, limit - done));
+  eta_ = (int)std::ceil(prompt_left_ / pre + left / gen);
 }
 
 static std::string piece_of(const llama_vocab *v, llama_token tok, bool special) {
@@ -161,9 +181,9 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   cp.n_batch = 512;
   cp.n_ubatch = 512;
   int hw = (int)std::thread::hardware_concurrency();
-  int th = cfg_.threads > 0 ? cfg_.threads : std::max(1, std::min(8, hw > 2 ? hw - 1 : hw));
+  int th = cfg_.threads > 0 ? cfg_.threads : std::max(1, std::min(8, hw));
   cp.n_threads = th;
-  cp.n_threads_batch = cfg_.threads > 0 ? th : std::max(th, std::min(8, hw));
+  cp.n_threads_batch = th;
   cp.abort_callback = [](void *d) { return static_cast<Llm *>(d)->cancel_.load(); };
   cp.abort_callback_data = this;
   ctx_ = llama_init_from_model(model_, cp);
@@ -208,8 +228,15 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
       llama_batch_ext_set_pos(batch_, idx, &p);
     }
     llama_batch_ext_set_output_logits(batch_, cnt - 1, true);
+    double t0 = now_s();
     if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) return false;
     cached_.insert(cached_.end(), toks + off, toks + off + cnt);
+    double dt = now_s() - t0;
+    if (cnt >= 32 && dt > 0) prompt_rate_ = prompt_rate_ > 0 ? prompt_rate_ * 0.7 + cnt / dt * 0.3 : cnt / dt;
+    if (prompt_left_ > 0) {
+      prompt_left_ = std::max(0, prompt_left_ - cnt);
+      update_eta(0, cfg_.max_tokens);
+    }
   }
   return true;
 }
@@ -256,11 +283,13 @@ void Llm::do_warm(const std::string &system, bool tools) {
     cached_.clear();
     return;
   }
-  if (hybrid_) {
-    snap_.resize(llama_state_seq_get_size(ctx_, 0));
-    snap_.resize(llama_state_seq_get_data(ctx_, snap_.data(), snap_.size(), 0));
-    snap_toks_ = cached_;
-  }
+  if (hybrid_) checkpoint(base_);
+}
+
+void Llm::checkpoint(Snap &s) {
+  s.data.resize(llama_state_seq_get_size(ctx_, 0));
+  s.data.resize(llama_state_seq_get_data(ctx_, s.data.data(), s.data.size(), 0));
+  s.toks = cached_;
 }
 
 void Llm::do_generate(const std::string &system, const std::vector<Message> &history, bool tools) {
@@ -276,10 +305,15 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     if (m.role != Role::Notice && !m.text.empty()) turns.push_back(&m);
 
   // Keep the most recent turns that fit in the context window.
-  size_t start = turns.size() > 30 ? turns.size() - 30 : 0;
+  // The window start stays put between turns and then jumps ahead, so the cache stays valid.
+  bool same = window_ < turns.size() && turns[window_]->text == window_text_;
+  size_t start = same && turns.size() - window_ <= 40 ? window_ : 0;
+  if (turns.size() - start > 40) start = turns.size() - 20;
   std::vector<llama_token> prompt;
   std::string tail_text;
   size_t mark = 0;  // tokens before the newest conversation text
+  size_t head_n = 0;  // tokens before the first conversation turn
+  bool trimmed = false;
   for (;;) {
     while (start + 1 < turns.size() && turns[start]->role != Role::User) start++;
     std::vector<const Message *> window(turns.begin() + start, turns.end());
@@ -297,8 +331,23 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     tail_text.clear();
     for (auto &p : parts) tail_text += p.text;
     if (tail_text.size() > 64) tail_text.erase(0, tail_text.size() - 64);
-    if ((int)prompt.size() <= budget || start + 1 >= turns.size()) break;
+    int target = trimmed && start + 6 < turns.size() ? budget * 3 / 4 : budget;
+    if ((int)prompt.size() <= target || start + 1 >= turns.size()) {
+      if (hybrid_ && !window.empty()) {
+        // Locate the end of the shared system prompt by rendering a different first turn.
+        Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
+        auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, cfg_.think));
+        while (head_n < other.size() && head_n < prompt.size() && other[head_n] == prompt[head_n]) head_n++;
+        if (head_n) head_n--;
+      }
+      break;
+    }
+    trimmed = true;
     start++;
+  }
+  if (!turns.empty() && (same || start > 0 || window_ == 0)) {
+    window_ = start;
+    window_text_ = turns[start]->text;
   }
   if (prompt.empty() || (int)prompt.size() > n_ctx - 32) {
     state_ = LlmState::Ready;
@@ -310,13 +359,19 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   while (common < cached_.size() && common < prompt.size() && cached_[common] == prompt[common]) common++;
   if (common == prompt.size()) common--;
   llama_memory_t mem = llama_get_memory(ctx_);
-  if (common < cached_.size() && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) {
+  bool reset = cached_.empty();
+  if (common < cached_.size() && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) reset = true;
+  if (reset) {
     llama_memory_clear(mem, true);
     common = 0;
-    if (!snap_.empty() && snap_toks_.size() < prompt.size() &&
-        std::equal(snap_toks_.begin(), snap_toks_.end(), prompt.begin())) {
-      if (llama_state_seq_set_data(ctx_, snap_.data(), snap_.size(), 0) > 0) {
-        cached_ = snap_toks_;
+    const Snap *best = nullptr;
+    for (const Snap *s : {&snap_, &other_, &base_})
+      if (!s->data.empty() && s->toks.size() < prompt.size() && (!best || s->toks.size() > best->toks.size()) &&
+          std::equal(s->toks.begin(), s->toks.end(), prompt.begin()))
+        best = s;
+    if (best) {
+      if (llama_state_seq_set_data(ctx_, best->data.data(), best->data.size(), 0) > 0) {
+        cached_ = best->toks;
         common = cached_.size();
       } else {
         llama_memory_clear(mem, true);
@@ -329,16 +384,28 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   auto fail = [&] {
     llama_memory_clear(mem, true);
     cached_.clear();
+    prompt_left_ = 0;
     state_ = LlmState::Ready;
     emit(LlmEvent::Done, cancel_ ? "" : "Inference failed.");
   };
 
+  prompt_left_ = (int)(prompt.size() - common);
+  update_eta(0, limit);
+  if (head_n >= 64 && head_n < prompt.size() &&
+      (base_.toks.size() != head_n || !std::equal(base_.toks.begin(), base_.toks.end(), prompt.begin())) &&
+      head_n >= common) {
+    if (!decode(prompt.data() + common, (int)(head_n - common), (int)common)) return fail();
+    common = head_n;
+    checkpoint(base_);
+  }
   if (mark > common && mark < prompt.size()) {
     if (!decode(prompt.data() + common, (int)(mark - common), (int)common)) return fail();
     common = mark;
-    snap_.resize(llama_state_seq_get_size(ctx_, 0));
-    snap_.resize(llama_state_seq_get_data(ctx_, snap_.data(), snap_.size(), 0));
-    snap_toks_ = cached_;
+    // Keep the other conversation's checkpoint when switching between chat and tasks.
+    bool continues = !snap_.toks.empty() && snap_.toks.size() <= mark &&
+                     std::equal(snap_.toks.begin(), snap_.toks.end(), prompt.begin());
+    if (!continues && !snap_.toks.empty()) std::swap(snap_, other_);
+    checkpoint(snap_);
   }
   if (!decode(prompt.data() + common, (int)(prompt.size() - common), (int)common)) return fail();
 
@@ -349,7 +416,16 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
 
   std::string tail, held, seen;
   const auto &stops = chat_->stops();
-  for (int i = 0; i < limit && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
+  prompt_left_ = 0;
+  update_eta(0, limit);
+  double g0 = now_s();
+  int i = 0;
+  for (; i < limit && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
+    if (i > 0 && i % 8 == 0) {
+      double dt = now_s() - g0;
+      if (dt > 0) gen_rate_ = i / dt;
+      update_eta(i, limit);
+    }
     llama_token tok = llama_sampler_sample(smpl_, ctx_, -1);
     if (llama_vocab_is_eog(vocab, tok)) break;
     std::string piece = piece_of(vocab, tok, false);
@@ -377,9 +453,12 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (limit < write_limit) {
         seen += piece;
         if (seen.size() > 256) seen.erase(0, seen.size() - 256);
-        if (seen.find("<function=write_file>") != std::string::npos || seen.find("write_file(") != std::string::npos ||
-            (seen.find("\"write_file\"") != std::string::npos && seen.find("\"name\"") != std::string::npos))
-          limit = write_limit;
+        for (const char *w : {"write_file", "append_file", "edit_file"}) {
+          std::string n = w;
+          if (seen.find("<function=" + n + ">") != std::string::npos || seen.find(n + "(") != std::string::npos ||
+              (seen.find("\"" + n + "\"") != std::string::npos && seen.find("\"name\"") != std::string::npos))
+            limit = write_limit;
+        }
       }
       tail += piece;
       if (tail.size() > 64) tail.erase(0, tail.size() - 64);
@@ -394,6 +473,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     if (!decode(&tok, 1, (int)cached_.size())) return fail();
   }
   if (!held.empty()) emit(LlmEvent::Piece, held);
+  if (i > 0 && !cancel_) typical_ = typical_ > 0 ? typical_ * 0.6 + i * 0.4 : i;
   state_ = LlmState::Ready;
   emit(LlmEvent::Done);
 }

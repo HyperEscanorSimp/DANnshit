@@ -21,7 +21,13 @@ Start it from the menu or with:
 ~/.local/bin/matrixchat
 ```
 
-To update an existing install, close the app and run this from the `DANnshit` folder:
+### Updating
+
+When Matrix Chat starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads and builds in the background while you keep using the app, and the app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
+
+If an update fails, the current version stays installed and the details go to `~/.local/share/matrixchat/update.log`. After a successful update, `/update rollback` returns to the previous version. Keep the `DANnshit` folder where you installed it, on the same branch and without local edits.
+
+You can also update from a terminal in the `DANnshit` folder, which is needed once for installs made before `/update` existed:
 
 ```sh
 git pull
@@ -39,7 +45,12 @@ To remove it:
 
 ## Using it
 
-Type in the box and press Enter. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to maximize or restore the window.
+Type in the box and press Enter. While a reply or task runs, the status line shows an estimated time left. Anything you send meanwhile is queued and runs next. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to switch to fullscreen and back.
+
+- Ctrl+Up and Ctrl+Down (or Ctrl+P and Ctrl+N) recall earlier inputs.
+- Tab completes a command; press it again to cycle through matches.
+- Ctrl+C copies the last reply when idle, or the text in the input box.
+- Ctrl+Backspace or Ctrl+W deletes the previous word.
 
 | Command | What it does |
 | --- | --- |
@@ -48,6 +59,11 @@ Type in the box and press Enter. Scroll back with the mouse wheel, Up/Down or Pg
 | `/remember <fact>` | Save a fact |
 | `/forget <n>` or `/forget all` | Remove one memory or clear them all |
 | `/personality [text]` | Show or change the personality; `reset` restores the default |
+| `/save <file>` | Save the last reply to a text file |
+| `/copy [n]` | Copy the last reply, or the nth most recent one |
+| `/retry` | Send your last message again |
+| `/queue [clear]` | Show or clear queued messages and tasks |
+| `/update [rollback]` | Install the latest version, or return to the previous one |
 | `/clear` | Erase conversation history |
 | `/tools on` or `/tools off` | Allow or block PC actions |
 | `/quit` | Exit |
@@ -58,7 +74,7 @@ Simple statements such as "my name is ..." or "remember that ..." are saved to m
 
 Ask in plain language, for example "open Firefox", "read Documents/notes.txt", "run df -h" or "set the volume to 40". The app shows the exact action and waits. Press **Y** to run it or **N** to cancel. You can relax this for some file actions with [permissions](#permissions).
 
-Available actions: open an app, open a file, list a folder, read, write, copy, move and delete files, create a folder, run a shell command, set the volume and set the screen brightness. Relative paths start in your home folder.
+Available actions: open an app, open a file, list a folder, read, write, append to, edit, copy, move and delete files, create a folder, run a shell command, set the volume and set the screen brightness. Relative paths start in your home folder. Writing a file also creates any missing folders on its path. After a successful file write the app stops there unless your request asks for more steps. To keep a reply you already have, `/save notes.txt` is quicker than asking the model to write it again.
 
 The app refuses to run as root. It rejects `sudo` and similar commands, and the programs it starts cannot gain extra privileges.
 
@@ -74,9 +90,11 @@ By default every action needs your confirmation. You can opt in to letting some 
 | `/permissions revoke <n>`, `<dir>` or `all` | Remove a grant |
 | `/permissions log` | Show recent auto-approved actions |
 
-Inside a granted directory, listing, reading, writing, copying, moving, deleting and creating folders run without asking. A copy or move needs both its source and destination to be granted. Paths are resolved through symlinks and `..` first, so an action that leads outside a granted directory still asks. You cannot grant a directory that contains or sits inside the app's config or data folder, which includes your home folder itself.
+Inside a granted directory, listing, reading, writing, appending, editing, copying, moving, deleting and creating folders run without asking. A copy or move needs both its source and destination to be granted. Paths are resolved through symlinks and `..` first, so an action that leads outside a granted directory still asks. You cannot grant a directory that contains or sits inside the app's config or data folder, which includes your home folder itself.
 
 Only you can change permissions, with these commands. Shell commands, opening apps and files, volume and brightness are never covered by them. Each auto-approved action is logged to `~/.local/share/matrixchat/auto-actions.log`.
+
+Before an action that runs without asking changes or deletes a file, the app saves a copy of it in `~/.local/share/matrixchat/backups/`. The latest 50 copies are kept. `/backups` lists recent ones and `/backups restore <n>` puts one back.
 
 ## Recurring tasks
 
@@ -88,14 +106,16 @@ Schedule a prompt to run repeatedly while the app is open:
 /task at 09:00 Give me one tip for a productive day.
 ```
 
-Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses the 24-hour clock and repeats daily. Tasks run in the background one at a time while you are not chatting. Sending a message interrupts a running task, which then tries again shortly. A task that came due while the app was closed runs once when you next open it.
+Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses the 24-hour clock and repeats daily. Tasks run in the background one at a time while you are not chatting. Messages and tasks you send while one runs are queued and wait for it to finish. A task that came due while the app was closed runs once when you next open it.
 
 | Command | What it does |
 | --- | --- |
 | `/tasks` | List tasks |
 | `/task pause <n>` and `/task resume <n>` | Pause or resume a task |
 | `/task delete <n>` | Delete a task and its results |
-| `/task run <n>` | Run a task now |
+| `/task run <n>` | Run a task now, or queue it if the model is busy |
+| `/task now <prompt>` | Queue a task that runs once |
+| `/task summary [hours]` | Summarize what tasks did in the last 12 hours, or the hours you give |
 | `/task results <n>` | Show the latest saved results and the progress file |
 | `/task progress <n> <file>` | Keep a progress file updated; `off` clears it |
 | `/task review` | Review the next PC action a task asked for |
@@ -103,7 +123,7 @@ Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses t
 
 When a task wants to perform a PC action, the app queues it and shows a reminder above the input box. In `/task review`, press **Y** to run it once, **N** to decline, or **A** to run it and let that one task repeat exactly the same action on its own. Any change to the action, such as a different path or command, asks again.
 
-Results are saved in `~/.local/share/matrixchat/task-<n>.log`.
+Results are saved in `~/.local/share/matrixchat/task-<n>.log`. When you come back to the app after an hour or more away, it shows a summary of what the tasks did.
 
 A task's progress file is the file it writes, or the one you set with `/task progress`. Each later run sees the latest contents and adds its new progress to the end. Grant the folder that holds it with `/permissions grant` so the task can update it unattended. Failed or cut-off actions are reported in the results.
 
@@ -125,7 +145,7 @@ Each model uses the chat template stored in its GGUF file. Older models without 
 
 ## Settings
 
-- `~/.config/matrixchat/config`: model, prompt format, context size, reply length, temperature, threads, tools and reasoning.
+- `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.
 - `~/.config/matrixchat/personality.txt`: the personality prompt.
 - `~/.local/share/matrixchat/`: conversation history, memory, recurring tasks and models.
 
