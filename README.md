@@ -121,6 +121,8 @@ Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses t
 | `/task summary [hours]` | Summarize what tasks did in the last 12 hours, or the hours you give |
 | `/task results <n>` | Show the latest saved results and the progress file |
 | `/task progress <n> <file>` | Keep a progress file updated; `off` clears it |
+| `/task todo <n> <plan> [folder] [.ext]` | Work through a numbered to-do list, one item per run; `off` leaves this mode |
+| `/task todo-edit <n> on\|off` | Allow or lock the AI's edits to that to-do list |
 | `/task review` | Review the next PC action a task asked for |
 | `/task revoke <n>` | Withdraw a task's standing approvals |
 
@@ -128,7 +130,21 @@ When a task wants to perform a PC action, the app queues it and shows a reminder
 
 Results are saved in `~/.local/share/matrixchat/task-<n>.log`. When you come back to the app after an hour or more away, it shows a summary of what the tasks did.
 
-A task's progress file is the file it writes, or the one you set with `/task progress`. Each later run sees the latest contents and adds its new progress to the end. Grant the folder that holds it with `/permissions grant` so the task can update it unattended. Failed or cut-off actions are reported in the results.
+A task keeps a progress file only when you set one with `/task progress`. Each later run sees its latest contents and adds the new progress to the end. Grant the folder that holds it with `/permissions grant` so the task can update it unattended. Failed or cut-off actions are reported in the results, and a task pauses after three failed runs in a row.
+
+### To-do mode
+
+For a project with a numbered to-do list, put the task in to-do mode:
+
+```
+/permissions grant game
+/task every 30m Build my 3D movement game in Python.
+/task todo 1 game/plan.txt
+```
+
+The plan needs numbered lines such as `1. Create a player class`. Each run takes the next unfinished item, saves the result as a new file such as `01_create_player_class.py` in the plan's folder or the folder you name, and adds one line under `Change log:` at the bottom of the plan. The file extension comes from the files already in that folder or from the prompt, or you can give one, as in `/task todo 1 game/plan.txt game/src .py`. Output that is empty, cut off or only repeats the item is discarded. The task pauses when nothing is left.
+
+After each item the AI may propose one edit to the list: adding, changing or removing an unfinished item. The app checks that edit first. It rejects empty, number-only and duplicate items, changes unrelated to the item they replace, and removal of the last item. The change log is never altered by these edits. `/task todo-edit 1 off` locks the list.
 
 ## Switching models
 

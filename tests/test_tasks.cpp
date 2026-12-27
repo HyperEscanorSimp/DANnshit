@@ -1,6 +1,7 @@
 #include "chat.h"
 #include "models.h"
 #include "tasks.h"
+#include "todo.h"
 #include "update.h"
 
 #include <cstdio>
@@ -134,6 +135,56 @@ static void test_update(const std::string &dir) {
   fs::remove_all(root);
 }
 
+static void test_todo() {
+  std::string src = "Game plan\n\nTo-do:\n1. Create a player class\n2. Add WASD movement\n3. Add jumping\n\nChange log:\n";
+  Plan p = parse_plan(src);
+  CHECK(p.items.size() == 3 && p.next()->num == 1 && p.text() == src);
+  CHECK(p.intro() == "Game plan\n\nTo-do:");
+  log_done(p, *p.next(), "01_create_player_class.py", "2026-12-27 09:00");
+  p = parse_plan(p.text());
+  CHECK(p.next()->num == 2);
+  std::string log = p.text().substr(p.text().find("Change log:"));
+  auto keeps_log = [&](const Plan &q) { return q.text().substr(q.text().find("Change log:")) == log; };
+
+  std::string m;
+  CHECK(apply_todo_edit(p, "NONE", m) == TodoEdit::None);
+  CHECK(apply_todo_edit(p, "ADD Add a follow camera", m) == TodoEdit::Applied);
+  CHECK(p.find(4) && p.find(4)->text == "Add a follow camera" && keeps_log(p));
+  CHECK(apply_todo_edit(p, "CHANGE 3 Add jumping and gravity", m) == TodoEdit::Applied);
+  CHECK(p.find(3)->text == "Add jumping and gravity" && keeps_log(p));
+  CHECK(apply_todo_edit(p, "REMOVE 2", m) == TodoEdit::Applied);
+  CHECK(!p.find(2) && p.next()->num == 3 && keeps_log(p));
+
+  std::string before = p.text();
+  for (const char *bad : {"ADD", "ADD 5", "ADD 5.", "ADD to-do 6", "ADD one and two", "ADD Adding two tasks",
+                          "ADD Add jumping and gravity", "CHANGE 1 Something else entirely", "REMOVE 1", "REMOVE 9",
+                          "CHANGE 3 12", "ADD Wall collisions\nREMOVE 3", "Delete everything", "ADD Change log", "ADD Add follow camera", "ADD 7. Add a follow camera.",
+                          "CHANGE 3 Bake a chocolate cake", "REMOVE 3 please", "ADD Implement mouse look\nThis helps.",
+                          "ADD <new to-do>"})
+    CHECK(apply_todo_edit(p, bad, m) == TodoEdit::Rejected);
+  CHECK(apply_todo_edit(p, "CHANGE 3 jumping and gravity", m) == TodoEdit::None);
+  CHECK(apply_todo_edit(p, "NONE\n\nThe list is fine.", m) == TodoEdit::None);
+  CHECK(p.text() == before);
+
+  Plan one = parse_plan("1. Only remaining item\n");
+  CHECK(apply_todo_edit(one, "REMOVE 1", m) == TodoEdit::Rejected);
+  log_done(one, one.items[0], "x.py", "now");
+  one = parse_plan(one.text());
+  CHECK(!one.next() && one.text().find("Change log:") != std::string::npos);
+
+  Plan old = parse_plan("1. First thing\n2. Second thing\n3. Third thing\n## Changelog\n1\n- To do: task 2\n");
+  CHECK(old.find(1)->done && !old.find(2)->done && old.next()->num == 2);
+
+  TodoItem it;
+  it.num = 3;
+  it.text = "Add jumping and gravity.";
+  CHECK(todo_filename(it, ".py") == "03_add_jumping_gravity.py");
+  CHECK(todo_output("Here:\n```python\nprint('hi')\n```\nDone.") == "print('hi')\n");
+  CHECK(!check_todo_output("# To-do 3: Add jumping and gravity.\n", it).empty());
+  CHECK(!check_todo_output("3\n", it).empty());
+  CHECK(check_todo_output("def jump(player):\n    player.velocity_y = 8.0\n    player.on_ground = False\n", it).empty());
+}
+
 int main() {
   char tmpl[] = "/tmp/matrixchat-tasks-XXXXXX";
   std::string dir = mkdtemp(tmpl);
@@ -243,6 +294,7 @@ int main() {
   CHECK(join(own.render("S", {&u}, false, false)) == "[system]S[user]Hi");
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
+  test_todo();
   test_update(dir);
   std::remove((dir + "/tasks.json").c_str());
   rmdir(dir.c_str());

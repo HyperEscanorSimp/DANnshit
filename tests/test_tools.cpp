@@ -169,9 +169,9 @@ static void test_files(const string &home) {
 
   put(home + "/bin.dat", string("ab\0cd", 5));
   CHECK(has(run("read_file", {{"path", "bin.dat"}}), "binary"));
-  put(home + "/big.txt", string(5000, 'z'));
+  put(home + "/big.txt", "START" + string(5000, 'z') + "END");
   string big = run("read_file", {{"path", "big.txt"}});
-  CHECK(big.size() <= 2000 && has(big, "truncated"));
+  CHECK(big.size() <= 4000 && has(big, "skipped") && has(big, "START") && has(big, "END"));
 }
 
 static void test_exec(const string &home) {
@@ -394,6 +394,9 @@ static void test_writes(const string &home) {
   CHECK(get(game + "/log.txt") == "one\n2\n");
   CHECK(run_action(ed).rfind("Error: ", 0) == 0);
   CHECK(!plan("edit_file", {{"path", "game/log.txt"}, {"old_text", "zzz"}, {"new_text", "x"}}).error.empty());
+  Action ap = plan("edit_file", {{"path", "game/log.txt"}, {"old_text", ""}, {"new_text", "three"}});
+  CHECK(ap.error.empty() && ap.tool == "append_file" && ap.b == "three");
+  CHECK(!plan("edit_file", {{"path", "game/log.txt"}, {"old_text", ""}, {"new_text", ""}}).error.empty());
   put(game + "/dup.txt", "a a");
   CHECK(!plan("edit_file", {{"path", "game/dup.txt"}, {"old_text", "a"}, {"new_text", "b"}}).error.empty());
   CHECK(ok("append_file", {{"path", "game/log.txt"}, {"content", "x"}}));

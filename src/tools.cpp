@@ -24,7 +24,7 @@ using std::vector;
 
 namespace {
 
-const size_t kMaxSummary = 700, kMaxWrite = 64000, kMaxOutput = 2000, kMaxEdit = 1 << 20;
+const size_t kMaxSummary = 700, kMaxWrite = 64000, kMaxOutput = 2000, kMaxRead = 4000, kMaxEdit = 1 << 20;
 const int kTimeoutMs = 20000;
 
 struct Tool {
@@ -699,6 +699,7 @@ Action plan_action(const ToolCall &call) {
     if (!p) break;
     auto it = call.args.find(p);
     bool content = !strcmp(p, "content") || !strcmp(p, "old_text") || !strcmp(p, "new_text");
+    if (it == call.args.end() && !strcmp(p, "old_text")) continue;
     if (it == call.args.end() || (!content && trim(it->second).empty())) return fail(string("Missing argument: ") + p);
     for (unsigned char c : it->second)
       if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f) return fail(string("Invalid characters in ") + p);
@@ -779,6 +780,9 @@ Action plan_action(const ToolCall &call) {
     } else if (t == "read_file") {
       if (!is_file(a)) return fail("Not a file: " + a);
       act.summary = "Read the file " + a;
+    } else if (t == "edit_file" && y.empty() && !z.empty()) {
+      // Small models often leave old_text empty when they mean to add text.
+      return plan_action({"append_file", {{"path", x}, {"content", z}}});
     } else if (t == "edit_file") {
       if (!is_file(a)) return fail("Not a file: " + a);
       if (y.empty()) return fail("Missing argument: old_text");
@@ -967,18 +971,37 @@ string read_text(const string &p) {
     close(fd);
     return "Error: not a file: " + p;
   }
-  string s(kMaxOutput + 1, '\0');
-  size_t got = 0;
-  while (got < s.size()) {
-    ssize_t n = read(fd, &s[got], s.size() - got);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    got += n;
+  auto fill = [&](string &s, off_t at) {
+    size_t got = 0;
+    while (got < s.size()) {
+      ssize_t n = pread(fd, &s[got], s.size() - got, at + (off_t)got);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      got += n;
+    }
+    s.resize(got);
+  };
+  string s(kMaxRead + 1, '\0');
+  fill(s, 0);
+  if (s.size() <= kMaxRead) {
+    close(fd);
+    if (binary(s, false)) return "Error: " + p + " looks like a binary file";
+    return s.empty() ? "(empty file)" : s;
   }
+  // Long files keep their beginning and their end.
+  const string mark = "\n...(middle of the file skipped)...\n";
+  size_t half = (kMaxRead - mark.size()) / 2;
+  string head = s.substr(0, half), tail(half, '\0');
+  fill(tail, st.st_size - (off_t)half);
   close(fd);
-  s.resize(got);
-  if (binary(s, got > kMaxOutput)) return "Error: " + p + " looks like a binary file";
-  return s.empty() ? "(empty file)" : s;
+  size_t h = head.size();
+  while (h > 0 && ((unsigned char)s[h] & 0xC0) == 0x80) h--;
+  head.resize(h);
+  size_t k = 0;
+  while (k < tail.size() && ((unsigned char)tail[k] & 0xC0) == 0x80) k++;
+  tail.erase(0, k);
+  if (binary(head, false) || binary(tail, false)) return "Error: " + p + " looks like a binary file";
+  return head + mark + tail;
 }
 
 string write_all(int fd, const string &data) {
@@ -1042,6 +1065,7 @@ string run_action(const Action &act) {
     return cap(names.empty() ? "(empty folder)" : join(names, "\n"));
   } else if (t == "read_file") {
     done = read_text(a);
+    return done;
   } else if (t == "append_file") {
     fs::path dir = fs::path(a).parent_path();
     if (!is_dir(dir.string())) {

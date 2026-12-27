@@ -3,6 +3,7 @@
 #include "permissions.h"
 #include "store.h"
 #include "tasks.h"
+#include "todo.h"
 #include "tools.h"
 #include "update.h"
 
@@ -18,6 +19,9 @@
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <cstdlib>
 #include <cstring>
 #include <poll.h>
@@ -345,8 +349,15 @@ struct App {
     task_abort = task_acted = false;
     task_steps = 0;
     task_log.clear();
+    task_failed = edit_retried = false;
+    todo_step = TodoStep::Off;
+    if (!t.todo_plan.empty()) {
+      tasks.advance(t, time(nullptr));
+      tasks.save();
+      return start_todo(t);
+    }
     std::string prompt = t.prompt;
-    if (!t.progress.empty() && store.cfg.tools) {
+    if (!t.progress.empty() && t.progress_pinned && store.cfg.tools) {
       std::string name = t.progress;
       const char *home = std::getenv("HOME");
       std::string h = home ? canonical_path(home) : "";
@@ -384,8 +395,21 @@ struct App {
       if (task_abort) {
         tasks.log(id, trim(task_log + "\n(stopped)"));
       } else {
+        Task *t = tasks.find(id);
+        int before = t->failures;
+        t->failures = task_failed ? before + 1 : 0;
+        bool stop = t->failures >= 3 && !t->paused;
+        if (stop) {
+          t->paused = true;
+          task_log += "Paused this task after 3 failed runs in a row.\n";
+        }
+        if (before != t->failures || stop) tasks.save();
         tasks.log(id, task_log.empty() ? "(no output)" : trim(task_log));
-        if (!task_queued) quiet_notice("Task " + std::to_string(id) + " finished. /task results " + std::to_string(id) + " shows it.");
+        if (stop)
+          quiet_notice("Paused task " + std::to_string(id) + " after 3 failed runs in a row. /task results " +
+                       std::to_string(id) + " shows why.");
+        else if (!task_queued)
+          quiet_notice("Task " + std::to_string(id) + " finished. /task results " + std::to_string(id) + " shows it.");
       }
     }
     if (review_after) {
@@ -432,13 +456,14 @@ struct App {
     std::string &raw = task_msgs.back().text;
     raw = trim(raw);
     std::string shown_text = trim(visible_text(raw, false));
+    if (todo_step != TodoStep::Off) return todo_done(shown_text, err);
     if (!shown_text.empty()) task_log += shown_text + "\n";
-    if (!err.empty()) task_log += err + "\n";
+    if (!err.empty()) task_log += err + "\n", task_failed = true;
     Task *t = tasks.find(task_id);
     ToolCall call;
     if (task_abort || !t || !err.empty() || !store.cfg.tools) return end_task();
     if (!parse_tool_call(raw, call)) {
-      if (cut_off_tool_call(raw)) task_log += kCutOff + std::string("\n");
+      if (cut_off_tool_call(raw)) task_log += kCutOff + std::string("\n"), task_failed = true;
       return end_task();
     }
     if (++task_steps > 5) {
@@ -450,7 +475,7 @@ struct App {
       if (base(trim(call.args["path"])) == base(t->progress)) call.args["path"] = t->progress;
     }
     Action act = plan_action(call);
-    if (act.error.empty() && act.tool == "write_file" && !t->progress.empty() &&
+    if (act.error.empty() && act.tool == "write_file" && !t->progress.empty() && t->progress_pinned &&
         canonical_path(act.a) == canonical_path(t->progress) && file_exists(act.a)) {
       std::string old = read_progress(act.a, 1 << 20);
       if (!old.empty() && act.b.compare(0, old.size(), old) != 0) {
@@ -496,12 +521,164 @@ struct App {
 
   static std::string brief(const std::string &s) { return s.size() > 300 ? s.substr(0, 300) + "..." : s; }
 
-  void remember_progress(int id) {
-    Task *t = tasks.find(id);
-    if (!t || !writes_file(pending.tool) || t->progress == pending.a) return;
-    if (!t->progress.empty() && t->progress_pinned) return;
-    t->progress = pending.a;
-    tasks.save();
+  // ---------- To-do mode ----------
+
+  enum class TodoStep { Off, Work, Edit };
+  TodoStep todo_step = TodoStep::Off;
+  TodoItem todo_item;
+  bool task_failed = false, edit_retried = false, chat_edit_retried = false;
+
+  static std::string read_plan(const std::string &path) {
+    if (!file_exists(path) || canonical_path(path) != path) return "";
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string s = ss.str();
+    return s.size() > 60000 || s.find('\0') != std::string::npos ? "" : s;
+  }
+
+  void todo_fail(const std::string &why) {
+    task_log += "Action failed (to-do): " + why + "\n";
+    task_failed = true;
+    end_task();
+  }
+
+  // Runs a file action for a to-do task through the user's permissions.
+  std::string todo_write(const std::string &path, const std::string &content) {
+    Action act = plan_action({"write_file", {{"path", path}, {"content", content}}});
+    if (!act.error.empty()) return "Error: " + act.error;
+    if (!perms.approve(act) || act.a != path) return "Error: " + path + " is not inside a granted folder.";
+    std::string err = perms.backup(act);
+    std::string res = err.empty() ? run_action(act) : "Error: " + err;
+    perms.log("task " + std::to_string(task_id), act, res);
+    if (res.rfind("Error: ", 0) != 0) task_log += "Ran permitted action: " + res + "\n";
+    task_acted = true;
+    return res;
+  }
+
+  void todo_ask(TodoStep step, const std::string &system, const std::string &prompt, int budget) {
+    todo_step = step;
+    task_msgs = {{Role::User, prompt, 0, ""}};
+    llm->generate(system, task_msgs, false, budget);
+    task_msgs.push_back({Role::Assistant, "", 0, ""});
+    task_gen = true;
+  }
+
+  void start_todo(Task &t) {
+    if (!store.cfg.tools) return todo_fail("PC actions are off. Turn them on with /tools on.");
+    std::string content = read_plan(t.todo_plan);
+    if (content.empty()) return todo_fail("could not read the plan " + t.todo_plan + ".");
+    Action probe = plan_action({"write_file", {{"path", t.todo_plan}, {"content", ""}}});
+    Action out = plan_action({"write_file", {{"path", t.todo_dir + "/probe" + t.todo_ext}, {"content", ""}}});
+    if (!probe.error.empty() || !perms.approve(probe) || !out.error.empty() || !perms.approve(out))
+      return todo_fail("grant the plan's folder and the output folder with /permissions grant first.");
+    Plan p = parse_plan(content);
+    if (p.items.empty()) return todo_fail("the plan has no numbered to-do items like \"1. Do something\".");
+    const TodoItem *it = p.next();
+    if (!it) {
+      task_log += "Every to-do in " + t.todo_plan + " is finished.\n";
+      todo_item = TodoItem();
+      if (t.todo_edit) return todo_edit_step(t, p);
+      t.paused = true;
+      tasks.save();
+      task_log += "Paused this task because nothing is left to do.\n";
+      return end_task();
+    }
+    todo_item = *it;
+    task_log += "Working on to-do " + std::to_string(it->num) + ": " + it->text + "\n";
+    std::string lang = todo_language(t.todo_ext);
+    std::string context = "Project: " + t.prompt + "\n";
+    std::string intro = p.intro();
+    if (!intro.empty()) context += intro + "\n";
+    std::string prev;
+    for (auto &o : p.items)
+      if (o.done) prev = o.text;
+    if (!prev.empty()) context += "Previously finished: " + prev + "\n";
+    std::string ask = lang.empty()
+                          ? "Write the contents for this to-do: \"" + it->text +
+                                "\"\nKeep it under 250 words. Reply with only those contents."
+                          : "Write complete, working " + lang + " code for this to-do: \"" + it->text +
+                                "\"\nKeep it focused on this to-do and under 80 lines. Reply with only the code inside one code block.";
+    todo_ask(TodoStep::Work, "You are a careful assistant who completes one task at a time.", context + "\n" + ask,
+             1024);
+  }
+
+  void todo_edit_step(Task &t, const Plan &p) {
+    std::string prompt = "Project: " + t.prompt + "\n\n" + p.listing(1500) +
+                         "\nShould this to-do list be edited? Reply with exactly one line:\n"
+                         "NONE\n"
+                         "ADD <new to-do>\n"
+                         "CHANGE <number> <new wording>\n"
+                         "REMOVE <number>\n"
+                         "Use NONE if the list already covers the project.";
+    todo_ask(TodoStep::Edit, "You are a helpful project planner. You reply with exactly one line and no explanation.",
+             prompt, 80);
+  }
+
+  void todo_done(const std::string &reply, const std::string &err) {
+    Task *t = tasks.find(task_id);
+    if (task_abort || !t || t->todo_plan.empty()) return end_task();
+    if (!err.empty()) return todo_fail(err);
+    std::string content = read_plan(t->todo_plan);
+    if (content.empty()) return todo_fail("could not read the plan " + t->todo_plan + ".");
+    Plan p = parse_plan(content);
+    if (todo_step == TodoStep::Work) {
+      const TodoItem *now = p.find(todo_item.num);
+      if (!now || now->done || now->text != todo_item.text) return todo_fail("the plan changed during this run.");
+      std::string out = todo_output(reply);
+      if (llm->truncated()) {
+        size_t open = reply.find("```");
+        bool closed = open != std::string::npos && reply.find("```", open + 3) != std::string::npos;
+        if (!closed && todo_language(t->todo_ext).empty()) {
+          // Prose that ran long is kept up to its last full sentence.
+          size_t end = out.find_last_of(".!?");
+          if (end == std::string::npos) return todo_fail("the output was cut off.");
+          out = out.substr(0, end + 1) + "\n";
+        } else if (!closed) {
+          return todo_fail("the output was cut off.");
+        }
+      }
+      std::string why = check_todo_output(out, todo_item);
+      if (!why.empty()) return todo_fail(why + ".");
+      std::string name = todo_filename(todo_item, t->todo_ext);
+      std::string path = t->todo_dir + "/" + name;
+      std::error_code ec;
+      for (int k = 2; std::filesystem::exists(std::filesystem::symlink_status(path, ec)) && k < 100; k++) {
+        std::string base = todo_filename(todo_item, "");
+        name = base + "_" + std::to_string(k) + t->todo_ext;
+        path = t->todo_dir + "/" + name;
+      }
+      if (std::filesystem::exists(std::filesystem::symlink_status(path, ec)))
+        return todo_fail("could not find a free file name in " + t->todo_dir + ".");
+      std::string res = todo_write(path, out);
+      if (res.rfind("Error: ", 0) == 0) return todo_fail(res.substr(7));
+      time_t when = time(nullptr);
+      struct tm tm;
+      localtime_r(&when, &tm);
+      char stamp[32];
+      strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M", &tm);
+      log_done(p, todo_item, name, stamp);
+      res = todo_write(t->todo_plan, p.text());
+      if (res.rfind("Error: ", 0) == 0) return todo_fail(res.substr(7));
+      task_log += "Finished to-do " + std::to_string(todo_item.num) + ".\n";
+      if (t->todo_edit) return todo_edit_step(*t, p);
+      return end_task();
+    }
+    std::string msg;
+    TodoEdit e = TodoEdit::Rejected;
+    if (llm->truncated() && lower(reply).rfind("none", 0) != 0) msg = "Ignored a to-do list edit: the reply was cut off.";
+    else e = apply_todo_edit(p, reply, msg);
+    if (e == TodoEdit::Applied) {
+      std::string res = todo_write(t->todo_plan, p.text());
+      if (res.rfind("Error: ", 0) == 0) return todo_fail(res.substr(7));
+    }
+    task_log += msg + "\n";
+    if (!todo_item.num && !p.next()) {
+      t->paused = true;
+      tasks.save();
+      task_log += "Paused this task because nothing is left to do.\n";
+    }
+    end_task();
   }
 
   void task_result(const std::string &r) {
@@ -509,8 +686,12 @@ struct App {
     bool failed = res.rfind("Error: ", 0) == 0;
     task_log += (failed ? "Action failed (" + pending.tool + "): " : std::string()) + res + "\n";
     task_msgs.push_back({Role::Tool, res, 0, ""});
-    if (!failed) remember_progress(task_id);
     Task *t = tasks.find(task_id);
+    if (!task_abort && t && failed && pending.tool == "edit_file" && !edit_retried) {
+      edit_retried = true;
+      return task_reply();
+    }
+    if (failed && writes_file(pending.tool)) task_failed = true;
     if (task_abort || !t || (writes_file(pending.tool) && (failed || !multi_step(t->prompt)))) end_task();
     else task_reply();
   }
@@ -668,6 +849,7 @@ struct App {
       return finish_action(result, more);
     }
     bool stop = writes_file(pending.tool);
+    if (pending.tool == "edit_file" && !chat_edit_retried) chat_edit_retried = true, stop = false;
     finish_action(result, false);
     notice("Action failed (" + pending.tool + "): " + result.substr(7));
     if (!stop) start_reply();
@@ -1110,7 +1292,6 @@ struct App {
       } else if (reviewed) {
         std::string r = worker_result.empty() ? "Done." : worker_result;
         bool failed = r.rfind("Error: ", 0) == 0;
-        if (!failed) remember_progress(reviewed);
         if (tasks.find(reviewed)) tasks.log(reviewed, (failed ? "Action failed: " : "Ran: ") + brief(pending.summary) + "\n" + r);
         reviewed = 0;
         notice(r);
@@ -1853,7 +2034,8 @@ struct App {
       review_after = true;
       return notice("Reviewing once task " + std::to_string(task_id) + " finishes.");
     }
-    std::string num = sub == "progress" || sub == "edit" ? rest.substr(0, rest.find(' ')) : rest;
+    bool more = sub == "progress" || sub == "edit" || sub == "todo" || sub == "todo-edit";
+    std::string num = more ? rest.substr(0, rest.find(' ')) : rest;
     Task *t = num.find_first_not_of("0123456789") == std::string::npos ? tasks.find(std::atoi(num.c_str())) : nullptr;
     if (!t) return notice("No such task. /tasks lists them.");
     int id = t->id;
@@ -1865,6 +2047,7 @@ struct App {
       notice("Paused task " + std::to_string(id) + ".");
     } else if (sub == "resume") {
       t->paused = false;
+      t->failures = 0;
       if (t->every == 0 && t->at < 0) t->next = now;
       else tasks.advance(*t, now);
       tasks.save();
@@ -1886,9 +2069,10 @@ struct App {
     } else if (sub == "results") {
       std::string r = tasks.results(id, 3);
       std::string o = r.empty() ? "Task " + std::to_string(id) + " has no results yet." : "Task " + std::to_string(id) + " results:\n" + r;
-      if (!t->progress.empty()) {
-        std::string p = read_progress(t->progress, 1000);
-        o += "\n\nProgress file " + t->progress + ":\n" + (p.empty() ? "(empty or missing)" : p);
+      const std::string &file = t->todo_plan.empty() ? t->progress : t->todo_plan;
+      if (!file.empty()) {
+        std::string p = read_progress(file, 1000);
+        o += "\n\nProgress file " + file + ":\n" + (p.empty() ? "(empty or missing)" : p);
       }
       notice(o);
     } else if (sub == "progress") {
@@ -1907,6 +2091,61 @@ struct App {
       t->progress_pinned = true;
       tasks.save();
       notice("Task " + std::to_string(id) + " will keep " + t->progress + " updated.");
+    } else if (sub == "todo" || sub == "todo-edit") {
+      size_t k = rest.find(' ');
+      std::string spec = k == std::string::npos ? "" : trim(rest.substr(k + 1));
+      if (sub == "todo-edit") {
+        std::string v = lower(spec);
+        if (t->todo_plan.empty()) return notice("Task " + std::to_string(id) + " is not in to-do mode.");
+        if (v != "on" && v != "off") return notice("Usage: /task todo-edit <n> on|off");
+        t->todo_edit = v == "on";
+        tasks.save();
+        return notice(t->todo_edit ? "The AI may suggest one change to the to-do list after each run."
+                                   : "The to-do list is locked.");
+      }
+      if (lower(spec) == "off") {
+        t->todo_plan.clear(), t->todo_dir.clear(), t->todo_ext.clear();
+        tasks.save();
+        if (task_id == id) abort_task();
+        return notice("Task " + std::to_string(id) + " left to-do mode.");
+      }
+      std::istringstream in(spec);
+      std::string plan, dir, ext, extra;
+      in >> plan >> dir >> ext >> extra;
+      if (plan.empty() || !extra.empty())
+        return notice("Usage: /task todo <n> <plan file> [output folder] [.ext], or /task todo <n> off");
+      if (!dir.empty() && dir[0] == '.' && ext.empty() && dir.find('/') == std::string::npos && dir != "." &&
+          dir != "..")
+        ext.swap(dir);
+      Action rd = plan_action({"read_file", {{"path", plan}}});
+      if (!rd.error.empty()) return notice(rd.error);
+      std::string path = canonical_path(rd.a);
+      std::string content = read_plan(path);
+      if (content.empty()) return notice("Could not read " + rd.a + " as a plan.");
+      Plan p = parse_plan(content);
+      if (p.items.empty()) return notice("That plan has no numbered to-do items like \"1. Do something\".");
+      std::string folder = std::filesystem::path(path).parent_path().string();
+      if (!dir.empty()) {
+        Action ls = plan_action({"list_files", {{"path", dir}}});
+        if (!ls.error.empty()) return notice(ls.error);
+        folder = canonical_path(ls.a);
+      }
+      ext = lower(ext);
+      if (ext.empty()) ext = guess_todo_ext(folder, t->prompt + " " + p.intro());
+      if (ext[0] != '.') ext = "." + ext;
+      if (ext.size() < 2 || ext.size() > 8 || ext.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789", 1) != std::string::npos)
+        return notice("Use a file extension like .py or .txt.");
+      t->todo_plan = path, t->todo_dir = folder, t->todo_ext = ext, t->failures = 0;
+      tasks.save();
+      if (task_id == id) abort_task();
+      int left = 0;
+      for (auto &it : p.items) left += !it.done;
+      std::string o = "Task " + std::to_string(id) + " will do one to-do from " + path + " per run and save it in " +
+                      folder + " as a " + ext + " file. " + std::to_string(left) + " left.";
+      Action a = plan_action({"write_file", {{"path", path}, {"content", ""}}});
+      Action b = plan_action({"write_file", {{"path", folder + "/probe" + ext}, {"content", ""}}});
+      if (!perms.approve(a) || !perms.approve(b)) o += "\nGrant those folders with /permissions grant before it runs.";
+      notice(o);
     } else if (sub == "edit") {
       size_t k = rest.find(' ');
       std::string before = t->prompt;
@@ -1989,6 +2228,8 @@ struct App {
           "/task pause|resume|delete|run|results|revoke <n>\n"
           "/task edit <n> prompt <text> | every 30m | at 09:00\n"
           "/task progress <n> <file>  keep a progress file updated\n"
+          "/task todo <n> <plan> [folder] [.ext]  do one to-do per run\n"
+          "/task todo-edit <n> on|off  let the AI adjust the to-do list\n"
           "/task summary [h]  summarize what tasks did in the last hours\n"
           "/task review       approve or decline queued task actions\n"
           "/backups [restore <n>]  list or restore backed-up files\n"
@@ -2203,6 +2444,7 @@ struct App {
         msgs.push_back({Role::User, last, last.size(), last});
         store.append_history(msgs.back());
         tool_steps = 0;
+        chat_edit_retried = false;
         start_reply();
       }
     } else if (cmd == "/task" || cmd == "/tasks") {
@@ -2304,7 +2546,7 @@ struct App {
         "/personality", "/queue", "/quit", "/remember", "/retry", "/save", "/task", "/tasks", "/template",
         "/tools", "/update"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
-        {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary"}},
+        {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
         {"/model", {"choose", "delete"}},
         {"/tools", {"off", "on"}},
@@ -2390,6 +2632,7 @@ struct App {
     store.append_history(msgs.back());
     if (!fact.empty()) store.remember(fact);
     tool_steps = 0;
+    chat_edit_retried = false;
     start_reply();
   }
 

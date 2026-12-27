@@ -45,7 +45,7 @@ target_include_directories(jinja SYSTEM PUBLIC ${LLAMA_COMMON})
 target_compile_options(jinja PRIVATE -Os -w -ffunction-sections -fdata-sections)
 target_link_libraries(jinja PUBLIC llama vendor::nlohmann)
 
-set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp)
+set(CORE src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp)
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
@@ -58,7 +58,7 @@ set_target_properties(test_tools PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRE
 target_include_directories(test_tools PRIVATE src)
 
 add_executable(test_tasks EXCLUDE_FROM_ALL tests/test_tasks.cpp src/tasks.cpp src/models.cpp src/chat.cpp
-               src/tools.cpp src/store.cpp src/update.cpp)
+               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp)
 set_target_properties(test_tasks PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(test_tasks PRIVATE src)
 target_link_libraries(test_tasks PRIVATE jinja Threads::Threads)

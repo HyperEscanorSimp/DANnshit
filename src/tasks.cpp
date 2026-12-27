@@ -56,6 +56,12 @@ void Tasks::load(const std::string &data_dir) {
       t.prompt = o.value("prompt", "");
       t.progress = o.value("progress", "");
       t.progress_pinned = o.value("progress_pinned", false);
+      if (!t.progress_pinned) t.progress.clear();
+      t.todo_plan = o.value("todo_plan", "");
+      t.todo_dir = o.value("todo_dir", "");
+      t.todo_ext = o.value("todo_ext", "");
+      t.todo_edit = o.value("todo_edit", true);
+      t.failures = o.value("failures", 0);
       if (o.contains("approved")) t.approved = o.at("approved").get<std::vector<std::string>>();
       if (t.id > 0 && !find(t.id) && !t.prompt.empty() && (t.every >= 60 || (t.every == 0 && t.at >= -1 && t.at < 1440)))
         list.push_back(t);
@@ -81,6 +87,13 @@ void Tasks::save() {
   for (auto &t : list) {
     json o = json::object({{"id", t.id}, {"every", t.every}, {"at", t.at}, {"paused", t.paused},
                            {"next", (long long)t.next}, {"prompt", t.prompt}, {"progress", t.progress}, {"progress_pinned", t.progress_pinned}});
+    if (!t.todo_plan.empty()) {
+      o["todo_plan"] = t.todo_plan;
+      o["todo_dir"] = t.todo_dir;
+      o["todo_ext"] = t.todo_ext;
+      o["todo_edit"] = t.todo_edit;
+    }
+    if (t.failures) o["failures"] = t.failures;
     json ap = json::array();
     for (auto &a : t.approved) ap.push_back(a);
     o["approved"] = ap;
@@ -208,6 +221,7 @@ std::string Tasks::edit(int id, const std::string &spec, time_t now) {
 void Tasks::set_prompt(Task &t, const std::string &prompt) {
   if (prompt == t.prompt) return;
   t.prompt = prompt;
+  t.failures = 0;
   // Approvals were given for the old prompt.
   t.approved.clear();
   int id = t.id;
@@ -306,9 +320,10 @@ std::string Tasks::summary(time_t since) {
       last = "..." + last.substr(k);
     }
     out += "\nLatest at " + last_when + ": " + last;
-    if (!t.progress.empty()) {
-      std::string p = read_progress(t.progress, 240);
-      if (!p.empty()) out += "\nProgress in " + t.progress + ":\n" + trim(p);
+    const std::string &file = t.todo_plan.empty() ? t.progress : t.todo_plan;
+    if (!file.empty()) {
+      std::string p = read_progress(file, 240);
+      if (!p.empty()) out += "\nProgress in " + file + ":\n" + trim(p);
     }
   }
   return out.empty() ? "" : "Task summary since " + from + ":" + out;
@@ -348,6 +363,8 @@ std::string describe(const Task &t) {
                   (once ? (t.paused ? ", done" : ", queued") : t.paused ? ", paused" : ", next " + stamp(t.next)) + "] " +
                   t.prompt;
   if (!t.progress.empty()) s += " (progress file " + t.progress + ")";
+  if (!t.todo_plan.empty())
+    s += " (to-do mode: " + t.todo_plan + " -> " + t.todo_dir + "/*" + t.todo_ext + (t.todo_edit ? "" : ", list locked") + ")";
   if (!t.approved.empty()) s += " (" + std::to_string(t.approved.size()) + " approved action(s))";
   return s;
 }

@@ -15,6 +15,9 @@ struct Task {
   std::string progress;  // file this task keeps updated
   bool progress_pinned = false;
   std::vector<std::string> approved;  // action keys allowed to run unattended
+  std::string todo_plan, todo_dir, todo_ext;  // to-do mode: plan file, output folder and extension
+  bool todo_edit = true;
+  int failures = 0;  // consecutive failed runs
 };
 
 struct Queued {

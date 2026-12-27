@@ -58,11 +58,12 @@ void Llm::warm(const std::string &system, bool tools) {
   cv_.notify_one();
 }
 
-void Llm::generate(const std::string &system, const std::vector<Message> &history, bool tools) {
+void Llm::generate(const std::string &system, const std::vector<Message> &history, bool tools, int budget) {
   std::lock_guard<std::mutex> l(mu_);
   pending_system_ = system;
   pending_history_ = history;
   pending_tools_ = tools;
+  pending_budget_ = budget;
   has_gen_ = true;
   has_warm_ = false;
   cancel_ = false;
@@ -115,9 +116,10 @@ void Llm::run() {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
       bool tools = pending_tools_;
+      int budget = pending_budget_;
       has_gen_ = false;
       l.unlock();
-      do_generate(sys, h, tools);
+      do_generate(sys, h, tools, budget);
     }
   }
 }
@@ -292,30 +294,41 @@ void Llm::checkpoint(Snap &s) {
   s.toks = cached_;
 }
 
-void Llm::do_generate(const std::string &system, const std::vector<Message> &history, bool tools) {
+void Llm::do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget) {
   const llama_vocab *vocab = llama_model_get_vocab(model_);
   int n_ctx = (int)llama_n_ctx(ctx_);
   int limit = std::min(cfg_.think ? cfg_.max_tokens * 2 : cfg_.max_tokens, n_ctx / 2);
   // File writes carry their whole content in the reply, so they get a larger budget.
   int write_limit = tools ? std::max(limit, std::min(2048, n_ctx / 2)) : limit;
+  if (reply_budget > 0) {
+    limit = std::min(reply_budget, n_ctx / 2);
+    write_limit = std::max(write_limit, limit);
+  }
+  truncated_ = false;
   int budget = n_ctx - std::max(limit, std::min(write_limit, n_ctx / 4));
 
   std::vector<const Message *> turns;
   for (auto &m : history)
     if (m.role != Role::Notice && !m.text.empty()) turns.push_back(&m);
+  // The latest request and the actions that follow it stay together.
+  size_t request = turns.size();
+  while (request > 0 && turns[request - 1]->role != Role::User) request--;
+  request = request ? request - 1 : 0;
 
   // Keep the most recent turns that fit in the context window.
   // The window start stays put between turns and then jumps ahead, so the cache stays valid.
   bool same = window_ < turns.size() && turns[window_]->text == window_text_;
   size_t start = same && turns.size() - window_ <= 40 ? window_ : 0;
   if (turns.size() - start > 40) start = turns.size() - 20;
+  start = std::min(start, request);
+  std::vector<Message> shortened;
   std::vector<llama_token> prompt;
   std::string tail_text;
   size_t mark = 0;  // tokens before the newest conversation text
   size_t head_n = 0;  // tokens before the first conversation turn
   bool trimmed = false;
   for (;;) {
-    while (start + 1 < turns.size() && turns[start]->role != Role::User) start++;
+    while (start < request && turns[start]->role != Role::User) start++;
     std::vector<const Message *> window(turns.begin() + start, turns.end());
     auto parts = chat_->render(system, window, tools, cfg_.think);
     prompt = tokenize_prompt(vocab, parts);
@@ -331,8 +344,38 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     tail_text.clear();
     for (auto &p : parts) tail_text += p.text;
     if (tail_text.size() > 64) tail_text.erase(0, tail_text.size() - 64);
-    int target = trimmed && start + 6 < turns.size() ? budget * 3 / 4 : budget;
-    if ((int)prompt.size() <= target || start + 1 >= turns.size()) {
+    int target = trimmed && start + 6 < request ? budget * 3 / 4 : budget;
+    if ((int)prompt.size() > budget && start == request && shortened.empty() && turns.size() > request + 1) {
+      // Shorten earlier action output rather than dropping the request.
+      shortened.reserve(turns.size() - request);
+      for (size_t i = request + 1; i < turns.size(); i++) {
+        Message m = *turns[i];
+        bool latest = i + 1 == turns.size();
+        size_t keep = latest ? 1600 : 400;
+        if (m.role == Role::Tool && m.text.size() > keep) {
+          size_t half = keep / 2;
+          m.text = m.text.substr(0, half) + "\n...\n" + m.text.substr(m.text.size() - half);
+        } else if (m.role == Role::Assistant && m.text.size() > 800) {
+          size_t c = m.text.find("<parameter=content>");
+          size_t e = c == std::string::npos ? c : m.text.find("</parameter>", c);
+          if (e != std::string::npos && e - c > 300) m.text.replace(c + 19, e - c - 19, "\n(content omitted)\n");
+          else if (c == std::string::npos) {
+            size_t th = m.text.find("</think>");
+            if (th != std::string::npos) m.text.erase(0, th + 8);
+          }
+        }
+        shortened.push_back(std::move(m));
+        turns[i] = &shortened.back();
+      }
+      continue;
+    }
+    if ((int)prompt.size() > budget && start == request && !shortened.empty() && turns.size() > request + 3) {
+      // Drop the oldest action and its result, keeping the request.
+      size_t drop = turns[request + 1]->role == Role::Assistant && turns[request + 2]->role == Role::Tool ? 2 : 1;
+      turns.erase(turns.begin() + request + 1, turns.begin() + request + 1 + drop);
+      continue;
+    }
+    if ((int)prompt.size() <= target || start >= request) {
       if (hybrid_ && !window.empty()) {
         // Locate the end of the shared system prompt by rendering a different first turn.
         Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
@@ -473,6 +516,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     if (!decode(&tok, 1, (int)cached_.size())) return fail();
   }
   if (!held.empty()) emit(LlmEvent::Piece, held);
+  truncated_ = !cancel_ && (i >= limit || (int)cached_.size() >= n_ctx - 1);
   if (i > 0 && !cancel_) typical_ = typical_ > 0 ? typical_ * 0.6 + i * 0.4 : i;
   state_ = LlmState::Ready;
   emit(LlmEvent::Done);
