@@ -73,6 +73,14 @@ struct Face {
     adv = std::max(1, (int)(face->glyph->advance.x >> 6));
     return true;
   }
+  void resize(int px) {
+    FT_Set_Pixel_Sizes(face, 0, px);
+    asc = face->size->metrics.ascender >> 6;
+    height = face->size->metrics.height >> 6;
+    FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
+    adv = std::max(1, (int)(face->glyph->advance.x >> 6));
+    cache.clear();
+  }
   bool has(uint32_t cp) { return FT_Get_Char_Index(face, cp) != 0; }
   const Glyph &get(uint32_t cp) {
     auto it = cache.find(cp);
@@ -606,9 +614,97 @@ struct App {
     return std::max(target - lh * 0.5f * (1.0f - p), std::min(scroll, target));
   }
 
+  // ---------- Maximize / restore ----------
+
+  Atom wm_state = 0, max_h = 0, max_v = 0;
+  bool maximized = false, wm_max = false;
+  int saved_x = 0, saved_y = 0, saved_w = 0, saved_h = 0;
+  int max_bx = 0, max_by = 0, max_bw = 0, max_bh = 0;
+  float ui = 1;
+  int big_px = 26, small_px = 16;
+
+  int u(int px) const { return (int)std::lround(px * ui); }
+
+  std::vector<Atom> atoms(Window w, Atom prop) {
+    std::vector<Atom> out;
+    Atom type;
+    int fmt;
+    unsigned long n, rest;
+    unsigned char *data = nullptr;
+    if (XGetWindowProperty(dpy, w, prop, 0, 1024, False, XA_ATOM, &type, &fmt, &n, &rest, &data) == Success && data) {
+      if (fmt == 32) out.assign((Atom *)data, (Atom *)data + n);
+      XFree(data);
+    }
+    return out;
+  }
+
+  void read_maximized() {
+    if (!wm_max) return;
+    auto st = atoms(win, wm_state);
+    maximized = std::count(st.begin(), st.end(), max_h) && std::count(st.begin(), st.end(), max_v);
+  }
+
+  void toggle_maximize() {
+    Window root = DefaultRootWindow(dpy);
+    if (wm_max) {
+      read_maximized();
+      XEvent e{};
+      e.xclient.type = ClientMessage;
+      e.xclient.window = win;
+      e.xclient.message_type = wm_state;
+      e.xclient.format = 32;
+      e.xclient.data.l[0] = maximized ? 0 : 1;
+      e.xclient.data.l[1] = max_h;
+      e.xclient.data.l[2] = max_v;
+      e.xclient.data.l[3] = 1;
+      XSendEvent(dpy, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+      XFlush(dpy);
+      return;
+    }
+    if (maximized) {
+      XMoveResizeWindow(dpy, win, saved_x, saved_y, saved_w, saved_h);
+    } else {
+      Window child;
+      XTranslateCoordinates(dpy, win, root, 0, 0, &saved_x, &saved_y, &child);
+      saved_w = W;
+      saved_h = H;
+      int scr = DefaultScreen(dpy);
+      XMoveResizeWindow(dpy, win, 0, 0, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr));
+    }
+    maximized = !maximized;
+  }
+
+  bool on_max_button(int x, int y) const { return x >= max_bx && x < max_bx + max_bw && y >= max_by && y < max_by + max_bh; }
+
   void resize(int w, int h) {
+    // Remember the text at the bottom of the view so a scrolled-back position survives.
+    int anchor = -1;
+    uint32_t anchor_end = 0;
+    float anchor_off = 0;
+    if (!follow && !lines.empty()) {
+      if (dirty) relayout();
+      for (int i = std::min((int)lines.size() - 1, (int)(scroll / lh)); i >= 0; i--)
+        if (lines[i].msg >= 0 && !lines[i].ends.empty()) {
+          anchor = lines[i].msg;
+          anchor_end = lines[i].ends.back();
+          anchor_off = scroll / lh - i;
+          break;
+        }
+    }
+    bool first = !img;
     W = std::max(w, 320);
     H = std::max(h, 240);
+    ui = std::clamp(std::min(W / 1100.0f, H / 800.0f), 1.0f, 3.0f);
+    int bp = u(26), sp = u(16);
+    if (bp != big_px || sp != small_px) {
+      big_px = bp;
+      small_px = sp;
+      big.resize(bp);
+      small.resize(sp);
+      glow_cache.clear();
+      rain_glyphs.clear();
+      drops.clear();
+    }
     if (img) XDestroyImage(img);
     int scr = DefaultScreen(dpy);
     char *data = (char *)std::calloc((size_t)W * H, 4);
@@ -617,7 +713,7 @@ struct App {
     cv.h = H;
     cv.px = (uint32_t *)data;
 
-    view_h = H - 92;
+    view_h = H - u(92);
     int new_cols = std::clamp((int)(W * 0.80f) / big.adv, 20, 56);
     if (new_cols != cols) {
       cols = new_cols;
@@ -669,6 +765,20 @@ struct App {
     drops.resize(ncols);
     for (auto &d : drops)
       if (d.len == 0) reset_drop(d, true);
+
+    if (first) return;
+    relayout();
+    scroll_v = 0;
+    if (follow) {
+      scroll = bottom_target();
+    } else if (anchor >= 0) {
+      for (size_t i = 0; i < lines.size() && lines[i].msg <= anchor; i++)
+        if (lines[i].msg == anchor && !lines[i].ends.empty()) {
+          scroll = (i + anchor_off) * lh;
+          if (lines[i].ends.back() >= anchor_end) break;
+        }
+      scroll_by(0);
+    }
   }
 
   // Screen span and fixed-point mapping of the plane at scale s.
@@ -1123,9 +1233,30 @@ struct App {
       status = "[" + std::to_string(tasks.queue.size()) + " task action(s) to review: /task review]   " + status;
     if (confirming) status = "waiting for your confirmation";
     if (!follow) status += "   [scrolled back - Ctrl+End to return]";
-    cv.text(small, status, 18, view_h + 22, kDim, W - 18);
+    const char *label = maximized ? "Restore (F11)" : "Maximize (F11)";
+    int icon = small.height - u(4);
+    max_bh = u(26);
+    max_bw = icon + u(8) + 14 * small.adv + u(16);
+    max_bx = W - u(14) - max_bw;
+    max_by = view_h + u(3);
+    cv.text(small, status, u(18), view_h + u(22), kDim, max_bx - u(10));
+    cv.rect(max_bx, max_by, max_bw, max_bh, kDim);
+    cv.rect(max_bx + 1, max_by + 1, max_bw - 2, max_bh - 2, 0x020A04);
+    int ix = max_bx + u(8), iy = max_by + (max_bh - icon) / 2;
+    auto box = [&](int x, int y, int n) {
+      cv.rect(x, y, n, n, kGreen);
+      cv.rect(x + 1, y + 2, n - 2, n - 3, 0x020A04);
+    };
+    if (maximized) {
+      int o = std::max(3, icon / 4);
+      box(ix + o, iy, icon - o);
+      box(ix, iy + o, icon - o);
+    } else {
+      box(ix, iy, icon);
+    }
+    cv.text(small, label, ix + icon + u(8), max_by + (max_bh - small.height) / 2 + small.asc, kGreen);
 
-    int bx = 14, by = view_h + 32, bw = W - 28, bh = 46;
+    int bx = u(14), by = view_h + u(32), bw = W - 2 * bx, bh = u(46);
     cv.rect(bx, by, bw, bh, kGreen);
     cv.rect(bx + 1, by + 1, bw - 2, bh - 2, 0x020A04);
     int base = by + (bh - small.height) / 2 + small.asc;
@@ -1150,7 +1281,7 @@ struct App {
   }
 
   void draw_confirm() {
-    int pw = std::min(W - 40, 860);
+    int pw = std::min(W - 40, u(860));
     int pcols = std::max(20, (pw - 40) / small.adv);
     std::string body = pending.summary;
     if (review_task) body += "\n\nAlways lets this task repeat exactly this action without asking.";
@@ -1159,12 +1290,12 @@ struct App {
     wrap(tmp, 0, pcols, false, ls);
     ls.pop_back();
     int row = small.height + 4;
-    int fit = std::max(1, (H - 20 - 140) / row);
+    int fit = std::max(1, (view_h - 20 - u(140)) / row);
     int shown_rows = std::min((int)ls.size(), fit);
     panel_max = (int)ls.size() - shown_rows;
     panel_off = std::clamp(panel_off, 0, panel_max);
-    int ph = 70 + shown_rows * row + 70;
-    int px = (W - pw) / 2, py = std::max(10, (H - ph) / 2);
+    int ph = u(70) + shown_rows * row + u(70);
+    int px = (W - pw) / 2, py = std::max(10, (view_h - ph) / 2);
     cv.rect(px, py, pw, ph, kGreen);
     cv.rect(px + 2, py + 2, pw - 4, ph - 4, 0x031208);
     cv.text(small, review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
@@ -1172,16 +1303,16 @@ struct App {
                    : panel_max            ? "Allow this action? (scroll to read all)"
                                           : "Allow this action on your PC?",
             px + 20,
-            py + 20 + small.asc, kNotice, px + pw - 20);
-    int y = py + 56 + small.asc;
+            py + u(20) + small.asc, kNotice, px + pw - 20);
+    int y = py + u(56) + small.asc;
     for (int i = panel_off; i < panel_off + shown_rows; i++) {
       auto &l = ls[i];
       for (size_t k = 0; k < l.cps.size(); k++) cv.glyph(small, l.cps[k], px + 20 + (int)k * small.adv, y, kGreen);
       y += row;
     }
-    btn_h = 34;
+    btn_h = u(34);
     btn_w = std::min(16 * small.adv, (pw - 40 - 32) / (review_task ? 3 : 2));
-    btn_y = py + ph - btn_h - 16;
+    btn_y = py + ph - btn_h - u(16);
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
@@ -1408,7 +1539,7 @@ struct App {
           "/task review       approve or decline queued task actions\n"
           "/clear             erase conversation history\n"
           "/quit              exit\n"
-          "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply.");
+          "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply. F11 maximizes or restores.");
     } else if (cmd == "/memory") {
       if (lower(arg) == "clear") {
         store.memory.clear();
@@ -1600,6 +1731,10 @@ struct App {
       n = XLookupString(&e, buf, sizeof buf, &ks, nullptr);
     }
     bool ctrl = e.state & ControlMask;
+    if (ks == XK_F11) {
+      toggle_maximize();
+      return;
+    }
     if (confirming) {
       switch (ks) {
         case XK_y:
@@ -1715,7 +1850,12 @@ struct App {
     sh.min_width = 480;
     sh.min_height = 360;
     XSetWMNormalHints(dpy, win, &sh);
-    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask);
+    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask | PropertyChangeMask);
+    wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+    max_h = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    max_v = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    auto supported = atoms(DefaultRootWindow(dpy), XInternAtom(dpy, "_NET_SUPPORTED", False));
+    wm_max = std::count(supported.begin(), supported.end(), max_h) && std::count(supported.begin(), supported.end(), max_v);
     wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     clipboard = XInternAtom(dpy, "CLIPBOARD", False);
     utf8 = XInternAtom(dpy, "UTF8_STRING", False);
@@ -1753,6 +1893,10 @@ struct App {
         switch (e.type) {
           case KeyPress: key(e.xkey); break;
           case ButtonPress:
+            if (e.xbutton.button == Button1 && on_max_button(e.xbutton.x, e.xbutton.y)) {
+              toggle_maximize();
+              break;
+            }
             if (confirming) {
               int bx = e.xbutton.x, by = e.xbutton.y;
               if (e.xbutton.button == Button4) panel_off--;
@@ -1770,6 +1914,9 @@ struct App {
             }
             if (e.xbutton.button == Button4) scroll_by(-lh * 3.0f);
             if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);
+            break;
+          case PropertyNotify:
+            if (e.xproperty.atom == wm_state) read_maximized();
             break;
           case ConfigureNotify:
             if (e.xconfigure.width != W || e.xconfigure.height != H) resize(e.xconfigure.width, e.xconfigure.height);

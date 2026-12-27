@@ -84,6 +84,7 @@ if [ "$MODE" = uninstall ]; then
 fi
 
 LLAMA_TAG=${LLAMA_TAG:-v1.2.0}
+CUSTOM_MODEL=${MODEL_URL:+1}
 MODEL_URL=${MODEL_URL:-https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf}
 
 have() {
@@ -165,8 +166,16 @@ MODEL_FILE=$MODEL_DIR/$MODEL_NAME
 
 if [ "${SKIP_MODEL:-0}" != 1 ]; then
   [ -n "$MODEL_NAME" ] || die "Cannot determine a file name from MODEL_URL=$MODEL_URL"
+  installed=
+  if [ -z "$CUSTOM_MODEL" ]; then
+    for f in "$MODEL_DIR"/*.gguf "$MODEL_DIR"/*.GGUF; do
+      if [ -f "$f" ]; then installed=$f; break; fi
+    done
+  fi
   if [ -f "$MODEL_FILE" ]; then
     echo "Using existing model $MODEL_FILE"
+  elif [ -n "$installed" ]; then
+    echo "Using existing model $installed"
   else
     echo "Downloading $MODEL_URL..."
     curl -fL --retry 3 -C - -o "$MODEL_FILE.part" "$MODEL_URL"

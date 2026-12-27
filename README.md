@@ -21,6 +21,15 @@ Start it from the menu or with:
 ~/.local/bin/matrixchat
 ```
 
+To update an existing install, close the app and run this from the `DANnshit` folder:
+
+```sh
+git pull
+./setup.sh
+```
+
+Updating replaces only the app. Your settings, history, memory, recurring tasks and models stay in place.
+
 To remove it:
 
 ```sh
@@ -30,7 +39,7 @@ To remove it:
 
 ## Using it
 
-Type in the box and press Enter. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits.
+Type in the box and press Enter. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to maximize or restore the window.
 
 | Command | What it does |
 | --- | --- |
