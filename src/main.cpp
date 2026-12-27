@@ -3059,9 +3059,9 @@ struct App {
   // ---------- Drawers ----------
 
   struct Btn {
-    enum Kind { Run, Stay, Fill, Sure, Tab, Head } kind = Run;
+    enum Kind { Run, Stay, Fill, Sure, Tab, Head, Group } kind = Run;
     std::string label, cmd;
-    bool on = false;
+    bool on = false, sub = false;
     int x = 0, y = 0, w = 0, h = 0;
     bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
   };
@@ -3075,7 +3075,7 @@ struct App {
   std::vector<std::string> drawer_models;
   std::vector<VisionModel> drawer_vision;
 
-  int bar_h() const { return u(40); }
+  int bar_h() const { return u(26); }
 
   static int glyphs(const std::string &s) {
     int n = 0;
@@ -3099,6 +3099,7 @@ struct App {
       return;
     }
     drawer = i;
+    group.clear();
     drawer_open = 0;
     if (i == 2) {
       drawer_models = known_models();
@@ -3111,93 +3112,105 @@ struct App {
     armed.clear();
   }
 
+  std::string group;  // the expanded section of the open drawer
+
   void drawer_items(std::vector<Btn> &v) {
+    bool nested = false;
     auto add = [&](Btn::Kind k, const std::string &label, const std::string &cmd, bool on = false) {
       Btn b;
       b.kind = k, b.label = label, b.cmd = cmd, b.on = on;
+      if (k == Btn::Group || k == Btn::Head) nested = k == Btn::Group && on;
+      else b.sub = nested;
       v.push_back(b);
     };
     auto head = [&](const std::string &t) { add(Btn::Head, t, ""); };
     auto run = [&](const std::string &l, const std::string &c, bool on = false) { add(Btn::Run, l, c, on); };
     auto stay = [&](const std::string &l, const std::string &c, bool on = false) { add(Btn::Stay, l, c, on); };
     auto fill = [&](const std::string &l, const std::string &c) { add(Btn::Fill, l, c); };
-    auto sure = [&](const std::string &l, const std::string &c) { add(Btn::Sure, armed == c ? "Click again" : l, c, armed == c); };
-    auto toggle = [&](const std::string &l, bool on, const std::string &c) {
-      stay(l + (on ? ": on" : ": off"), c + (on ? " off" : " on"), on);
+    auto sure = [&](const std::string &l, const std::string &c) { add(Btn::Sure, armed == c ? "Click again to confirm" : l, c, armed == c); };
+    auto toggle = [&](const std::string &l, bool on, const std::string &c) { stay(l, c + (on ? " off" : " on"), on); };
+    auto more = [&](const std::string &l, const std::string &id = "") {
+      std::string k = id.empty() ? l : id;
+      bool open = group == k;
+      add(Btn::Group, l, k, open);
+      return open;
     };
     auto num = [](size_t i) { return std::to_string(i + 1); };
     switch (drawer) {
       case 0:
-        head("Chats");
         for (size_t i = 0; i < store.chats.size(); i++) {
           const ChatInfo &c = store.chats[i];
-          run(num(i) + ". " + (c.title.empty() ? "(untitled)" : shorten(c.title, 32)), "/chat id:" + std::to_string(c.id),
-              c.id == store.chat);
+          run(c.title.empty() ? "(untitled)" : c.title, "/chat id:" + std::to_string(c.id), c.id == store.chat);
         }
-        head("This chat");
+        head("");
         run("New chat", "/chat new");
         sure("Clear chat", "/clear");
         sure("Delete chat", "/chat delete id:" + std::to_string(store.chat));
         break;
       case 1:
-        head("Conversation");
         run("Retry", "/retry");
         run("Copy last reply", "/copy");
         fill("Save last reply", "/save ");
         run("Queue", "/queue");
         if (!waiting.empty()) run("Clear queue", "/queue clear");
-        run("Help", "/help");
-        head("Memory");
-        run("Show memory", "/memory");
-        fill("Remember a fact", "/remember ");
-        if (!store.memory.empty()) {
-          fill("Forget one", "/forget ");
-          sure("Clear memory", "/memory clear");
+        if (more("Memory")) {
+          run("Show memory", "/memory");
+          fill("Remember a fact", "/remember ");
+          if (!store.memory.empty()) {
+            fill("Forget one", "/forget ");
+            sure("Clear memory", "/memory clear");
+          }
         }
-        head("Screen");
-        fill("Click something", "/click ");
-        fill("Right-click", "/rightclick ");
-        fill("Double-click", "/doubleclick ");
+        if (more("Screen")) {
+          fill("Click something", "/click ");
+          fill("Right-click", "/rightclick ");
+          fill("Double-click", "/doubleclick ");
+        }
+        nested = false;
+        run("Help", "/help");
         break;
       case 2: {
-        head("Chat model");
         for (size_t i = 0; i < drawer_models.size(); i++)
-          run(shorten(base_name(drawer_models[i]), 36), "/model " + drawer_models[i], drawer_models[i] == model_path);
+          run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         run("Upgrade chat model", "/upgrade chat");
-        head("Get a model");
-        for (size_t i = 0; i < kCatalog.size(); i++) {
-          std::string f = url_model_name(kCatalog[i].url);
-          bool have = false;
-          for (auto &m : drawer_models) have |= base_name(m) == f;
-          if (!have) run(std::string(kCatalog[i].name) + " " + kCatalog[i].size, "/download " + num(i));
+        if (more("Get a model")) {
+          for (size_t i = 0; i < kCatalog.size(); i++) {
+            std::string f = url_model_name(kCatalog[i].url);
+            bool have = false;
+            for (auto &m : drawer_models) have |= base_name(m) == f;
+            if (!have) run(std::string(kCatalog[i].name) + " " + kCatalog[i].size, "/download " + num(i));
+          }
+          fill("Hugging Face repo", "/hf ");
+          fill("Download from link", "/download https://");
+          run("Choose a file", "/model choose");
         }
-        fill("Hugging Face repo", "/hf ");
-        fill("Download from link", "/download https://");
-        run("Choose a file", "/model choose");
+        if (more("Prompt format"))
+          for (auto &f : kFormats) stay(f, "/template " + f, store.cfg.format == f);
+        nested = false;
         if (!model_path.empty()) run("Delete this model", "/model delete");
-        head("Prompt format");
-        for (auto &f : kFormats) stay(f, "/template " + f, store.cfg.format == f);
-        head("Vision model");
+        head("Vision");
         for (auto &m : drawer_vision)
-          run(shorten(base_name(m.path), 36), "/vision " + m.path + " " + m.mmproj, m.path == vision.model);
+          run(base_name(m.path), "/vision " + m.path + " " + m.mmproj, m.path == vision.model);
         bool lfm = false;
         for (auto &m : drawer_vision) lfm |= base_name(m.path) == url_model_name(kVisionModelUrl);
         if (!lfm) run("Download LFM3-VL-2B", "/vision download");
         run("Upgrade vision model", "/upgrade vision");
-        run("Vision types", "/vision types");
-        if (!vision.model.empty()) run("Unload vision", "/vision off");
+        if (more("Vision options")) {
+          run("Vision types", "/vision types");
+          if (!vision.model.empty()) run("Unload vision", "/vision off");
+        }
         break;
       }
       case 3:
-        head("Tasks");
         fill("Every interval", "/task every 1h ");
         fill("Daily", "/task at 09:00 ");
         fill("Run once", "/task now ");
         run("Summary", "/task summary");
         if (!tasks.queue.empty()) run("Review " + std::to_string(tasks.queue.size()) + " action(s)", "/task review");
+        if (!tasks.list.empty()) head("Scheduled");
         for (auto &t : tasks.list) {
           std::string n = std::to_string(t.id);
-          head(n + ". " + shorten(t.prompt, 70) + (t.paused ? " (paused)" : ""));
+          if (!more(n + ". " + shorten(t.prompt, 18) + (t.paused ? " (off)" : ""), "task" + n)) continue;
           run("Run now", "/task run " + n);
           run("Results", "/task results " + n);
           stay(t.paused ? "Resume" : "Pause", (t.paused ? "/task resume " : "/task pause ") + n);
@@ -3208,127 +3221,149 @@ struct App {
         }
         break;
       case 4:
-        head("DAN");
-        fill("Personality", "/personality " + store.personality);
-        sure("Reset personality", "/personality reset");
-        fill("DAN profile", "/profile " + store.profile);
-        sure("Reset DAN profile", "/profile reset");
-        fill("Your profile", "/profile user " + store.user_profile);
-        head("PC actions");
         toggle("PC actions", store.cfg.tools, "/tools");
-        toggle("Create folders freely", perms.create_dirs, "/permissions mkdir");
-        fill("Grant a folder", "/permissions grant ");
-        for (size_t i = 0; i < perms.dirs.size(); i++)
-          stay("Revoke " + shorten(base_name(perms.dirs[i]), 20), "/permissions revoke " + perms.dirs[i]);
-        run("Permission log", "/permissions log");
-        run("Backups", "/backups");
-        head("Remote access");
-        stay("Off", "/remote off", !remote.on());
-        run("This computer", "/remote local", remote.on() && remote.mode == "local");
-        run("Tailscale", "/remote tailscale", remote.on() && remote.mode == "tailscale");
-        fill("Set key", "/remote key ");
-        sure("New key", "/remote newkey");
-        run("Sign-in history", "/remote history");
-        head("App");
-        run("Update DAN", "/update");
-        sure("Roll back update", "/update rollback");
-        run("Quit", "/quit");
+        fill("Personality", "/personality " + store.personality);
+        fill("DAN profile", "/profile " + store.profile);
+        fill("Your profile", "/profile user " + store.user_profile);
+        if (more("Permissions")) {
+          toggle("Create folders freely", perms.create_dirs, "/permissions mkdir");
+          fill("Grant a folder", "/permissions grant ");
+          for (auto &d : perms.dirs) stay("Revoke " + base_name(d), "/permissions revoke " + d);
+          run("Permission log", "/permissions log");
+          run("Backups", "/backups");
+        }
+        if (more("Remote access")) {
+          stay("Off", "/remote off", !remote.on());
+          run("This computer", "/remote local", remote.on() && remote.mode == "local");
+          run("Tailscale", "/remote tailscale", remote.on() && remote.mode == "tailscale");
+          fill("Set key", "/remote key ");
+          sure("New key", "/remote newkey");
+          run("Sign-in history", "/remote history");
+        }
+        if (more("App")) {
+          run("Update DAN", "/update");
+          sure("Roll back update", "/update rollback");
+          sure("Reset personality", "/personality reset");
+          sure("Reset DAN profile", "/profile reset");
+          run("Quit", "/quit");
+        }
         break;
     }
   }
 
+  // A folder hanging from the top edge: side and bottom borders with rounded bottom corners.
+  void folder(int x, int w, int h, int r, uint32_t edge, uint32_t fill) {
+    cv.round_rect(x, -r - 2, w, h + r + 2, r, edge);
+    cv.round_rect(x + 1, -r - 2, w - 2, h + r + 1, r - 1, fill);
+  }
+
   void draw_btn(const Btn &b) {
+    int base = b.y + (b.h - small.height) / 2 + small.asc;
     if (b.kind == Btn::Head) {
-      cv.text(small, b.label, b.x, b.y + (b.h - small.height) / 2 + small.asc, kNotice, b.x + b.w);
+      if (b.label.empty()) cv.rect(b.x + u(8), b.y + b.h / 2, b.w - u(16), 1, 0x0E3A1A);
+      else cv.text(small, b.label, b.x + u(8), base, kDim, b.x + b.w);
       return;
     }
     bool hot = b.hit(hover_x, hover_y);
-    int r = u(7);
-    uint32_t bg = b.on ? kGreen : hot ? 0x0A2A14 : 0x020A04;
-    cv.round_rect(b.x, b.y, b.w, b.h, r, b.on || hot ? kGreen : kDim);
-    cv.round_rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, r - 1, bg);
-    int tw = glyphs(b.label) * small.adv;
-    cv.text(small, b.label, b.x + std::max(u(6), (b.w - tw) / 2), b.y + (b.h - small.height) / 2 + small.asc,
-            b.on ? 0 : kGreen, b.x + b.w - u(4));
+    if (hot) cv.round_rect(b.x, b.y, b.w, b.h, u(5), 0x0C2E16);
+    uint32_t c = (b.on && b.kind != Btn::Group) || hot ? kGreen : 0x28C850;
+    int in = b.sub ? u(10) : 0;
+    if (b.kind == Btn::Group) cv.text(small, b.on ? "-" : "+", b.x + u(4), base, c);
+    else if (b.on) cv.round_rect(b.x + in + u(6), b.y + b.h / 2 - u(3), u(6), u(6), u(3), kGreen);
+    cv.text(small, b.label, b.x + in + u(18), base, c, b.x + b.w - u(4));
   }
+
+  int drawer_x = 0, drawer_w = 0;
 
   void draw_drawers() {
     btns.clear();
-    int bh = u(28), gap = u(8), pad = u(14);
-    auto width = [&](const std::string &l) { return glyphs(l) * small.adv + u(20); };
-
-    // The open drawer slides down from under the bar.
-    drawer_bottom = bar_h();
-    if (drawer >= 0) {
-      std::vector<Btn> items;
-      drawer_items(items);
-      int top = bar_h() + u(6), x = pad, y = 0, maxw = W - 2 * pad;
-      for (size_t i = 0; i < items.size(); i++) {
-        Btn &b = items[i];
-        if (b.kind == Btn::Head) {
-          if (i) y += bh + gap + u(4);
-          b.x = pad, b.y = y, b.w = maxw, b.h = small.height + u(4);
-          y += b.h + u(4);
-          x = pad;
-          continue;
-        }
-        b.w = std::min(maxw, width(b.label));
-        b.h = bh;
-        if (x > pad && x + b.w > W - pad) x = pad, y += bh + gap;
-        b.x = x, b.y = y;
-        x += b.w + gap;
-      }
-      int content = y + bh;
-      int room = std::max(bh * 2, (int)(view_h * 0.62f) - top);
-      int shown = std::min(content, room);
-      drawer_max = content - shown;
-      drawer_scroll = std::clamp(drawer_scroll, 0, drawer_max);
-      float e = 1 - (1 - drawer_open) * (1 - drawer_open);
-      int full = shown + u(20);
-      int slide = (int)((1 - e) * full);
-      drawer_bottom = bar_h() + full - slide;
-      cv.rect(0, bar_h(), W, full - slide, 0x010703);
-      cv.rect(0, drawer_bottom - 1, W, 1, kDim);
-      for (Btn &b : items) {
-        b.y += top - drawer_scroll - slide;
-        if (b.y < bar_h() || b.y + b.h > drawer_bottom - u(4)) continue;
-        draw_btn(b);
-        if (b.kind != Btn::Head) btns.push_back(b);
-      }
-      if (drawer_max > 0) {
-        int track = full - slide - u(12);
-        if (track > 0) {
-          int th = std::max(u(16), track * shown / content);
-          cv.rect(W - u(6), bar_h() + u(6) + (track - th) * drawer_scroll / drawer_max, u(3), th, kDim);
-        }
-      }
-    }
-
-    cv.rect(0, 0, W, bar_h(), 0);
-    cv.rect(0, bar_h() - 1, W, 1, 0x0E4A20);
-    int x = pad, y = (bar_h() - bh) / 2;
+    int th = u(26), r = u(8), x = u(12);
     bool tight = W < 70 * small.adv;
+    int gap = u(tight ? 3 : 6);
+    std::vector<Btn> tabs, items;
+    int row = small.height + u(5), cols = 16, w = 0;
+    if (drawer >= 0) {
+      drawer_items(items);
+      for (auto &b : items) cols = std::max(cols, glyphs(b.label) + (b.sub ? 1 : 0));
+      cols = std::min(cols, 26);
+      w = std::min(W - u(8), cols * small.adv + u(34));
+    }
     for (int i = 0; i < (int)(sizeof kTabs / sizeof *kTabs); i++) {
       Btn b;
       b.kind = Btn::Tab, b.label = kTabs[i], b.cmd = std::to_string(i), b.on = drawer == i;
-      b.x = x, b.y = y, b.h = bh, b.w = width(b.label) - (tight ? u(8) : 0);
-      draw_btn(b);
-      btns.push_back(b);
-      x += b.w + (tight ? u(4) : gap);
+      b.x = x, b.y = 0, b.h = th, b.w = glyphs(b.label) * small.adv + u(tight ? 12 : 18);
+      tabs.push_back(b);
+      x += (b.on ? w : b.w) + gap;
     }
+    // On a narrow window the open drawer covers the tabs after it.
+    if (drawer >= 0 && x > W - u(8)) {
+      int dx = std::max(u(4), std::min(tabs[drawer].x, W - w - u(4)));
+      x = tabs[drawer].x + tabs[drawer].w + gap;
+      for (int i = drawer + 1; i < (int)tabs.size(); i++) tabs[i].x = x, x += tabs[i].w + gap;
+      tabs[drawer].x = dx;
+    }
+
+    drawer_bottom = th;
+    drawer_w = 0;
+    if (drawer >= 0) {
+      int dx = tabs[drawer].x, y = 0;
+      for (size_t i = 0; i < items.size(); i++) {
+        Btn &b = items[i];
+        bool sep = b.kind == Btn::Head && b.label.empty();
+        if (b.kind == Btn::Head && i && !sep) y += u(6);
+        b.x = dx + u(6), b.y = y, b.w = w - u(12), b.h = sep ? u(9) : row;
+        b.label = shorten(b.label, cols + (b.kind == Btn::Head ? 1 : 0) - (b.sub ? 1 : 0));
+        y += b.h;
+      }
+      int top = th + u(2);
+      int room = std::max(row * 3, std::min(view_h - top - u(20), row * 16));
+      int shown = std::min(y, room);
+      drawer_max = y - shown;
+      drawer_scroll = std::clamp(drawer_scroll, 0, drawer_max);
+      float e = 1 - (1 - drawer_open) * (1 - drawer_open);
+      int h = th + (int)((top + shown + u(8) - th) * e);
+      drawer_x = dx, drawer_w = w, drawer_bottom = h;
+      folder(dx, w, h, u(12), kDim, 0x010603);
+      for (Btn &b : items) {
+        b.y += top - drawer_scroll;
+        if (b.y < top || b.y + b.h > h - u(4)) continue;
+        draw_btn(b);
+        if (b.kind != Btn::Head) btns.push_back(b);
+      }
+      if (drawer_max > 0 && h > top + u(20)) {
+        int track = h - top - u(10);
+        int len = std::max(u(12), track * shown / y);
+        cv.rect(dx + w - u(4), top + (track - len) * drawer_scroll / drawer_max, u(2), len, kDim);
+      }
+    }
+    int base = (th - small.height) / 2 + small.asc;
+    for (Btn &b : tabs) {
+      bool hot = b.hit(hover_x, hover_y);
+      if (b.on) {
+        b.w = w;
+        cv.text(small, b.label, b.x + u(14), base, kGreen);
+      } else {
+        if (drawer >= 0 && b.x < drawer_x + drawer_w && b.x + b.w > drawer_x) continue;
+        folder(b.x, b.w, th, r, hot ? kGreen : 0x145E2A, 0x010603);
+        cv.text(small, b.label, b.x + (b.w - glyphs(b.label) * small.adv) / 2, base, hot ? kGreen : 0x28C850);
+      }
+      btns.push_back(b);
+    }
+
     Btn nb;
     nb.label = tight ? "+" : "+ New", nb.cmd = "/chat new";
-    nb.w = width(nb.label), nb.h = bh, nb.y = y, nb.x = W - pad - nb.w;
-    if (nb.x > x) {
-      draw_btn(nb);
+    nb.w = glyphs(nb.label) * small.adv + u(16), nb.h = th, nb.y = 0, nb.x = W - u(12) - nb.w;
+    if (nb.x > x && (drawer < 0 || nb.x > drawer_x + drawer_w)) {
+      bool hot = nb.hit(hover_x, hover_y);
+      folder(nb.x, nb.w, th, r, hot ? kGreen : 0x145E2A, 0x010603);
+      cv.text(small, nb.label, nb.x + u(8), base, hot ? kGreen : 0x28C850);
       btns.push_back(nb);
       std::string t = store.current_title();
-      int space = (nb.x - gap - x - gap) / small.adv;
+      int space = (nb.x - x - u(20)) / small.adv;
       if (space >= 6) {
         bool none = t.empty();
         t = shorten(none ? "Untitled chat" : t, std::min(space, 40));
-        cv.text(small, t, nb.x - gap - glyphs(t) * small.adv, y + (bh - small.height) / 2 + small.asc,
-                none ? kDim : kUser);
+        cv.text(small, t, nb.x - u(10) - glyphs(t) * small.adv, base, none ? kDim : kUser);
       }
     }
   }
@@ -3344,7 +3379,8 @@ struct App {
 
   // Handles a click on the bar or an open drawer. Returns whether it was used.
   bool drawer_click(int x, int y, unsigned button) {
-    if (y >= drawer_bottom) {
+    bool inside = drawer >= 0 && x >= drawer_x && x < drawer_x + drawer_w && y < drawer_bottom;
+    if (!inside && y >= bar_h()) {
       if (drawer >= 0 && button == Button1) {
         close_drawer();
         return y < view_h;
@@ -3352,15 +3388,22 @@ struct App {
       return false;
     }
     if (button == Button4 || button == Button5) {
-      drawer_scroll = std::clamp(drawer_scroll + (button == Button4 ? -u(36) : u(36)), 0, drawer_max);
+      if (!inside) return false;
+      int step = (small.height + u(5)) * 2;
+      drawer_scroll = std::clamp(drawer_scroll + (button == Button4 ? -step : step), 0, drawer_max);
       return true;
     }
-    if (button != Button1) return true;
+    if (button != Button1) return inside;
     for (const Btn &b : btns) {
       if (!b.hit(x, y)) continue;
       Btn c = b;
       if (c.kind == Btn::Tab) {
         open_drawer(std::atoi(c.cmd.c_str()));
+        return true;
+      }
+      if (c.kind == Btn::Group) {
+        group = group == c.cmd ? "" : c.cmd;
+        armed.clear();
         return true;
       }
       if (c.kind == Btn::Sure && armed != c.cmd) {
@@ -3378,6 +3421,7 @@ struct App {
       return true;
     }
     armed.clear();
+    if (!inside) close_drawer();
     return true;
   }
 

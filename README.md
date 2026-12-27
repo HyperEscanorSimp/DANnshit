@@ -45,7 +45,7 @@ To remove it:
 
 ## Using it
 
-The bar at the top of the window has drawers for **Chats**, **Actions**, **Models**, **Tasks** and **Settings**. Click one to open buttons for common actions and settings. Buttons that need more detail fill in the input box for you to finish. Destructive buttons need a second click. Esc or a click outside closes a drawer. Slash commands still work.
+Small drawers hang from the top edge of the window for **Chats**, **Actions**, **Models**, **Tasks** and **Settings**. Click one to open buttons for common actions and settings. Buttons that need more detail fill in the input box for you to finish. Destructive buttons need a second click. Esc or a click outside closes a drawer. Slash commands still work.
 
 You can keep several chats. Click **+ New** at the top right to start one. A chat's title is its first message. `/clear` clears only the current chat and removes its title until your next message. If a reply is running, switching chats waits until it finishes.
 
