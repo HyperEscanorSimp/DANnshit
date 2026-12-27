@@ -3513,7 +3513,7 @@ struct App {
     int x = 0, y = 0, w = 0, h = 0;
     bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
   };
-  static constexpr const char *kTabs[] = {"Chats", "Actions", "Models", "Tasks", "Settings"};
+  static constexpr const char *kTabs[] = {"Chats", "Actions", "Models", "Tasks", "Peers", "Settings"};
   int drawer = -1;
   float drawer_open = 0;  // 0..1 while sliding
   int drawer_scroll = 0, drawer_max = 0, drawer_bottom = 0;
@@ -3669,6 +3669,39 @@ struct App {
         }
         break;
       case 4:
+        if (!peers.has_code()) {
+          run("Generate access code", "/peer newcode");
+          fill("Enter access code", "/peer code ");
+          break;
+        }
+        stay("Off", "/peer off", !peers.on());
+        run("Tailscale", "/peer tailscale", peers.on() && peers.mode == "tailscale");
+        run("Wired", "/peer wired", peers.on() && peers.mode != "tailscale" && peers.mode != "local");
+        if (peers.on()) {
+          head("Peers");
+          if (peers.list.empty()) head("None found yet");
+          for (const Peer &p : peers.list) {
+            std::string who = peers.find(p.name) == &p ? p.name : p.addr + ":" + std::to_string(p.port);
+            add(Btn::Fill, "Ask " + p.name + (p.up ? (p.busy ? " (busy)" : "") : " (offline)"), "/peer ask " + who + " ", p.up);
+          }
+          head("");
+          for (auto &o : outgoing)
+            if (!o->confirm.empty()) {
+              run("Review peer action", "/peer confirm");
+              break;
+            }
+          run("Find peers", "/peer find");
+          fill("Add peer", "/peer add ");
+          run("Status", "/peer");
+        }
+        if (more("This instance")) {
+          fill("Rename " + peers.name, "/peer name " + peers.name);
+          fill("Change access code", "/peer code ");
+          sure("New access code", "/peer newcode");
+          for (const Peer &p : peers.list) sure("Remove " + p.name, "/peer remove " + p.addr + ":" + std::to_string(p.port));
+        }
+        break;
+      case 5:
         toggle("PC actions", store.cfg.tools, "/tools");
         fill("Personality", "/personality " + store.personality);
         fill("DAN profile", "/profile " + store.profile);
@@ -3687,23 +3720,6 @@ struct App {
           fill("Set key", "/remote key ");
           sure("New key", "/remote newkey");
           run("Sign-in history", "/remote history");
-        }
-        if (more("Peers")) {
-          if (!peers.has_code()) {
-            fill("Set access code", "/peer code ");
-            run("Generate access code", "/peer newcode");
-          } else {
-            stay("Off", "/peer off", !peers.on());
-            run("Tailscale", "/peer tailscale", peers.on() && peers.mode == "tailscale");
-            run("Wired", "/peer wired", peers.on() && peers.mode != "tailscale" && peers.mode != "local");
-            fill("Change access code", "/peer code ");
-          }
-          if (peers.on()) {
-            run("Find peers", "/peer find");
-            fill("Add peer", "/peer add ");
-            for (size_t i = 0; i < peers.list.size(); i++)
-              fill("Ask " + peers.list[i].name, "/peer ask " + num(i) + " ");
-          }
         }
         if (more("App")) {
           run("Update DAN", "/update");
@@ -3743,7 +3759,7 @@ struct App {
   void draw_drawers() {
     btns.clear();
     int th = u(26), r = u(8), x = u(12);
-    bool tight = W < 70 * small.adv;
+    bool tight = W < 80 * small.adv;
     int gap = u(tight ? 3 : 6);
     std::vector<Btn> tabs, items;
     int row = small.height + u(5), cols = 16, w = 0;
