@@ -258,6 +258,12 @@ Image generation is an optional add-on. `/draw download` or **Add image generati
 
 DAN installs only the chat model. Vision, voice and image generation are optional add-ons. `/addons` lists them with the text, vision, voice and image models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
 
+## Searching your files
+
+`/files add <folder>` lets DAN search a folder of your files and notes. `/files <query>` or a request such as "search my notes for the ferry time" finds the best matching passages and answers from them. `/files open <n>` opens a result and `/files remove <n>` stops searching a folder. The Actions drawer has a **My files** section.
+
+Searching happens entirely on this computer. DAN reads text, Markdown, PDF and office documents, skips hidden files, links and files named like passwords or keys, and keeps the extracted text only in memory. Choosing a folder does not grant any write permission. Matches are treated as untrusted content, and remote and peer requests cannot use file search.
+
 ## Style
 
 - `/foreground color <value>` changes everything that is normally green.

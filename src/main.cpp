@@ -1,5 +1,6 @@
 #include "imagegen.h"
 #include "style.h"
+#include "filesearch.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -2466,6 +2467,76 @@ struct App {
     search_web(arg, false);
   }
 
+  // ---------- Private file search ----------
+
+  FileSearch files;
+  std::vector<FileHit> file_hits;
+  int files_scanned = 0;
+  bool pick_for_files = false, can_pick = false;
+
+  void search_files(const std::string &query) {
+    if (files.dirs.empty()) return notice("Choose a folder to search first with /files add <folder>.");
+    begin_chat(false, false);
+    file_hits.clear();
+    run_job("searching your files...  (Esc to stop)", [this, query] {
+      file_hits = files.search(query, files_scanned, &job_cancel);
+    }, [this, query] {
+      if (job_cancel) return notice("File search stopped.");
+      if (file_hits.empty())
+        return notice("Nothing in your " + std::to_string(files_scanned) + " searched file(s) matches \"" + query + "\".");
+      std::string shown = "Matches in your files for \"" + query + "\":", hidden = "Passages:\n";
+      size_t each = (size_t)std::max(300, std::min(900, store.cfg.context / (int)file_hits.size()));
+      for (size_t i = 0; i < file_hits.size(); i++) {
+        const FileHit &h = file_hits[i];
+        std::string n = std::to_string(i + 1) + ". ", name = clean_untrusted(h.path, 200);
+        shown += "\n" + n + name + "\n   " + clean_untrusted(h.snippet, 160);
+        hidden += n + name + ":\n" + clean_untrusted(h.passage, each) + "\n";
+      }
+      add_untrusted(shown, hidden);
+      combining = true;  // the answer to a search runs no actions
+      start_reply();
+    }, true);
+  }
+
+  void add_files_dir(const std::string &d) {
+    std::string err = files.add(d);
+    notice(err.empty() ? "DAN can now search " + files.dirs.back() + ". This only lets DAN read and search it when you ask." : err);
+  }
+
+  void files_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    if (arg.empty() || lower(arg) == "list") {
+      std::string o = files.dirs.empty() ? "No folders are chosen for file search." : "Folders DAN searches:";
+      for (size_t i = 0; i < files.dirs.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + files.dirs[i];
+      return notice(o + "\n/files add <folder>, /files remove <n>, /files <query>, /files open <n>. Searches stay on this computer.");
+    }
+    if (sub == "add") {
+      if (!rest.empty()) return add_files_dir(rest);
+      if (picking) return;
+      if (!has_file_picker()) return notice("Usage: /files add <folder>");
+      picking = pick_for_files = true;
+      picker_done = false;
+      picker = std::thread([this] {
+        picked = pick_folder();
+        picker_done = true;
+      });
+      return;
+    }
+    if (sub == "remove" && !rest.empty())
+      return notice(files.remove(rest) ? "Removed from file search." : "No such search folder.");
+    if (sub == "open" && index_arg(rest, file_hits.size()) >= 0) {
+      Action act = plan_action({"open_file", {{"path", file_hits[index_arg(rest, file_hits.size())].path}}});
+      return notice(act.error.empty() ? run_action(act) : act.error);
+    }
+    if (files.dirs.empty()) return notice("Choose a folder to search first with /files add <folder>.");
+    if (llm->state() != LlmState::Ready) return notice("Load a model first.");
+    std::string line = "Search my files for " + arg;
+    msgs.push_back({Role::User, line, line.size(), line});
+    store.append_history(msgs.back());
+    search_files(arg);
+  }
+
   // ---------- Uploads ----------
 
   std::string attachment;  // a file waiting to go with the next message
@@ -3064,6 +3135,10 @@ struct App {
 
   // Starts the reply to a message the user just sent.
   void chat_request(const std::string &line, bool remote_req) {
+    if (!remote_req && !job) {
+      std::string f = files_query(line);
+      if (!f.empty()) return search_files(f);
+    }
     std::string q = web_query(line);
     if (!q.empty()) return search_web(q, remote_req);
     begin_chat(remote_req);
@@ -3920,7 +3995,9 @@ struct App {
       picking = false;
       bool up = pick_for_upload;
       pick_for_upload = false;
-      if (!picked.empty()) up ? attach(picked) : switch_model(picked);
+      bool fl = pick_for_files;
+      pick_for_files = false;
+      if (!picked.empty()) fl ? add_files_dir(picked) : up ? attach(picked) : switch_model(picked);
     }
 
     if (!to_speak.empty() && !busy() && !task_id && llm->state() == LlmState::Ready) {
@@ -4469,6 +4546,7 @@ struct App {
     }
     drawer = i;
     group.clear();
+    if (i == 1) can_pick = has_file_picker();
     if (i == 5) drawer_browsers = browsers(), drawer_fonts = mono_fonts();
     drawer_open = 0;
     if (i == 2) {
@@ -4535,6 +4613,14 @@ struct App {
         run("Upload a file", "/upload");
         if (!attachment.empty()) run("Remove attachment", "/upload cancel");
         fill("Web search", "/web ");
+        if (more("My files")) {
+          if (!files.dirs.empty()) fill("Search my files", "/files ");
+          for (size_t i = 0; i < file_hits.size(); i++) run("Open " + base_name(file_hits[i].path), "/files open " + num(i));
+          if (can_pick) run("Add a folder", "/files add");
+          else fill("Add a folder", "/files add ");
+          for (size_t i = 0; i < files.dirs.size(); i++) run("Remove " + base_name(files.dirs[i]), "/files remove " + num(i));
+        }
+        nested = false;
         if (!web_last.empty()) run("Open search in browser", "/web open");
         fill("Split into subtasks", "/split ");
         if (split) {
@@ -5363,6 +5449,7 @@ struct App {
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
           "/upload [path]     attach an image or document to your next message (or drop a file here)\n"
+          "/files <query>     search your own files (/files add <folder>)\n"
           "/web <query>       search the web (/web open [n], /web engine, /web browser)\n"
           "/split [work]      split work into subtasks run here and on peers (/split cancel)\n"
           "/peer tailscale|wired|off  link DAN instances that share an access code\n"
@@ -5528,6 +5615,8 @@ struct App {
       speak(arg.empty() ? last_reply() : arg);
     } else if (cmd == "/voice") {
       voice_command(arg);
+    } else if (cmd == "/files") {
+      files_command(arg);
     } else if (cmd == "/web") {
       web_command(arg);
     } else if (cmd == "/split") {
@@ -5759,7 +5848,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/find", "/font", "/foreground", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -5774,6 +5863,7 @@ struct App {
         {"/background", {"color", "reset"}},
         {"/font", {"reset", "size"}},
         {"/style", {"reset"}},
+        {"/files", {"add", "list", "open", "remove"}},
         {"/upgrade", {"chat", "image", "vision", "voice"}},
         {"/addons", {"image", "remove", "suggest", "text", "vision", "voice"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
@@ -6144,6 +6234,7 @@ struct App {
     updater.check();
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
+    files.load(store.config_dir, store.data_dir);
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);

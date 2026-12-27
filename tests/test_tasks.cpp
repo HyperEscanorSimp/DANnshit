@@ -1,3 +1,4 @@
+#include "filesearch.h"
 #include "style.h"
 #include "peers.h"
 #include "remote.h"
@@ -444,6 +445,35 @@ static void test_style() {
   CHECK((d & 255) > 240);
 }
 
+static void test_filesearch() {
+  char tmpl[] = "/tmp/danfsXXXXXX";
+  std::string root = mkdtemp(tmpl);
+  namespace fs = std::filesystem;
+  fs::create_directories(root + "/cfg");
+  fs::create_directories(root + "/data");
+  fs::create_directories(root + "/notes/.hidden");
+  std::ofstream(root + "/notes/trip.md") << "Packing list. The ferry to the island leaves at 9am.";
+  std::ofstream(root + "/notes/food.txt") << "Buy bread and milk.";
+  std::ofstream(root + "/notes/.hidden/x.txt") << "ferry secret";
+  std::ofstream(root + "/outside.txt") << "ferry outside";
+  fs::create_symlink(root + "/outside.txt", root + "/notes/link.txt");
+  FileSearch f;
+  f.load(root + "/cfg", root + "/data");
+  CHECK(!f.add("/").empty());
+  CHECK(!f.add(root + "/data").empty());
+  CHECK(f.add(root + "/notes").empty());
+  int n = 0;
+  auto h = f.search("ferry island", n);
+  CHECK(n == 2 && h.size() == 1 && h[0].path == root + "/notes/trip.md");
+  FileSearch g;
+  g.load(root + "/cfg", root + "/data");
+  CHECK(g.dirs.size() == 1);
+  CHECK(g.remove("1") && g.dirs.empty());
+  CHECK(files_query("Search my notes for the ferry?") == "the ferry");
+  CHECK(files_query("hello").empty());
+  fs::remove_all(root);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -654,6 +684,7 @@ int main() {
   test_imagegen();
   test_addons();
   test_style();
+  test_filesearch();
   test_specs();
   test_vision(dir);
   {
