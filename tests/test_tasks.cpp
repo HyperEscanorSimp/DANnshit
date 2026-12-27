@@ -15,6 +15,7 @@
 #include "upload.h"
 #include "voice.h"
 #include "imagegen.h"
+#include "mediagen.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -408,6 +409,23 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 1);
 }
 
+static void test_mediagen() {
+  CHECK(video_request("Generate a video of a fox running.") == "a fox running");
+  CHECK(video_request("what is a video").empty());
+  GenProgress p;
+  std::string pend;
+  read_progress("[I] sampling started: method=euler, steps=4\n\r  |====>   | 1/4 -   6.33s/it - ETA 00:19\r  |==", pend, p);
+  CHECK(p.phase == 1 && p.step == 1 && p.steps == 4 && p.sample_ms == 6330);
+  read_progress("==| 2/4 -   2.00it/s\r[I] sample completed in 3 s\n", pend, p);
+  CHECK(p.phase == 2 && p.step == 2 && p.sample_ms == 500);
+  CHECK(video_parts("/nonexistent", "wan.gguf").size() == 2);
+  Specs s;
+  s.ram_total = 16000000000LL, s.ram_free = 12000000000LL, s.disk_free = 100000000000LL, s.cpus = 4, s.avx2 = true;
+  CHECK(suggest_model(video_ladder(), s) == 0);
+  std::string a;
+  CHECK(addon_request("add video generation", a) && a == "video");
+}
+
 static void test_addons() {
   std::string a;
   CHECK(addon_request("Add voice", a) && a == "voice");
@@ -727,6 +745,7 @@ int main() {
   test_upload();
   test_voice();
   test_imagegen();
+  test_mediagen();
   test_addons();
   test_style();
   test_filesearch();

@@ -183,6 +183,22 @@ const std::vector<Candidate> &image_ladder() {
   return v;
 }
 
+const std::vector<Candidate> &video_ladder() {
+  // Sizes include the shared 2.9 GB text encoder and decoder.
+  static const std::vector<Candidate> v = {
+      {"Wan 2.1 1.3B Distill", HF "anonymous1436778242134213535654/Wan2.1-T2V-1.3B-Distill-Comfy/resolve/main/GGUF/wan2.1-t2v-1.3b-4step-distill-Q4_K_M.gguf", nullptr, 3864},
+      {"Wan 2.1 1.3B Distill (Q8)", HF "anonymous1436778242134213535654/Wan2.1-T2V-1.3B-Distill-Comfy/resolve/main/GGUF/wan2.1-t2v-1.3b-4step-distill-Q8_0.gguf", nullptr, 4416},
+      {"FastWan 2.2 5B", HF "Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF/resolve/main/FastWan2.2-TI2V-5B-q6_k.gguf", nullptr, 7091},
+  };
+  return v;
+}
+
+int64_t ladder_budget(const std::vector<Candidate> &ladder, const Specs &s) {
+  // Media models load their parts one after another, so memory and disk are the limits.
+  if (&ladder == &video_ladder()) return hard_limit(s);
+  return model_budget(s);
+}
+
 int suggest_image(const Specs &s) {
   int64_t budget = model_budget(s);
   // Larger image models are slow on a CPU, so only roomy machines get one.
@@ -191,7 +207,7 @@ int suggest_image(const Specs &s) {
 }
 
 int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const string &current, int64_t current_size) {
-  int64_t budget = model_budget(s);
+  int64_t budget = ladder_budget(ladder, s);
   string cur = lower(base_name(current));
   int have = -1;
   for (size_t i = 0; i < ladder.size(); i++)
@@ -208,11 +224,17 @@ int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const str
 
 int suggest_model(const std::vector<Candidate> &ladder, const Specs &s) {
   if (&ladder == &image_ladder()) return suggest_image(s);
+  if (&ladder == &video_ladder()) {
+    int64_t budget = ladder_budget(ladder, s);
+    if (budget >= 7091000000LL && s.cpus >= 12) return 2;
+    return budget >= 3864000000LL ? 0 : -1;
+  }
   return best_upgrade(ladder, s, "", 0);
 }
 
 static string addon_kind(const string &l) {
   auto has = [&](const char *k) { return l.find(k) != string::npos; };
+  if (has("video")) return "video";
   if (has("vision") || has("image reading") || has("image understanding")) return "vision";
   if (has("voice") || has("speech") || has("audio") || has("tts")) return "voice";
   if (has("image") || has("picture") || has("drawing")) return "image";
@@ -244,7 +266,7 @@ bool addon_request(const string &text, string &arg) {
     return true;
   }
   if (kind.empty()) return false;
-  bool feature = about_models || has("image generation") || has("voice input") || l.find("vision") != string::npos ||
+  bool feature = about_models || has("image generation") || has("video generation") || has("voice input") || l.find("vision") != string::npos ||
                  l == "add voice" || l == "install voice" || l == "enable voice" || l == "download voice";
   if (!feature) return false;
   if (kind != "text" && starts({"remove ", "uninstall ", "delete "})) {

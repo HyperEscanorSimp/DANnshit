@@ -255,9 +255,13 @@ Voice is an optional add-on. `/voice download` or **Add voice** in the Models dr
 
 Image generation is an optional add-on. `/draw download` or **Add image generation** in the Models drawer downloads an image model and the stable-diffusion.cpp engine after you confirm. `/draw <description>` or a request such as "generate an image of a red fox" draws a 512x512 image and shows it. Images are saved in `~/.local/share/matrixchat/images`. `/draw show` shows the last one again and `/draw open` opens it in your image viewer. The bundled engine needs Linux Mint 22, Ubuntu 24.04 or newer; on other systems DAN uses `sd-cli` from your PATH.
 
+## Video generation
+
+Video generation is an optional add-on. `/video download` or **Add video generation** in the Models drawer downloads a small distilled Wan 2.1 1.3B model and its companion files (about 3.9 GB) after you confirm. It shares the stable-diffusion.cpp engine with image generation. `/video <description>` or "generate a video of a red fox walking through snow" makes a short clip and shows an ETA while it works. Esc stops it. Videos are saved in `~/.local/share/matrixchat/videos`, and `/video open` plays the last one.
+
 ## Add-ons and model suggestions
 
-DAN installs only the chat model. Vision, voice and image generation are optional add-ons. `/addons` lists them with the text, vision, voice and image models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
+DAN installs only the chat model. Vision, voice, image generation and video generation are optional add-ons. `/addons` lists them with the text, vision, voice, image and video models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`, `video`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
 
 ## Searching your files
 

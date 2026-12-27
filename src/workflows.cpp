@@ -52,13 +52,13 @@ string bad_step(const string &step) {
     string sub = arg.substr(0, arg.find(' '));
     if (sub == "use" || sub == "auto" || sub == "none") return "";
   }
-  for (const char *ok : {"/web", "/files", "/draw", "/image", "/speak", "/upload", "/attach", "/split", "/click", "/rightclick",
+  for (const char *ok : {"/web", "/files", "/draw", "/image", "/video", "/speak", "/upload", "/attach", "/split", "/click", "/rightclick",
                          "/doubleclick", "/save", "/copy", "/remember", "/find", "/memory", "/tasks"})
     if (cmd == ok) {
       string sub = arg.substr(0, arg.find(' '));
       if (cmd == "/files" && (sub == "add" || sub == "remove")) break;
       if (cmd == "/web" && (sub == "engine" || sub == "browser")) break;
-      if ((cmd == "/draw" || cmd == "/image") && (sub == "download" || sub == "get" || sub == "use")) break;
+      if ((cmd == "/draw" || cmd == "/image" || cmd == "/video") && (sub == "download" || sub == "get" || sub == "use")) break;
       if (cmd == "/memory" && sub == "clear") break;
       return "";
     }

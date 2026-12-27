@@ -5,6 +5,7 @@
 #include "workflows.h"
 #include "gpu.h"
 #include "skills.h"
+#include "mediagen.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -1838,6 +1839,15 @@ struct App {
 
   void upgrade_command(const std::string &arg) {
     std::string a = lower(arg);
+    if (a == "video" || a == "videos") {
+      std::string cur = video_model();
+      const auto &l = video_ladder();
+      Specs sp = read_specs(store.data_dir);
+      int i = suggest_model(l, sp);
+      if (i >= 0 && !cur.empty() && best_upgrade(l, sp, cur, bytes_of(cur) + bytes_of(video_encoder(store.data_dir))) != i) i = -1;
+      if (i < 0) return notice("No better video model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+      return offer_video_model(l[i], "");
+    }
     if (a == "voice" || a == "image" || a == "images") {
       bool v = a == "voice";
       std::string cur = v ? voice_for(true).path : image_model();
@@ -1850,7 +1860,7 @@ struct App {
       return v ? offer_voice_model(l[i], "") : offer_image_model(l[i], "");
     }
     bool vis = a == "vision";
-    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat|vision|voice|image");
+    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat|vision|voice|image|video");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     Specs sp = read_specs(store.data_dir);
     std::string cur = vis ? (vision_ready() ? vision.model : "") : model_path;
@@ -3431,11 +3441,190 @@ struct App {
     draw_image(arg);
   }
 
+  // ---------- Video generation ----------
+
+  GenProgress gen;
+  std::string gen_kind, gen_key, last_video, media_err;
+  float gen_start = 0, gen_guess = 60;
+  std::vector<std::string> drawer_videos;
+
+  void gen_begin(const std::string &kind, const std::string &key, float guess) {
+    gen.step = 0, gen.steps = 0, gen.phase = 0, gen.sample_ms = 0;
+    gen_kind = kind, gen_key = key, gen_start = time_s;
+    std::string saved = store.cfg.get(key);
+    gen_guess = saved.empty() ? guess : std::max(5.0f, (float)std::atof(saved.c_str()));
+  }
+
+  void gen_end(bool ok) {
+    if (ok && !gen_key.empty()) {
+      store.cfg.extra[gen_key] = std::to_string((int)(time_s - gen_start));
+      store.save_config();
+    }
+    gen_kind.clear();
+  }
+
+  std::string gen_status() {
+    float spent = time_s - gen_start, left = gen_guess - spent;
+    std::string what = gen_kind;
+    int step = gen.step, steps = gen.steps, phase = gen.phase;
+    long long ms = gen.sample_ms;
+    if (phase == 1 && steps > 0) {
+      what += " step " + std::to_string(std::min(step + 1, steps)) + "/" + std::to_string(steps);
+      if (ms > 0) {
+        float per = ms / 1000.0f;
+        left = (steps - step) * per + std::max(3.0f, per);
+      }
+    } else if (phase == 2) {
+      what += ", finishing";
+      left = std::min(left, ms > 0 ? ms / 1000.0f : 10.0f);
+    }
+    int l = std::max(1, (int)left);
+    std::string eta = l >= 60 ? std::to_string(l / 60) + "m " + std::to_string(l % 60) + "s" : std::to_string(l) + "s";
+    return what + "...  ETA " + eta + "  (Esc to stop)";
+  }
+
+  std::string media_model(const std::string &kind, const std::vector<std::string> &list) {
+    std::string cur = store.cfg.get(kind);
+    for (auto &m : list)
+      if (m == cur) return m;
+    return list.empty() ? "" : list[0];
+  }
+
+  std::string video_model() { return media_model("video", video_models(store.data_dir)); }
+
+  std::string media_path(const std::string &folder, const std::string &ext) {
+    std::string dir = store.data_dir + "/" + folder;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    char stamp[32];
+    time_t now = time(nullptr);
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&now));
+    return dir + "/" + stamp + "-" + random_hex(2) + ext;
+  }
+
+  std::string latest_media(const std::string &folder, const std::string &last) {
+    if (!last.empty() && file_exists(last)) return last;
+    std::string best;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(store.data_dir + "/" + folder, ec), end; !ec && it != end; it.increment(ec))
+      if (it->path().string() > best) best = it->path().string();
+    return best;
+  }
+
+  void open_media(const std::string &path) {
+    Action act = plan_action({"open_file", {{"path", path}}});
+    notice(act.error.empty() ? run_action(act) : act.error);
+  }
+
+  void note_media(const std::string &text) {
+    Message m{Role::Tool, text, 0, ""};
+    refresh_view(m, false);
+    m.shown = m.view.size();
+    store.append_history(m);
+    msgs.push_back(m);
+    dirty = follow = true;
+  }
+
+  void offer_video(const std::string &why) {
+    Specs sp = read_specs(store.data_dir);
+    int i = suggest_model(video_ladder(), sp);
+    if (i < 0) return notice(why + " No video model fits this computer right now. Video generation needs about 8 GB of free RAM.\nChecked: " + describe_specs(sp) + ".");
+    offer_video_model(video_ladder()[i], why);
+  }
+
+  void offer_video_model(Candidate c, const std::string &why) {
+    std::string dir = store.data_dir + "/video", mn = url_model_name(c.url), zip = store.data_dir + "/image/engine.zip";
+    bool engine = image_engine(store.data_dir).empty();
+    auto parts = video_parts(store.data_dir, mn);
+    double mb = c.mb - (file_exists(video_encoder(store.data_dir)) ? 2858 : 0) + (engine ? 35 : 0);
+    std::string body = (why.empty() ? "" : why + "\n\n") + "Download the video generation add-on " + c.name + "  (" + human_size(mb * 1e6) + ")" +
+                       (parts.empty() ? "" : "\nIncludes the text encoder and decoder video models share.") +
+                       (engine ? "\nIncludes the stable-diffusion.cpp engine from GitHub." : "") +
+                       "\n\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".";
+    ask_prompt("Add video generation to DAN?", body, "[Y] Download", [this, c, dir, mn, zip, engine, parts] {
+      std::vector<std::pair<std::string, std::string>> files;
+      if (engine) files.push_back({kImageEngineUrl, zip});
+      files.push_back({c.url, dir + "/" + mn});
+      files.insert(files.end(), parts.begin(), parts.end());
+      fetch_files(files, [this, dir, mn, zip, engine] {
+        auto ready = [this, dir, mn] {
+          store.cfg.extra["video"] = dir + "/" + mn;
+          store.save_config();
+          notice("Video generation is ready with " + mn + ". Try /video a red fox walking through snow.");
+        };
+        if (!engine) return ready();
+        std::string data = store.data_dir;
+        run_job("installing the video engine...", [this, data, zip] { media_err = install_image_engine(data, zip); },
+                [this, ready] {
+                  if (!media_err.empty()) return notice(media_err);
+                  ready();
+                });
+      });
+    });
+  }
+
+  void make_video(const std::string &subject) {
+    std::string engine = image_engine(store.data_dir), model = video_model();
+    if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
+    if (engine.empty() || model.empty()) return offer_video("Making videos needs the video generation add-on.");
+    auto parts = video_parts(store.data_dir, model);
+    if (!parts.empty()) {
+      ask_prompt("Download missing video files?", "This video model needs " + std::to_string(parts.size()) + " companion file(s).", "[Y] Download",
+                 [this, parts] { fetch_files(parts, [this] { notice("Video generation is ready."); }); });
+      return;
+    }
+    std::string out = media_path("videos", ".avi"), data = store.data_dir, what = subject.substr(0, 600);
+    int threads = store.cfg.threads;
+    int cpus = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+    gen_begin("making a video", "eta_video", 50.0f * 4 / cpus);
+    run_job("making a video...", [=] {
+      media_err = generate_video(engine, data, model, what, out, threads, &job_pid, gen);
+    }, [=] {
+      gen_end(!job_cancel && media_err.empty());
+      if (job_cancel) {
+        std::remove(out.c_str());
+        return notice("Stopped making the video.");
+      }
+      if (!media_err.empty()) return notice(media_err);
+      last_video = out;
+      note_media("Video of \"" + what + "\" saved to " + out + ". /video open plays it.");
+    }, true);
+  }
+
+  void video_command(const std::string &arg) {
+    std::string a = lower(arg);
+    auto list = video_models(store.data_dir);
+    if (a.empty()) {
+      std::string o = list.empty() ? "Video generation is not installed. /video download adds it." : "Video models:";
+      for (size_t i = 0; i < list.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + (list[i] == video_model() ? "  (in use)" : "");
+      return notice(o + "\n/video <description> makes a short video, /video open plays the last one.");
+    }
+    if (a == "download") return offer_video("");
+    if (a == "open" || a == "play" || a == "show") {
+      std::string v = latest_media("videos", last_video);
+      return v.empty() ? notice("No videos have been made yet.") : open_media(v);
+    }
+    if (a.rfind("use ", 0) == 0 && index_arg(trim(a.substr(4)), list.size()) >= 0) {
+      store.cfg.extra["video"] = list[index_arg(trim(a.substr(4)), list.size())];
+      store.save_config();
+      return notice("Using the video model " + base_name(store.cfg.extra["video"]) + ".");
+    }
+    if (a.rfind("get ", 0) == 0 && index_arg(trim(a.substr(4)), video_ladder().size()) >= 0)
+      return offer_video_model(video_ladder()[index_arg(trim(a.substr(4)), video_ladder().size())], "");
+    if (plain_mode()) return notice(kPlainOff);
+    std::string line = "Make a video of " + arg;
+    msgs.push_back({Role::User, line, line.size(), line});
+    store.append_history(msgs.back());
+    make_video(arg);
+  }
+
   // ---------- Add-ons and model suggestions ----------
 
   Specs drawer_specs;
 
   static const std::vector<Candidate> &ladder_for(const std::string &kind) {
+    if (kind == "video") return video_ladder();
     return kind == "vision" ? vision_ladder() : kind == "voice" ? voice_ladder() : kind == "image" ? image_ladder() : chat_ladder();
   }
 
@@ -3459,6 +3648,7 @@ struct App {
     if (kind == "vision") return offer_vision_model(c, "");
     if (kind == "voice") return offer_voice_model(c, "");
     if (kind == "image") return offer_image_model(c, "");
+    if (kind == "video") return offer_video_model(c, "");
     std::string name = url_model_name(c.url);
     bool have = file_exists(models_dir(store.data_dir) + "/" + name);
     ask_prompt("Use this chat model?", std::string(have ? "Switch to " : "Download and switch to ") + c.name + "  (" + human_size(c.mb * 1e6) +
@@ -3473,6 +3663,7 @@ struct App {
       return v.empty() ? voice_for(false).path : v;
     }
     if (kind == "image") return image_engine(store.data_dir).empty() ? "" : image_model();
+    if (kind == "video") return image_engine(store.data_dir).empty() ? "" : video_model();
     return model_path;
   }
 
@@ -3480,11 +3671,12 @@ struct App {
     if (k == "chat" || k == "model") return "text";
     if (k == "images" || k == "draw") return "image";
     if (k == "speech" || k == "audio") return "voice";
-    return k == "text" || k == "vision" || k == "voice" || k == "image" ? k : "";
+    if (k == "videos") return "video";
+    return k == "text" || k == "vision" || k == "voice" || k == "image" || k == "video" ? k : "";
   }
 
   void remove_addon(const std::string &kind) {
-    if (kind.empty() || kind == "text") return notice("Usage: /addons remove vision|voice|image");
+    if (kind.empty() || kind == "text") return notice("Usage: /addons remove vision|voice|image|video");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     std::string dir = kind == "vision" ? vision.dir() : store.data_dir + "/" + kind;
     std::error_code ec;
@@ -3501,11 +3693,15 @@ struct App {
         store.cfg.extra.erase("voice");
         store.cfg.extra.erase("speak");
       } else {
-        store.cfg.extra.erase("image");
+        store.cfg.extra.erase(kind);
       }
       store.save_config();
       std::error_code ec;
-      std::filesystem::remove_all(dir, ec);
+      if (kind == "image" && !video_models(store.data_dir).empty()) {
+        for (auto &m : image_models(store.data_dir)) std::filesystem::remove(m, ec);  // video still uses the engine
+      } else {
+        std::filesystem::remove_all(dir, ec);
+      }
       notice(ec ? "Could not remove every file in " + dir + "." : "Removed the " + kind + " add-on.");
     });
   }
@@ -3518,26 +3714,26 @@ struct App {
     if (a.empty() || a == "list" || a == "suggest") {
       std::string only = addon_name(b);
       std::string o = "Models that fit this computer (" + describe_specs(sp) + "):";
-      for (const char *k : {"text", "vision", "voice", "image"}) {
+      for (const char *k : {"text", "vision", "voice", "image", "video"}) {
         std::string kind = k;
         if (!only.empty() && only != kind) continue;
         const auto &l = ladder_for(kind);
         int i = suggest_model(l, sp);
         std::string cur = installed_for(kind);
-        std::string label = kind == "text" ? "Text" : kind == "vision" ? "Vision add-on" : kind == "voice" ? "Voice add-on" : "Image add-on";
+        std::string label = kind == "text" ? "Text" : kind == "vision" ? "Vision add-on" : kind == "voice" ? "Voice add-on" : kind == "video" ? "Video add-on" : "Image add-on";
         o += "\n" + label + ": " + (cur.empty() ? "not installed" : "using " + base_name(cur)) + ". Suggested: " +
              (i < 0 ? std::string("none fits right now") : std::string(l[i].name) + " (" + human_size(l[i].mb * 1e6) + ")");
         if (!only.empty())
           for (size_t j = 0; j < l.size(); j++)
             o += "\n  " + std::to_string(j + 1) + ". " + l[j].name + "  " + human_size(l[j].mb * 1e6) +
-                 ((int64_t)l[j].mb * 1000000 > model_budget(sp) ? "  (too large here)" : "");
+                 ((int64_t)l[j].mb * 1000000 > ladder_budget(l, sp) ? "  (too large here)" : "");
       }
       if (!only.empty()) return notice(o + "\n/addons " + only + " gets the suggested one, /addons " + only + " <n> picks another.");
-      return notice(o + "\n/addons text|vision|voice|image gets the suggested model. /addons remove vision|voice|image removes an add-on.");
+      return notice(o + "\n/addons text|vision|voice|image|video gets the suggested model. /addons remove vision|voice|image|video removes an add-on.");
     }
     if (a == "remove") return remove_addon(addon_name(b));
     std::string kind = addon_name(a);
-    if (kind.empty()) return notice("Usage: /addons [text|vision|voice|image [n]] or /addons remove vision|voice|image");
+    if (kind.empty()) return notice("Usage: /addons [text|vision|voice|image|video [n]] or /addons remove vision|voice|image|video");
     const auto &l = ladder_for(kind);
     int i = b.empty() ? suggest_model(l, sp) : index_arg(b, l.size());
     if (!b.empty() && i < 0) return addons_command("suggest " + kind);
@@ -4709,7 +4905,8 @@ struct App {
     }
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
     if (player.playing() && llm->state() != LlmState::Busy) status = "speaking...  (Esc to stop)";
-    if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
+    if (working && !gen_kind.empty()) status = gen_status();
+    else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
     if (active >= 0) {
       std::string p = action_progress(msgs[active].text);
       if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
@@ -5025,6 +5222,7 @@ struct App {
       drawer_vision = vision.list();
       drawer_voice = voice_models(store.data_dir);
       drawer_images = image_models(store.data_dir);
+      drawer_videos = video_models(store.data_dir);
       drawer_specs = read_specs(store.data_dir);
     }
   }
@@ -5115,6 +5313,8 @@ struct App {
         run("Speak last reply", "/speak");
         fill("Draw an image", "/draw ");
         if (!last_image.empty()) run("Show last image", "/draw show");
+        fill("Make a video", "/video ");
+        if (!last_video.empty()) run("Play last video", "/video open");
         run("Upload a file", "/upload");
         if (!attachment.empty()) run("Remove attachment", "/upload cancel");
         fill("Web search", "/web ");
@@ -5155,7 +5355,7 @@ struct App {
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         run("Upgrade chat model", "/upgrade chat");
         if (more("Suggested models")) {
-          for (const char *k : {"text", "vision", "voice", "image"}) {
+          for (const char *k : {"text", "vision", "voice", "image", "video"}) {
             std::string kind = k;
             const auto &l = ladder_for(kind);
             int i = suggest_model(l, drawer_specs);
@@ -5210,6 +5410,14 @@ struct App {
         else if (more("Image options")) {
           run("Upgrade image model", "/upgrade image");
           run("Remove image generation", "/addons remove image");
+        }
+        head("Video");
+        for (size_t i = 0; i < drawer_videos.size(); i++)
+          run(base_name(drawer_videos[i]), "/video use " + num(i), drawer_videos[i] == store.cfg.get("video", drawer_videos[0]));
+        if (drawer_videos.empty()) run("Add video generation", "/video download");
+        else if (more("Video options")) {
+          run("Upgrade video model", "/upgrade video");
+          run("Remove video generation", "/addons remove video");
         }
         break;
       }
@@ -5959,6 +6167,7 @@ struct App {
           "/notify on|off     desktop notifications when tasks finish\n"
           "/gpu on|off        optional GPU acceleration\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
+          "/video <text>      make a short video (/video download adds video generation)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
@@ -6123,6 +6332,8 @@ struct App {
       style_command(cmd, arg);
     } else if (cmd == "/addons" || cmd == "/addon" || cmd == "/suggest") {
       addons_command(cmd == "/suggest" ? "suggest " + arg : arg);
+    } else if (cmd == "/video") {
+      video_command(arg);
     } else if (cmd == "/draw" || cmd == "/image") {
       draw_command(arg);
     } else if (cmd == "/listen") {
@@ -6377,7 +6588,7 @@ struct App {
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
-        "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web", "/workflow", "/workflows"};
+        "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
@@ -6395,8 +6606,9 @@ struct App {
         {"/gpu", {"cuda", "off", "on", "remove", "vulkan"}},
         {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
-        {"/upgrade", {"chat", "image", "vision", "voice"}},
-        {"/addons", {"image", "remove", "suggest", "text", "vision", "voice"}},
+        {"/upgrade", {"chat", "image", "video", "vision", "voice"}},
+        {"/addons", {"image", "remove", "suggest", "text", "video", "vision", "voice"}},
+        {"/video", {"download", "open"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
         {"/draw", {"download", "open", "show"}},
@@ -6546,6 +6758,8 @@ struct App {
     if (!plain && attachment.empty() && addon_request(line, addon)) return addons_command(addon);
     std::string subject = !plain && attachment.empty() ? image_request(line) : "";
     if (!subject.empty()) return draw_image(subject);
+    std::string clip = !plain && attachment.empty() ? video_request(line) : "";
+    if (!clip.empty()) return make_video(clip);
     if (!attachment.empty()) {
       std::string path;
       path.swap(attachment);

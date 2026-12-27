@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +43,9 @@ std::string human_size(double bytes);
 std::string find_program(const char *name);
 // Runs a program and captures its output. Returns its exit code.
 int capture(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid = nullptr);
+// Like capture, and passes each chunk of output to `seen` as it arrives.
+int capture_live(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid,
+                 const std::function<void(const std::string &)> &seen);
 // Opens a desktop file chooser; returns "" if cancelled or unavailable.
 bool has_file_picker();
 std::string pick_model_file();

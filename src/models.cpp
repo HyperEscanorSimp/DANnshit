@@ -117,7 +117,8 @@ std::string find_exe(const char *name) {
 }
 
 // Runs a program and captures its output.
-int run(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid_out = nullptr) {
+int run(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid_out = nullptr,
+        const std::function<void(const std::string &)> *seen = nullptr) {
   int fd[2];
   if (pipe2(fd, O_CLOEXEC) != 0) return -1;
   std::vector<char *> argv;
@@ -143,8 +144,10 @@ int run(const std::vector<std::string> &args, std::string &out, std::atomic<int>
   close(fd[1]);
   char buf[1024];
   ssize_t n;
-  while ((n = read(fd[0], buf, sizeof buf)) > 0)
+  while ((n = read(fd[0], buf, sizeof buf)) > 0) {
     if (out.size() < (8u << 20)) out.append(buf, n);
+    if (seen) (*seen)(std::string(buf, n));
+  }
   close(fd[0]);
   int st = 0;
   waitpid(pid, &st, 0);
@@ -156,6 +159,8 @@ int run(const std::vector<std::string> &args, std::string &out, std::atomic<int>
 
 std::string find_program(const char *name) { return find_exe(name); }
 int capture(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid) { return run(args, out, pid); }
+int capture_live(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid,
+                 const std::function<void(const std::string &)> &seen) { return run(args, out, pid, &seen); }
 
 std::string hf_repo_id(const std::string &in) {
   std::string s = trim(in);
@@ -289,8 +294,9 @@ void Download::run(std::string url) {
     error_ = "Download failed: " + (trim(out).empty() ? "curl exit " + std::to_string(rc) : trim(out));
     return;
   }
-  bool zip = dest_.size() > 4 && dest_.compare(dest_.size() - 4, 4, ".zip") == 0;
-  if (!zip && !is_gguf(part)) {
+  std::string ext = lower(fs::path(dest_).extension().string());
+  bool other = ext == ".zip" || ext == ".safetensors" || ext == ".tgz";
+  if (!other && !is_gguf(part)) {
     std::remove(part.c_str());
     error_ = "The downloaded file is not a GGUF model.";
     return;
