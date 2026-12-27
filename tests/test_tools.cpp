@@ -46,7 +46,7 @@ static void test_prompts() {
   CHECK(has(j, "<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"open_app\""));
   CHECK(has(j, "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"));
   string all = tools_json();
-  CHECK(!has(all, "edit_task") && has(tools_json(true), "edit_task"));
+  CHECK(!has(all, "edit_task") && has(tools_json(kTaskToolOn), "edit_task"));
   for (const char *n : {"open_app", "open_file", "list_files", "read_file", "write_file", "create_folder",
                         "copy_file", "move_file", "delete_file", "run_command", "set_volume", "set_brightness"})
     for (auto *s : {&j, &all}) CHECK(has(*s, string("\"") + n + "\""));

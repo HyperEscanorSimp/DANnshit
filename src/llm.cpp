@@ -59,13 +59,13 @@ void Llm::warm(const std::string &system, bool tools) {
 }
 
 void Llm::generate(const std::string &system, const std::vector<Message> &history, bool tools, int budget,
-                   bool task_tool) {
+                   int chat_tools) {
   std::lock_guard<std::mutex> l(mu_);
   pending_system_ = system;
   pending_history_ = history;
   pending_tools_ = tools;
   pending_budget_ = budget;
-  pending_task_tool_ = task_tool;
+  pending_chat_tools_ = chat_tools;
   has_gen_ = true;
   has_warm_ = false;
   cancel_ = false;
@@ -119,10 +119,10 @@ void Llm::run() {
       std::vector<Message> h = std::move(pending_history_);
       bool tools = pending_tools_;
       int budget = pending_budget_;
-      bool task_tool = pending_task_tool_;
+      int chat_tools = pending_chat_tools_;
       has_gen_ = false;
       l.unlock();
-      do_generate(sys, h, tools, budget, task_tool);
+      do_generate(sys, h, tools, budget, chat_tools);
     }
   }
 }
@@ -298,7 +298,7 @@ void Llm::checkpoint(Snap &s) {
 }
 
 void Llm::do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget,
-                      bool task_tool) {
+                      int chat_tools) {
   const llama_vocab *vocab = llama_model_get_vocab(model_);
   int n_ctx = (int)llama_n_ctx(ctx_);
   int limit = std::min(cfg_.think ? cfg_.max_tokens * 2 : cfg_.max_tokens, n_ctx / 2);
@@ -334,7 +334,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   for (;;) {
     while (start < request && turns[start]->role != Role::User) start++;
     std::vector<const Message *> window(turns.begin() + start, turns.end());
-    auto parts = chat_->render(system, window, tools, cfg_.think, task_tool);
+    auto parts = chat_->render(system, window, tools, cfg_.think, chat_tools);
     prompt = tokenize_prompt(vocab, parts);
     mark = 0;
     if (hybrid_) {
@@ -383,7 +383,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (hybrid_ && !window.empty()) {
         // Locate the end of the shared system prompt by rendering a different first turn.
         Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
-        auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, cfg_.think, task_tool));
+        auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, cfg_.think, chat_tools));
         while (head_n < other.size() && head_n < prompt.size() && other[head_n] == prompt[head_n]) head_n++;
         if (head_n) head_n--;
       }

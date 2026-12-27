@@ -25,7 +25,7 @@ class ChatTemplate {
   const std::string &format() const { return format_; }
   const std::vector<std::string> &stops() const { return stops_; }
   std::vector<PromptPart> render(const std::string &system, const std::vector<const Message *> &turns, bool tools,
-                                 bool think, bool task_tool = false);
+                                 bool think, int chat_tools = 0);
 
  private:
   struct Impl;

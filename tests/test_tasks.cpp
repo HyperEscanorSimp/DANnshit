@@ -185,6 +185,46 @@ static void test_todo() {
   CHECK(check_todo_output("def jump(player):\n    player.velocity_y = 8.0\n    player.on_ground = False\n", it).empty());
 }
 
+static void test_switch_model() {
+  std::vector<std::string> m = {"/m/LFM3-1.7B-Q4_K_M.gguf", "/m/Qwen3.5-0.8B-Q4_K_M.gguf", "/m/Qwen3.5-2B-Q4_K_M.gguf"};
+  std::string e;
+  CHECK(find_model(m, "2", e) == 1);
+  CHECK(find_model(m, "model 3", e) == 2);
+  CHECK(find_model(m, "lfm3", e) == 0);
+  CHECK(find_model(m, "Qwen3.5-2B-Q4_K_M.gguf", e) == 2);
+  CHECK(find_model(m, "qwen 2b", e) == 2);
+  CHECK(find_model(m, "qwen", e) == -1 && e.find("Several") != std::string::npos);
+  CHECK(find_model(m, "llama", e) == -1);
+  CHECK(find_model(m, "9", e) == -1);
+  CHECK(find_model(m, "/tmp/LFM3-1.7B-Q4_K_M.gguf", e) == -1);
+  CHECK(mentioned_model(m, "Switch back to the LFM3 model.", m[1]) == 0);
+  CHECK(mentioned_model(m, "switch to the Qwen model", m[0]) == -1);
+  CHECK(mentioned_model(m, "switch to Qwen 2B", m[0]) == 2);
+  CHECK(mentioned_model(m, "switch to Llama", m[0]) == -1);
+  CHECK(names_missing_model(m, "Switch to the Llama model."));
+  CHECK(!names_missing_model(m, "switch to the Qwen model."));
+  CHECK(!names_missing_model(m, "switch to a smaller model"));
+  CHECK(!names_missing_model(m, "switch to model 2"));
+  CHECK(asks_model_switch("switch to the Qwen model.", m));
+  CHECK(asks_model_switch("Switch to Qwen", m));
+  CHECK(asks_model_switch("Can you change the model to LFM3?", m));
+  CHECK(!asks_model_switch("What is the weather today?", m));
+  CHECK(!asks_model_switch("Tell me about Qwen", m));
+  ToolCall c{kSwitchModel, {{"model", "2"}}};
+  CHECK(!plan_action(c).error.empty());
+  Action a;
+  a.tool = kSwitchModel, a.a = m[1];
+  CHECK(run_action(a).rfind("Error: ", 0) == 0);
+  Task t;
+  t.approved.push_back(action_key(a));
+  CHECK(!is_approved(t, a));
+  CHECK(tools_json().find(kSwitchModel) == std::string::npos);
+  CHECK(tools_json(kTaskToolOn).find(kSwitchModel) == std::string::npos);
+  CHECK(tools_json(kModelToolOn).find(kSwitchModel) != std::string::npos);
+  ToolCall p;
+  CHECK(parse_tool_call("{\"name\": \"switch_model\", \"arguments\": {\"model\": 2}}", p) && p.args["model"] == "2");
+}
+
 static void test_done_actions() {
   DoneActions d;
   ToolCall c{"write_file", {{"path", "a.txt"}, {"content", "hi"}}};
@@ -250,11 +290,11 @@ static void test_edit_tool(const std::string &dir) {
   CHECK(asks_change("Make the water reminder happen every 2 hours."));
   CHECK(!asks_change("What tasks do I have?"));
   CHECK(tools_json().find(kEditTask) == std::string::npos);
-  CHECK(tools_json(true).find(kEditTask) != std::string::npos);
+  CHECK(tools_json(kTaskToolOn).find(kEditTask) != std::string::npos);
   ChatTemplate ct("", "", "<s>", "</s>", "chatml");
   Message u{Role::User, "Hi", 0, ""};
   CHECK(join(ct.render("S", {&u}, true, false)).find(kEditTask) == std::string::npos);
-  CHECK(join(ct.render("S", {&u}, true, false, true)).find(kEditTask) != std::string::npos);
+  CHECK(join(ct.render("S", {&u}, true, false, kTaskToolOn)).find(kEditTask) != std::string::npos);
   ToolCall c;
   CHECK(parse_tool_call("{\"name\": \"edit_task\", \"arguments\": {\"task\": 1, \"schedule\": \"every 1h\"}}", c));
   CHECK(c.name == kEditTask && c.args["task"] == "1");
@@ -370,6 +410,7 @@ int main() {
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_todo();
+  test_switch_model();
   test_done_actions();
   test_edit_tool(dir);
   test_update(dir);

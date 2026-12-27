@@ -645,8 +645,9 @@ struct App {
       if (cut_off_tool_call(raw)) task_log += kCutOff + std::string("\n"), task_failed = true;
       return end_task();
     }
-    if (call.name == kEditTask) {
-      task_log += "Action failed (edit_task): background tasks cannot edit tasks.\n";
+    if (chat_only(call.name)) {
+      task_log += call.name == kEditTask ? "Action failed (edit_task): background tasks cannot edit tasks.\n"
+                                         : "Action failed (switch_model): background tasks cannot switch models.\n";
       task_failed = true;
       return end_task();
     }
@@ -941,7 +942,39 @@ struct App {
 
   bool busy() const { return active >= 0 || confirming || working; }
 
-  bool task_tool_on = false;
+  bool task_tool_on = false, model_tool_on = false;
+
+  Action plan_switch(const ToolCall &call) {
+    Action act;
+    act.tool = kSwitchModel;
+    auto list = known_models();
+    auto it = call.args.find("model");
+    std::string err;
+    std::string query = it == call.args.end() ? "" : it->second;
+    int i = find_model(list, query, err);
+    // Small models sometimes pick the wrong name, so prefer the model the user named.
+    std::string ask = last_ask(chat_ctx);
+    int named = mentioned_model(list, ask, model_path);
+    if (named >= 0 && query.find('/') == std::string::npos) i = named;
+    else if (i >= 0 && names_missing_model(list, ask)) {
+      act.error = "That model is not installed. /model lists the installed models.";
+      return act;
+    }
+    if (i < 0) act.error = err;
+    else if (list[i] == model_path) act.error = "Already using " + base_name(model_path) + ".";
+    else {
+      act.a = list[i];
+      act.summary = "Switch models.\n\nCurrent model: " + base_name(model_path) + "\nNew model: " + base_name(act.a) +
+                    "  (" + file_size(act.a) + ")";
+    }
+    return act;
+  }
+
+  Action plan_chat(const ToolCall &call) {
+    if (call.name == kEditTask) return tasks.plan_edit(call);
+    if (call.name == kSwitchModel) return plan_switch(call);
+    return plan_action(call);
+  }
 
   void begin_chat() {
     chat_ctx.clear();
@@ -957,8 +990,29 @@ struct App {
   void start_reply() {
     if (pausing) return park_chat();
     stopped = false;
-    task_tool_on = false;
+    task_tool_on = model_tool_on = false;
     std::vector<Message> history = chat_ctx;
+    if (store.cfg.tools) {
+      int last = -1, prev = -1;
+      for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
+        if (history[i].role == Role::User) (last < 0 ? last : prev) = i;
+      if (last >= 0) {
+        auto list = known_models();
+        const std::string &ask = history[last].text;
+        bool follow_up = false;
+        if (prev >= 0 && ask.size() < 80 && asks_model_switch(history[prev].text, list)) {
+          std::string err;
+          follow_up = find_model(list, ask, err) >= 0 || asks_model_switch("switch to " + ask, list);
+        }
+        if (follow_up || asks_model_switch(ask, list)) {
+          model_tool_on = true;
+          std::string o = "\n\n[Installed models:\n";
+          for (size_t i = 0; i < list.size() && i < 30; i++)
+            o += std::to_string(i + 1) + ". " + base_name(list[i]) + (list[i] == model_path ? " (in use)" : "") + "\n";
+          history[last].text += o + "If the user asks to switch models, call switch_model with the file name of the one they want.]";
+        }
+      }
+    }
     if (store.cfg.tools && !tasks.list.empty()) {
       int last = -1, prev = -1;
       for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
@@ -977,7 +1031,8 @@ struct App {
         }
       }
     }
-    llm->generate(system_prompt(), history, store.cfg.tools, 0, task_tool_on);
+    llm->generate(system_prompt(), history, store.cfg.tools, 0,
+                  (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0));
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
     dirty = true;
@@ -1004,18 +1059,20 @@ struct App {
     tool_steps++;
     pending_call = call;
     if (chat_resumed) {
-      Action probe = call.name == kEditTask ? tasks.plan_edit(call) : plan_action(call);
+      Action probe = plan_chat(call);
       if (const std::string *prev = chat_done.find(call, probe)) {
         pending = probe;
         pending.error.clear();
         return action_done("Already done before this reply was paused: " + *prev);
       }
     }
-    if (call.name == kEditTask) {
-      pending = tasks.plan_edit(call);
-      if (!task_tool_on) pending.error = "Tasks can only be edited when you ask about them in chat.";
+    if (chat_only(call.name)) {
+      pending = plan_chat(call);
+      if (call.name == kEditTask && !task_tool_on) pending.error = "Tasks can only be edited when you ask about them in chat.";
+      if (call.name == kSwitchModel && !model_tool_on)
+        pending.error = "Models can only be switched when you ask for it in chat.";
       if (!pending.error.empty()) return action_done("Error: " + pending.error);
-      // Task changes always need confirmation.
+      // These changes always need confirmation.
       confirming = true;
       panel_off = 0;
       confirm_at = time_s;
@@ -1081,6 +1138,14 @@ struct App {
       }
       return;
     }
+    if (pending.tool == kSwitchModel) {
+      auto list = known_models();
+      std::string path = pending.a;
+      if (std::find(list.begin(), list.end(), path) == list.end() || !is_gguf(path))
+        return action_done("Error: that model is no longer installed.");
+      action_done("Switching to " + base_name(path) + ".");
+      return switch_model(path);
+    }
     if (pending.tool == kEditTask) {
       int id = std::atoi(pending.a.c_str());
       std::string res = tasks.apply_edit(pending, time(nullptr));
@@ -1096,13 +1161,16 @@ struct App {
   void action_done(const std::string &result) {
     if (result.rfind("Error: ", 0) != 0) {
       if (result.rfind("Already done before this reply was paused: ", 0) != 0) chat_done.add(pending_call, pending, result);
-      if (pending.tool == kEditTask) return finish_action(result, false);
+      if (chat_only(pending.tool)) return finish_action(result, false);
       bool more = true;
       if (writes_file(pending.tool)) more = multi_step(last_ask(chat_ctx));
       return finish_action(result, more);
     }
-    bool stop = writes_file(pending.tool) || pending.tool == kEditTask;
-    if ((pending.tool == "edit_file" || (pending.tool == kEditTask && task_tool_on)) && !chat_edit_retried)
+    bool stop = writes_file(pending.tool) || chat_only(pending.tool);
+    if ((pending.tool == "edit_file" || (pending.tool == kEditTask && task_tool_on) ||
+         (pending.tool == kSwitchModel && model_tool_on && result.rfind("Error: Already using", 0) != 0 &&
+          result.rfind("Error: That model is not installed", 0) != 0)) &&
+        !chat_edit_retried)
       chat_edit_retried = true, stop = false;
     finish_action(result, false);
     notice("Action failed (" + pending.tool + "): " + result.substr(7));
@@ -2099,6 +2167,7 @@ struct App {
     cv.rect(px + 2, py + 2, pw - 4, ph - 4, 0x031208);
     cv.text(small, review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
                    : !delete_target.empty() ? "Delete this model?"
+                   : pending.tool == kSwitchModel ? "Switch to this model?"
                    : pending.tool == kEditTask ? (panel_max ? "Change this task? (scroll to read all)" : "Change this task?")
                    : panel_max            ? "Allow this action? (scroll to read all)"
                                           : "Allow this action on your PC?",
@@ -2116,7 +2185,7 @@ struct App {
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
-    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel ? "[Y] Switch" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
     cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
     cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);

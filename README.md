@@ -154,6 +154,7 @@ After each item the AI may propose one edit to the list: adding, changing or rem
 The default model is LFM3 1.7B (Q4_K_M, 1.1 GB). It was the most reliable tool caller in testing. For a smaller and faster option, download Qwen3.5 0.8B (0.5 GB) with `/download 2`.
 
 - `/model` lists the models you have. `/model 2` switches to the second one.
+- You can also ask in chat, such as "switch to the Qwen model." The app shows the change and switches after you confirm. Only installed models can be chosen this way, and background tasks cannot switch models.
 - `/model choose` or Ctrl+O opens a file picker. `/model /path/to/model.gguf` loads a file directly.
 - `/download` lists a few small instruct models. `/download 3` downloads one and loads it.
 - `/download https://example.com/model.gguf` downloads from any HTTPS link to a `.gguf` file.

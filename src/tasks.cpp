@@ -452,7 +452,7 @@ void Tasks::remove(int id) {
 }
 
 void Tasks::enqueue(int id, const ToolCall &call) {
-  if (call.name == kEditTask) return;
+  if (chat_only(call.name)) return;
   for (auto &q : queue)
     if (q.task == id && q.call.name == call.name && q.call.args == call.args) return;
   queue.push_back({id, call});
@@ -583,7 +583,7 @@ std::string action_key(const Action &a) {
 }
 
 bool is_approved(const Task &t, const Action &a) {
-  if (!a.error.empty() || a.tool == kEditTask) return false;
+  if (!a.error.empty() || chat_only(a.tool)) return false;
   std::string k = action_key(a);
   return std::find(t.approved.begin(), t.approved.end(), k) != t.approved.end();
 }

@@ -25,7 +25,7 @@ class Llm {
   void unload_model();
   // `budget` overrides the reply length in tokens when nonzero.
   void generate(const std::string &system, const std::vector<Message> &history, bool tools = false, int budget = 0,
-                bool task_tool = false);
+                int chat_tools = 0);
   // Prefills the shared prompt prefix in the background so the first reply starts sooner.
   void warm(const std::string &system, bool tools);
   void stop() { cancel_ = true; }
@@ -40,7 +40,7 @@ class Llm {
   void run();
   void do_load(const std::string &path, const std::string &format);
   void do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget,
-                   bool task_tool);
+                   int chat_tools);
   void do_warm(const std::string &system, bool tools);
   void unload();
   void emit(LlmEvent::Kind k, std::string t = "");
@@ -58,7 +58,7 @@ class Llm {
   std::atomic<int> eta_{-1};
   std::atomic<bool> truncated_{false};
   int pending_budget_ = 0;
-  bool pending_task_tool_ = false;
+  int pending_chat_tools_ = 0;
   double prompt_rate_ = 0, gen_rate_ = 0;  // tokens per second
   double typical_ = 0;                     // usual reply length in tokens
   int prompt_left_ = 0;

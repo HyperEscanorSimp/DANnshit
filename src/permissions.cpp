@@ -193,7 +193,7 @@ bool Permissions::granted(const string &p) const {
 }
 
 bool Permissions::approve(Action &act) const {
-  if (!act.error.empty() || !act.argv.empty() || act.detach || act.tool == kEditTask) return false;
+  if (!act.error.empty() || !act.argv.empty() || act.detach || chat_only(act.tool)) return false;
   const string &t = act.tool;
   bool pair = t == "copy_file" || t == "move_file";
   bool entry = pair || t == "delete_file";

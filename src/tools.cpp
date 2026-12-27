@@ -68,6 +68,9 @@ const Tool kTaskTool = {"edit_task", "Change the prompt or schedule of one of th
                         "The complete new prompt for the task. Leave out to keep the current prompt.", "schedule",
                         "The new schedule, such as every 30m, every 2h or at 09:00. Leave out to keep the current schedule."};
 
+const Tool kModelTool = {"switch_model", "Switch the app to another installed model.", "model",
+                         "The file name of the installed model to switch to.", nullptr, nullptr};
+
 string q(const string &s) { return "\"" + s + "\""; }
 
 string schema(const Tool &t) {
@@ -599,17 +602,19 @@ string file_write_summary(const Action &act, const string &path) {
   return write_summary(path, act.b, act.summary.rfind("Overwrite", 0) == 0, make);
 }
 
-string tools_json(bool task_tool) {
+string tools_json(int chat_tools) {
   vector<string> v;
   for (auto &t : kTools) v.push_back("{\"type\": \"function\", \"function\": " + schema(t) + "}");
-  if (task_tool) v.push_back("{\"type\": \"function\", \"function\": " + schema(kTaskTool) + "}");
+  if (chat_tools & kTaskToolOn) v.push_back("{\"type\": \"function\", \"function\": " + schema(kTaskTool) + "}");
+  if (chat_tools & kModelToolOn) v.push_back("{\"type\": \"function\", \"function\": " + schema(kModelTool) + "}");
   return "[" + join(v, ", ") + "]";
 }
 
-string with_tools(const string &system, bool task_tool) {
+string with_tools(const string &system, int chat_tools) {
   vector<string> wrapped;
   for (auto &t : kTools) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(t) + "}");
-  if (task_tool) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(kTaskTool) + "}");
+  if (chat_tools & kTaskToolOn) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(kTaskTool) + "}");
+  if (chat_tools & kModelToolOn) wrapped.push_back("{\"type\": \"function\", \"function\": " + schema(kModelTool) + "}");
   return system +
          "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
@@ -628,7 +633,7 @@ bool parse_tool_call(const string &raw, ToolCall &out) {
     if (th != string::npos) b = raw.find_first_not_of(" \t\r\n", th + 8);
     ToolCall t;
     if (b == string::npos || raw[b] != '{' || !parse_json(raw, b, t)) return false;
-    if (t.name == kEditTask) return out = std::move(t), true;
+    if (chat_only(t.name)) return out = std::move(t), true;
     for (auto &k : kTools)
       if (t.name == k.name) return out = std::move(t), true;
     return false;
@@ -699,6 +704,7 @@ Action plan_action(const ToolCall &call) {
     return act;
   };
   if (call.name == kEditTask) return fail("Tasks can only be edited from chat.");
+  if (call.name == kSwitchModel) return fail("Models can only be switched from chat.");
   const Tool *tool = nullptr;
   for (auto &t : kTools)
     if (call.name == t.name) tool = &t;
@@ -1050,6 +1056,7 @@ string run_action(const Action &act) {
   if (getuid() == 0 || geteuid() == 0) return "Error: refusing to run actions as root";
   if (!act.error.empty()) return cap("Error: " + act.error);
   if (act.tool == kEditTask) return "Error: tasks can only be edited from chat.";
+  if (act.tool == kSwitchModel) return "Error: models can only be switched from chat.";
   string h = home();
   if (h.empty()) return "Error: HOME is not set";
 

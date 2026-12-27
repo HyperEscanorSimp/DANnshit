@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -310,4 +311,161 @@ std::string Download::progress() const {
   else
     std::snprintf(buf, sizeof buf, "downloading %s  %.0f MB  Esc cancels", base_name(dest_).c_str(), got / 1e6);
   return buf;
+}
+
+namespace {
+
+std::vector<std::string> name_words(const std::string &text) {
+  std::vector<std::string> out;
+  std::string w;
+  for (unsigned char c : lower(text)) {
+    if (std::isalnum(c) || c >= 0x80 || (c == '.' && !w.empty() && std::isdigit((unsigned char)w.back()))) {
+      w += (char)c;
+    } else if (!w.empty()) {
+      if (w.back() == '.') w.pop_back();
+      out.push_back(w);
+      w.clear();
+    }
+  }
+  if (!w.empty()) {
+    if (w.back() == '.') w.pop_back();
+    out.push_back(w);
+  }
+  return out;
+}
+
+std::string compact(const std::string &text) {
+  std::string o;
+  for (unsigned char c : lower(text))
+    if (std::isalnum(c) || c >= 0x80) o += (char)c;
+  return o;
+}
+
+std::string stem_of(const std::string &path) {
+  std::string n = lower(base_name(path));
+  if (n.size() > 5 && n.compare(n.size() - 5, 5, ".gguf") == 0) n.resize(n.size() - 5);
+  return n;
+}
+
+}  // namespace
+
+int find_model(const std::vector<std::string> &models, const std::string &query, std::string &error) {
+  std::string q = lower(trim(query));
+  while (!q.empty() && (q.back() == '.' || q.back() == '"' || q.back() == '`')) q.pop_back();
+  while (!q.empty() && (q[0] == '"' || q[0] == '`' || q[0] == '#')) q.erase(0, 1);
+  if (q.rfind("model ", 0) == 0) q = trim(q.substr(6));
+  if (q.empty()) {
+    error = "Say which installed model to switch to.";
+    return -1;
+  }
+  if (q.size() <= 3 && q.find_first_not_of("0123456789") == std::string::npos) {
+    int i = std::atoi(q.c_str()) - 1;
+    if (i >= 0 && i < (int)models.size()) return i;
+    error = "There is no installed model " + q + ".";
+    return -1;
+  }
+  if (q.find('/') != std::string::npos) {
+    for (size_t i = 0; i < models.size(); i++)
+      if (lower(models[i]) == q) return (int)i;
+    error = "Only installed models can be switched to from chat.";
+    return -1;
+  }
+  std::string want = stem_of(q);
+  for (size_t i = 0; i < models.size(); i++)
+    if (stem_of(models[i]) == want) return (int)i;
+
+  std::vector<std::string> words;
+  for (auto &w : name_words(want))
+    if (w != "the" && w != "model" && w != "gguf" && w != "a" && w != "to") words.push_back(compact(w));
+  std::vector<int> hits;
+  if (!words.empty())
+    for (size_t i = 0; i < models.size(); i++) {
+      std::string n = compact(stem_of(models[i]));
+      bool all = true;
+      for (auto &w : words)
+        if (n.find(w) == std::string::npos) all = false;
+      if (all) hits.push_back((int)i);
+    }
+  if (hits.size() == 1) return hits[0];
+  if (hits.empty()) {
+    error = "No installed model matches \"" + trim(query) + "\".";
+  } else {
+    error = "Several installed models match \"" + trim(query) + "\":";
+    for (int i : hits) error += " " + std::to_string(i + 1) + ". " + base_name(models[i]);
+  }
+  return -1;
+}
+
+int mentioned_model(const std::vector<std::string> &models, const std::string &text, const std::string &current) {
+  auto words = name_words(text);
+  int best = -1, top = 0;
+  bool tie = false;
+  for (size_t i = 0; i < models.size(); i++) {
+    if (models[i] == current) continue;
+    auto parts = name_words(stem_of(models[i]));
+    if (parts.empty()) continue;
+    std::string fam;
+    for (unsigned char c : parts[0]) {
+      if (!std::isalpha(c)) break;
+      fam += (char)c;
+    }
+    int score = 0;
+    for (auto &w : words) {
+      if (w == parts[0]) score += 4;
+      else if (fam.size() >= 3 && w.rfind(fam, 0) == 0) score += 2;
+    }
+    if (!score) continue;
+    for (size_t k = 1; k < parts.size() && k < 3; k++)
+      if (std::find(words.begin(), words.end(), parts[k]) != words.end()) score++;
+    if (score > top) best = (int)i, top = score, tie = false;
+    else if (score == top) tie = true;
+  }
+  return tie ? -1 : best;
+}
+
+bool names_missing_model(const std::vector<std::string> &models, const std::string &text) {
+  auto words = name_words(text);
+  size_t k = words.size();
+  for (size_t i = 0; i < words.size(); i++)
+    if (words[i] == "to" || words[i] == "use" || words[i] == "load") k = i + 1;
+  while (k < words.size() && (words[k] == "the" || words[k] == "a" || words[k] == "my")) k++;
+  if (k >= words.size()) return false;
+  const std::string &w = words[k];
+  for (const char *g : {"model", "models", "other", "another", "different", "new", "next", "previous", "last", "old",
+                        "smaller", "smallest", "bigger", "larger", "largest", "faster", "fastest", "slower", "better",
+                        "best", "smarter", "default", "one", "it", "that", "this", "number", "first", "second",
+                        "third", "llm", "something", "any", "me", "you", "your", "be", "do", "switch", "change"})
+    if (w == g) return false;
+  if (w.find_first_not_of("0123456789") == std::string::npos) return false;
+  std::string c = compact(w);
+  for (auto &m : models)
+    if (compact(stem_of(m)).find(c) != std::string::npos) return false;
+  return true;
+}
+
+bool asks_model_switch(const std::string &text, const std::vector<std::string> &models) {
+  auto words = name_words(text);
+  auto has = [&](std::initializer_list<const char *> list) {
+    for (auto &w : words)
+      for (const char *x : list)
+        if (w == x) return true;
+    return false;
+  };
+  if (!has({"switch", "switching", "change", "swap", "use", "load", "try", "go", "move", "select", "choose", "pick",
+            "activate", "run", "set", "back"}))
+    return false;
+  if (has({"model", "models", "llm"})) return true;
+  if (!has({"switch", "switching", "swap", "load", "use", "back"})) return false;
+  // "switch to Qwen" names a model family without saying "model".
+  for (auto &m : models) {
+    std::string fam;
+    for (unsigned char c : stem_of(m)) {
+      if (!std::isalpha(c)) break;
+      fam += (char)c;
+    }
+    if (fam.size() < 3) continue;
+    for (auto &w : words)
+      if (w.rfind(fam, 0) == 0) return true;
+  }
+  return false;
 }

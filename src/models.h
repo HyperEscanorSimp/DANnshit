@@ -13,6 +13,14 @@ extern const std::vector<CatalogModel> kCatalog;
 
 std::string models_dir(const std::string &data_dir);
 std::vector<std::string> list_models(const std::string &data_dir);
+// Finds the installed model a name or 1-based number refers to. Returns -1 with `error` if none or several match.
+int find_model(const std::vector<std::string> &models, const std::string &query, std::string &error);
+// The one installed model, other than `current`, that a chat message names, or -1.
+int mentioned_model(const std::vector<std::string> &models, const std::string &text, const std::string &current);
+// Whether a chat message asks for a named model that is not installed.
+bool names_missing_model(const std::vector<std::string> &models, const std::string &text);
+// Whether a chat message asks to switch models.
+bool asks_model_switch(const std::string &text, const std::vector<std::string> &models);
 std::string real_path(const std::string &p);
 std::string base_name(const std::string &p);
 std::string file_size(const std::string &p);
