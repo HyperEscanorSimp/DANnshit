@@ -128,6 +128,8 @@ Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses t
 
 When a task wants to perform a PC action, the app queues it and shows a reminder above the input box. In `/task review`, press **Y** to run it once, **N** to decline, or **A** to run it and let that one task repeat exactly the same action on its own. Any change to the action, such as a different path or command, asks again.
 
+You can also ask the AI in chat to change a task, for example "Change task 1 to run every hour." The app shows the current and proposed prompt and schedule and waits for you to confirm. Permissions and standing approvals never skip this confirmation, and background tasks cannot edit tasks. A new prompt clears that task's standing approvals. This needs PC actions turned on.
+
 Results are saved in `~/.local/share/matrixchat/task-<n>.log`. When you come back to the app after an hour or more away, it shows a summary of what the tasks did.
 
 A task keeps a progress file only when you set one with `/task progress`. Each later run sees its latest contents and adds the new progress to the end. Grant the folder that holds it with `/permissions grant` so the task can update it unattended. Failed or cut-off actions are reported in the results, and a task pauses after three failed runs in a row.

@@ -46,6 +46,7 @@ static void test_prompts() {
   CHECK(has(j, "<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"open_app\""));
   CHECK(has(j, "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"));
   string all = tools_json();
+  CHECK(!has(all, "edit_task") && has(tools_json(true), "edit_task"));
   for (const char *n : {"open_app", "open_file", "list_files", "read_file", "write_file", "create_folder",
                         "copy_file", "move_file", "delete_file", "run_command", "set_volume", "set_brightness"})
     for (auto *s : {&j, &all}) CHECK(has(*s, string("\"") + n + "\""));
@@ -257,6 +258,9 @@ static void test_permissions(const string &home) {
   CHECK(!ok("create_folder", {{"path", "newdir"}}));
 
   p.create_dirs = true;
+  Action et;
+  et.tool = kEditTask, et.a = home + "/work/a.txt";
+  CHECK(!p.approve(et));
   CHECK(ok("create_folder", {{"path", "newdir/deep"}}));
   CHECK(!ok("create_folder", {{"path", cfg + "/x"}}));
   CHECK(!ok("create_folder", {{"path", data + "/x"}}));

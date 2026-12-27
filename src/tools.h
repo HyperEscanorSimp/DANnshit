@@ -19,10 +19,12 @@ struct Action {
   std::string c;                  // replacement text for edit_file
 };
 
-// Tool definitions as an OpenAI-style JSON array.
-std::string tools_json();
+// The chat-only tool that proposes a change to an existing task.
+inline constexpr const char *kEditTask = "edit_task";
+// Tool definitions as an OpenAI-style JSON array. `task_tool` adds edit_task.
+std::string tools_json(bool task_tool = false);
 // Wraps the system prompt with the tool definitions for templates without tool support.
-std::string with_tools(const std::string &system);
+std::string with_tools(const std::string &system, bool task_tool = false);
 // Extracts the first tool call from raw model output.
 bool parse_tool_call(const std::string &raw, ToolCall &out);
 // True if the output starts a tool call that is incomplete or malformed.

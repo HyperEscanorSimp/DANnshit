@@ -185,6 +185,65 @@ static void test_todo() {
   CHECK(check_todo_output("def jump(player):\n    player.velocity_y = 8.0\n    player.on_ground = False\n", it).empty());
 }
 
+static void test_edit_tool(const std::string &dir) {
+  Tasks ts;
+  std::filesystem::create_directories(dir + "/et");
+  ts.load(dir + "/et");
+  std::string err;
+  time_t now = 1000000;
+  int id = ts.add("every 30m Remind me to drink water", now, err);
+  Task *t = ts.find(id);
+  t->approved.push_back("k");
+  auto plan = [&](const std::string &n, const std::string &p, const std::string &sc) {
+    return ts.plan_edit({kEditTask, {{"task", n}, {"prompt", p}, {"schedule", sc}}});
+  };
+  Action a = plan("1", "", "every 2 hours");
+  CHECK(a.error.empty() && a.c == "every 2h" && a.b.empty());
+  CHECK(a.summary.find("Current schedule: every 30m") != std::string::npos);
+  CHECK(a.summary.find("New schedule: every 2h") != std::string::npos);
+  CHECK(t->every == 1800);
+  t->approved.push_back(action_key(a));
+  CHECK(!is_approved(*t, a));
+  CHECK(run_action(a).rfind("Error: ", 0) == 0);
+  CHECK(!plan_action({kEditTask, {{"task", "1"}, {"prompt", "x"}}}).error.empty());
+  ts.enqueue(id, {kEditTask, {{"task", "1"}, {"prompt", "x"}}});
+  CHECK(ts.queue.empty());
+  CHECK(ts.apply_edit(a, now).rfind("Updated task 1", 0) == 0);
+  CHECK(t->every == 7200 && t->approved.size() == 2);
+  CHECK(ts.apply_edit(a, now).rfind("Error: ", 0) == 0);
+
+  CHECK(plan("task 1", "", "daily at 9am").c == "at 09:00");
+  CHECK(plan("#1", "", "at 7:30 pm").c == "at 19:30");
+  CHECK(plan("1", "", "hourly").c == "every 1h");
+  CHECK(!plan("1", "", "sometimes").error.empty());
+  CHECK(!plan("1", "", "every 10s").error.empty());
+  CHECK(!plan("9", "x", "").error.empty());
+  CHECK(!plan("1", "Remind me to drink water", "every 2h").error.empty());
+
+  Action b = plan("1", "Remind me to stretch", "at 08:15");
+  CHECK(b.error.empty() && b.summary.find("New prompt:\nRemind me to stretch") != std::string::npos);
+  CHECK(b.summary.find("standing approvals will be cleared") != std::string::npos);
+  ts.enqueue(id, {"list_files", {{"path", "."}}});
+  CHECK(ts.apply_edit(b, now).rfind("Updated task 1", 0) == 0);
+  CHECK(t->prompt == "Remind me to stretch" && t->at == 495 && t->every == 0);
+  CHECK(t->approved.empty() && ts.queue.empty());
+
+  CHECK(about_tasks("Change task 1 to run hourly", ts.list));
+  CHECK(!about_tasks("What is the weather?", ts.list));
+  CHECK(!about_tasks("Change task 1", {}));
+  CHECK(asks_change("Make the water reminder happen every 2 hours."));
+  CHECK(!asks_change("What tasks do I have?"));
+  CHECK(tools_json().find(kEditTask) == std::string::npos);
+  CHECK(tools_json(true).find(kEditTask) != std::string::npos);
+  ChatTemplate ct("", "", "<s>", "</s>", "chatml");
+  Message u{Role::User, "Hi", 0, ""};
+  CHECK(join(ct.render("S", {&u}, true, false)).find(kEditTask) == std::string::npos);
+  CHECK(join(ct.render("S", {&u}, true, false, true)).find(kEditTask) != std::string::npos);
+  ToolCall c;
+  CHECK(parse_tool_call("{\"name\": \"edit_task\", \"arguments\": {\"task\": 1, \"schedule\": \"every 1h\"}}", c));
+  CHECK(c.name == kEditTask && c.args["task"] == "1");
+}
+
 int main() {
   char tmpl[] = "/tmp/matrixchat-tasks-XXXXXX";
   std::string dir = mkdtemp(tmpl);
@@ -295,6 +354,7 @@ int main() {
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_todo();
+  test_edit_tool(dir);
   test_update(dir);
   std::remove((dir + "/tasks.json").c_str());
   rmdir(dir.c_str());

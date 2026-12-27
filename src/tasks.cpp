@@ -218,6 +218,205 @@ std::string Tasks::edit(int id, const std::string &spec, time_t now) {
   return "";
 }
 
+static std::string schedule_of(const Task &t) {
+  char b[32];
+  if (t.every == 0 && t.at < 0) return "once";
+  if (t.every > 0) {
+    if (t.every % 86400 == 0) std::snprintf(b, sizeof b, "every %dd", t.every / 86400);
+    else if (t.every % 3600 == 0) std::snprintf(b, sizeof b, "every %dh", t.every / 3600);
+    else if (t.every % 60 == 0) std::snprintf(b, sizeof b, "every %dm", t.every / 60);
+    else std::snprintf(b, sizeof b, "every %ds", t.every);
+  } else {
+    std::snprintf(b, sizeof b, "at %02d:%02d", t.at / 60, t.at % 60);
+  }
+  return b;
+}
+
+static bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+// Reads a schedule written loosely by a model into t.
+static bool loose_schedule(const std::string &text, Task &t, std::string &error) {
+  std::string s = lower(trim(text));
+  while (!s.empty() && (s.back() == '.' || s.back() == '"')) s.pop_back();
+  if (!s.empty() && s[0] == '"') s.erase(0, 1);
+  std::string w;
+  for (char c : s) {
+    if (c == ',' || c == '\n' || c == '\t') c = ' ';
+    if (c == ' ' && (w.empty() || w.back() == ' ')) continue;
+    w += c;
+  }
+  w = trim(w);
+  auto drop = [&](const char *p) {
+    std::string pre = p;
+    if (w.rfind(pre, 0) == 0) w = trim(w.substr(pre.size()));
+  };
+  for (const char *p : {"run ", "runs ", "to "}) drop(p);
+  for (const char *p : {"daily at ", "every day at ", "each day at ", "once a day at "}) {
+    std::string pre = p;
+    if (w.rfind(pre, 0) == 0) w = "at " + trim(w.substr(pre.size()));
+  }
+  for (const char *p : {" every day", " daily", " each day"}) {
+    std::string suf = p;
+    if (w.size() > suf.size() && w.compare(w.size() - suf.size(), suf.size(), suf) == 0) w.resize(w.size() - suf.size());
+  }
+  if (w == "hourly" || w == "every hour" || w == "once an hour") w = "every 1h";
+  if (w == "daily" || w == "every day" || w == "once a day") w = "every 1d";
+  if (w == "every minute") w = "every 1m";
+  if (w == "weekly" || w == "every week") w = "every 7d";
+
+  std::string clock = w.rfind("at ", 0) == 0 ? trim(w.substr(3)) : w;
+  bool ampm = clock.size() > 2 && (clock.compare(clock.size() - 2, 2, "am") == 0 || clock.compare(clock.size() - 2, 2, "pm") == 0);
+  if (!clock.empty() && is_digit(clock[0]) && (clock.find(':') != std::string::npos || ampm || w.rfind("at ", 0) == 0)) {
+    std::string c;
+    for (char ch : clock)
+      if (ch != ' ' && ch != '.') c += ch;
+    bool pm = false, half = false;
+    if (c.size() > 2 && (c.compare(c.size() - 2, 2, "am") == 0 || c.compare(c.size() - 2, 2, "pm") == 0)) {
+      pm = c[c.size() - 2] == 'p';
+      half = true;
+      c.resize(c.size() - 2);
+    }
+    if (c.find(':') == std::string::npos) c += ":00";
+    int h = -1, m = -1;
+    char extra;
+    if (std::sscanf(c.c_str(), "%d:%d%c", &h, &m, &extra) != 2 || (half && (h < 1 || h > 12))) {
+      error = "Use a time like at 09:30.";
+      return false;
+    }
+    if (half) h = h % 12 + (pm ? 12 : 0);
+    return parse_schedule("at", std::to_string(h) + ":" + std::to_string(m), t, error);
+  }
+
+  drop("every ");
+  drop("each ");
+  std::string num, unit;
+  size_t i = 0;
+  while (i < w.size() && is_digit(w[i])) num += w[i++];
+  unit = trim(w.substr(i));
+  std::string u;
+  if (unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds") u = "s";
+  else if (unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes") u = "m";
+  else if (unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours") u = "h";
+  else if (unit == "d" || unit == "day" || unit == "days") u = "d";
+  if (num.empty() || num.size() > 6 || u.empty()) {
+    error = "Use a schedule like every 30m, every 2h or at 09:00.";
+    return false;
+  }
+  return parse_schedule("every", num + u, t, error);
+}
+
+static std::string arg_of(const ToolCall &call, const char *name) {
+  auto it = call.args.find(name);
+  return it == call.args.end() ? "" : trim(it->second);
+}
+
+static bool unset(const std::string &v) {
+  std::string l = lower(v);
+  for (const char *n : {"", "none", "null", "unchanged", "same", "keep", "n/a", "-", "current"})
+    if (l == n) return true;
+  return false;
+}
+
+Action Tasks::plan_edit(const ToolCall &call) {
+  Action act;
+  act.tool = kEditTask;
+  auto fail = [&](const std::string &e) {
+    act.error = e;
+    return act;
+  };
+  std::string id = lower(arg_of(call, "task"));
+  for (const char *p : {"task", "#", " "})
+    while (id.rfind(p, 0) == 0) id.erase(0, std::string(p).size());
+  if (id.empty() || id.size() > 6 || id.find_first_not_of("0123456789") != std::string::npos)
+    return fail("Give the number of the task to change.");
+  Task *t = find(std::atoi(id.c_str()));
+  if (!t) return fail("There is no task " + id + ".");
+
+  std::string prompt = arg_of(call, "prompt"), sched = arg_of(call, "schedule");
+  if (unset(prompt)) prompt.clear();
+  if (unset(sched)) sched.clear();
+  if (prompt.size() > 2000) return fail("That prompt is too long.");
+  for (unsigned char c : prompt)
+    if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f) return fail("That prompt has unsupported characters.");
+  if (prompt == t->prompt) prompt.clear();
+
+  std::string next_sched;
+  if (!sched.empty()) {
+    Task n = *t;
+    std::string error;
+    if (!loose_schedule(sched, n, error)) return fail(error);
+    if (n.every != t->every || n.at != t->at) next_sched = schedule_of(n);
+  }
+  if (prompt.empty() && next_sched.empty()) return fail("That would not change task " + id + ".");
+
+  act.a = std::to_string(t->id);
+  act.b = prompt;
+  act.c = next_sched;
+  std::string o = "Change task " + act.a + ".\n";
+  if (!prompt.empty()) o += "\nCurrent prompt:\n" + t->prompt + "\n\nNew prompt:\n" + prompt + "\n";
+  else o += "\nPrompt (unchanged):\n" + t->prompt + "\n";
+  if (!next_sched.empty()) o += "\nCurrent schedule: " + schedule_of(*t) + "\nNew schedule: " + next_sched + "\n";
+  else o += "\nSchedule (unchanged): " + schedule_of(*t) + "\n";
+  if (!prompt.empty()) o += "\nThis task's standing approvals will be cleared.";
+  act.summary = trim(o);
+  return act;
+}
+
+std::string Tasks::apply_edit(const Action &act, time_t now) {
+  if (act.tool != kEditTask || !act.error.empty()) return "Error: invalid task change.";
+  Action again = plan_edit({kEditTask, {{"task", act.a}, {"prompt", act.b}, {"schedule", act.c}}});
+  if (!again.error.empty() || again.summary != act.summary) return "Error: the task changed before you confirmed.";
+  Task *t = find(std::atoi(act.a.c_str()));
+  if (!act.c.empty()) {
+    std::string err = edit(t->id, act.c, now);
+    if (!err.empty()) return "Error: " + err;
+  }
+  if (!act.b.empty()) set_prompt(*t, act.b);
+  save();
+  return "Updated task " + describe(*t) + (act.b.empty() ? "" : "\nIts standing approvals were cleared.");
+}
+
+std::string Tasks::listing() const {
+  std::string o;
+  for (auto &t : list) {
+    std::string p = t.prompt.size() > 300 ? t.prompt.substr(0, 300) + "..." : t.prompt;
+    std::string l = std::to_string(t.id) + ". [" + schedule_of(t) + (t.paused ? ", paused" : "") + "] " + p + "\n";
+    if (o.size() + l.size() > 2400) {
+      o += "...\n";
+      break;
+    }
+    o += l;
+  }
+  return o;
+}
+
+static std::string padded_words(const std::string &text) {
+  std::string l = " ";
+  for (unsigned char c : lower(text)) {
+    if ((c >= 'a' && c <= 'z') || is_digit((char)c) || c >= 0x80) l += (char)c;
+    else if (l.back() != ' ') l += ' ';
+  }
+  return l + ' ';
+}
+
+bool about_tasks(const std::string &text, const std::vector<Task> &list) {
+  if (list.empty()) return false;
+  std::string l = padded_words(text);
+  for (const char *w : {"task", "tasks", "reminder", "reminders", "schedule", "reschedule", "scheduled", "recurring"})
+    if (l.find(std::string(" ") + w + " ") != std::string::npos) return true;
+  return false;
+}
+
+bool asks_change(const std::string &text) {
+  std::string l = padded_words(text);
+  for (const char *w : {"change", "edit", "update", "modify", "alter", "adjust", "set", "make", "move", "switch",
+                        "replace", "reschedule", "rename", "rewrite", "instead", "increase", "decrease", "reduce",
+                        "shorten", "lengthen", "push", "shift", "swap", "turn", "fix", "correct", "should",
+                        "every", "daily", "hourly", "at"})
+    if (l.find(std::string(" ") + w + " ") != std::string::npos) return true;
+  return false;
+}
+
 void Tasks::set_prompt(Task &t, const std::string &prompt) {
   if (prompt == t.prompt) return;
   t.prompt = prompt;
@@ -253,6 +452,7 @@ void Tasks::remove(int id) {
 }
 
 void Tasks::enqueue(int id, const ToolCall &call) {
+  if (call.name == kEditTask) return;
   for (auto &q : queue)
     if (q.task == id && q.call.name == call.name && q.call.args == call.args) return;
   queue.push_back({id, call});
@@ -383,7 +583,7 @@ std::string action_key(const Action &a) {
 }
 
 bool is_approved(const Task &t, const Action &a) {
-  if (!a.error.empty()) return false;
+  if (!a.error.empty() || a.tool == kEditTask) return false;
   std::string k = action_key(a);
   return std::find(t.approved.begin(), t.approved.end(), k) != t.approved.end();
 }

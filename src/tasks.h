@@ -38,6 +38,12 @@ struct Tasks {
   // Changes a task's prompt or schedule. Returns "" or an error.
   std::string edit(int id, const std::string &spec, time_t now);
   void set_prompt(Task &t, const std::string &prompt);
+  // Checks an edit_task call and describes the change. Nothing changes until apply_edit.
+  Action plan_edit(const ToolCall &call);
+  // Applies a change from plan_edit. Returns the result, or "Error: ...".
+  std::string apply_edit(const Action &act, time_t now);
+  // The task list shown to the model when the user talks about tasks.
+  std::string listing() const;
   Task *due(time_t now);
   void advance(Task &t, time_t now);
   void remove(int id);
@@ -49,6 +55,10 @@ struct Tasks {
 };
 
 std::string describe(const Task &t);
+// Whether a chat message is about the user's tasks.
+bool about_tasks(const std::string &text, const std::vector<Task> &list);
+// Whether a chat message asks for a change.
+bool asks_change(const std::string &text);
 std::string action_key(const Action &a);
 bool is_approved(const Task &t, const Action &a);
 // Returns the end of a progress file, or "" if it cannot be read.

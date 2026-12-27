@@ -92,6 +92,7 @@ struct ChatTemplate::Impl {
   std::unique_ptr<Tmpl> base, tool;
   std::string src, bos, eos;
   json tools = json::parse(tools_json());
+  json chat_tools = json::parse(tools_json(true));
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -134,11 +135,11 @@ ChatTemplate::ChatTemplate(const std::string &src, const std::string &tool_src, 
 ChatTemplate::~ChatTemplate() = default;
 
 std::vector<PromptPart> ChatTemplate::render(const std::string &system, const std::vector<const Message *> &turns,
-                                             bool tools, bool think) {
+                                             bool tools, bool think, bool task_tool) {
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
   bool python = t->src.find("List of tools: [") != std::string::npos;
   bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
-  std::string sys = tools && !native_tools ? with_tools(system) : system;
+  std::string sys = tools && !native_tools ? with_tools(system, task_tool) : system;
 
   auto build = [&](bool structured) {
     json msgs = json::array();
@@ -201,7 +202,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     inp["messages"] = msgs;
     inp["add_generation_prompt"] = true;
     inp["enable_thinking"] = think;
-    if (structured) inp["tools"] = impl_->tools;
+    if (structured) inp["tools"] = task_tool ? impl_->chat_tools : impl_->tools;
 
     jinja::context ctx(t->src);
     jinja::global_from_json(ctx, inp, true);
@@ -223,7 +224,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     std::fprintf(stderr, "matrixchat: chat template error: %s\n", e.what());
   }
   if (native_tools) {
-    sys = with_tools(system);
+    sys = with_tools(system, task_tool);
     try {
       return build(false);
     } catch (const std::exception &) {

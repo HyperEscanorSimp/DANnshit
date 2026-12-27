@@ -466,6 +466,11 @@ struct App {
       if (cut_off_tool_call(raw)) task_log += kCutOff + std::string("\n"), task_failed = true;
       return end_task();
     }
+    if (call.name == kEditTask) {
+      task_log += "Action failed (edit_task): background tasks cannot edit tasks.\n";
+      task_failed = true;
+      return end_task();
+    }
     if (++task_steps > 5) {
       task_log += "Stopped after 5 actions.\n";
       return end_task();
@@ -745,9 +750,31 @@ struct App {
 
   bool busy() const { return active >= 0 || confirming || working; }
 
+  bool task_tool_on = false;
+
   void start_reply() {
     stopped = false;
-    llm->generate(system_prompt(), msgs, store.cfg.tools);
+    task_tool_on = false;
+    std::vector<Message> history = msgs;
+    if (store.cfg.tools && !tasks.list.empty()) {
+      int last = -1, prev = -1;
+      for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
+        if (history[i].role == Role::User) (last < 0 ? last : prev) = i;
+      if (last >= 0) {
+        const std::string &ask = history[last].text;
+        bool here = about_tasks(ask, tasks.list);
+        bool change = asks_change(ask);
+        bool follow_up = !here && change && ask.size() < 120 && prev >= 0 && about_tasks(history[prev].text, tasks.list);
+        if (here || follow_up) {
+          task_tool_on = change;
+          history[last].text += "\n\n[Existing tasks:\n" + tasks.listing() +
+                                (change ? "If the user asks to change one of these tasks, call edit_task with its number. "
+                                          "Put a new prompt in prompt and a new schedule in schedule.]"
+                                        : "]");
+        }
+      }
+    }
+    llm->generate(system_prompt(), history, store.cfg.tools, 0, task_tool_on);
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
     dirty = true;
@@ -772,6 +799,16 @@ struct App {
       return;
     }
     tool_steps++;
+    if (call.name == kEditTask) {
+      pending = tasks.plan_edit(call);
+      if (!task_tool_on) pending.error = "Tasks can only be edited when you ask about them in chat.";
+      if (!pending.error.empty()) return action_done("Error: " + pending.error);
+      // Task changes always need confirmation.
+      confirming = true;
+      panel_off = 0;
+      confirm_at = time_s;
+      return;
+    }
     pending = plan_action(call);
     if (!pending.error.empty()) {
       action_done("Error: " + pending.error);
@@ -832,11 +869,18 @@ struct App {
       }
       return;
     }
+    if (pending.tool == kEditTask) {
+      int id = std::atoi(pending.a.c_str());
+      std::string res = tasks.apply_edit(pending, time(nullptr));
+      if (res.rfind("Error: ", 0) != 0 && !pending.b.empty() && task_id == id) abort_task();
+      return action_done(res);
+    }
     run_pending();
   }
 
   void action_done(const std::string &result) {
     if (result.rfind("Error: ", 0) != 0) {
+      if (pending.tool == kEditTask) return finish_action(result, false);
       bool more = true;
       if (writes_file(pending.tool)) {
         more = false;
@@ -848,8 +892,9 @@ struct App {
       }
       return finish_action(result, more);
     }
-    bool stop = writes_file(pending.tool);
-    if (pending.tool == "edit_file" && !chat_edit_retried) chat_edit_retried = true, stop = false;
+    bool stop = writes_file(pending.tool) || pending.tool == kEditTask;
+    if ((pending.tool == "edit_file" || (pending.tool == kEditTask && task_tool_on)) && !chat_edit_retried)
+      chat_edit_retried = true, stop = false;
     finish_action(result, false);
     notice("Action failed (" + pending.tool + "): " + result.substr(7));
     if (!stop) start_reply();
@@ -1842,6 +1887,7 @@ struct App {
     cv.rect(px + 2, py + 2, pw - 4, ph - 4, 0x031208);
     cv.text(small, review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
                    : !delete_target.empty() ? "Delete this model?"
+                   : pending.tool == kEditTask ? (panel_max ? "Change this task? (scroll to read all)" : "Change this task?")
                    : panel_max            ? "Allow this action? (scroll to read all)"
                                           : "Allow this action on your PC?",
             px + 20,
@@ -1858,7 +1904,7 @@ struct App {
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
-    cv.text(small, delete_target.empty() ? "[Y] Run" : "[Y] Delete", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
     cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
     cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
