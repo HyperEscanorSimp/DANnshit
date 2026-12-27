@@ -598,3 +598,43 @@ void Peers::discover(std::function<void(int)> done) {
         if (done) done(n);
       });
 }
+
+std::vector<string> parse_subtasks(const string &text) {
+  std::vector<string> raw, out;
+  string t = trim(text);
+  if (!t.empty() && t[0] == '[') {
+    try {
+      json j = json::parse(t);
+      for (const json &e : j)
+        if (e.is_string()) raw.push_back(e.get<string>());
+    } catch (const std::exception &) {
+    }
+  }
+  if (raw.empty()) {
+    char sep = t.find('\n') != string::npos ? '\n' : t.find(';') != string::npos ? ';' : '|';
+    std::istringstream in(t);
+    string line;
+    while (std::getline(in, line, sep)) raw.push_back(line);
+  }
+  for (string s : raw) {
+    s = trim(s);
+    size_t i = 0;
+    while (i < s.size() && isdigit((unsigned char)s[i])) i++;
+    if (i > 0 && i < s.size() && (s[i] == '.' || s[i] == ')' || s[i] == ':')) s = trim(s.substr(i + 1));
+    else if (!s.empty() && (s[0] == '-' || s[0] == '*')) s = trim(s.substr(1));
+    while (!s.empty() && s[0] == '/') s.erase(0, 1);
+    if (s.size() < 3) continue;
+    if (s.size() > 1500) s.resize(1500);
+    if (std::find(out.begin(), out.end(), s) == out.end() && out.size() < 6) out.push_back(s);
+  }
+  return out;
+}
+
+bool asks_split(const string &text) {
+  string l = lower(text);
+  for (const char *k : {"subtask", "sub-task", "sub task", "subagent", "sub-agent", "sub agent", "split this", "split the",
+                        "split up", "split into", "in parallel", "across my", "across the peers", "across peers",
+                        "delegate", "divide this", "divide the work"})
+    if (l.find(k) != string::npos) return true;
+  return false;
+}

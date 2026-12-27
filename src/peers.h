@@ -86,3 +86,7 @@ class Peers {
   std::vector<std::function<void()>> ready_;
   bool quit_ = false;
 };
+
+// Reads the subtasks a model listed, one per line.
+std::vector<std::string> parse_subtasks(const std::string &text);
+bool asks_split(const std::string &text);

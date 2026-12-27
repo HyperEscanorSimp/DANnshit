@@ -233,6 +233,10 @@ DAN instances on different machines can work together when they share an access 
 
 Peer traffic is encrypted and authenticated with a key derived from the access code, and only machines on the same link can connect. A peer's request runs in its own conversation through the same queue and follows the same rules as a remote request: every PC action needs confirmation, which you can give on either machine, and peers cannot run commands.
 
+## Subagents
+
+`/split <work>` asks DAN to divide work into subtasks. You can also ask in chat, such as "split planning my trip into subtasks." DAN shows the subtasks and where each will run, and starts them after you confirm. Subtasks are shared between this computer and any connected peers. Say "locally" to keep them on this computer or "on peers" to send them all to peers. Each subtask runs in its own conversation, and DAN combines the results when they finish. `/split` shows progress and `/split cancel` stops them.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.

@@ -345,6 +345,14 @@ static void test_peers(const std::string &dir) {
   CHECK(b.key == a.key && b.port == 18766);
 }
 
+static void test_split() {
+  auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
+  CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
+  CHECK(parse_subtasks("[\"one thing\", \"two things\"]").size() == 2);
+  CHECK(parse_subtasks("do this; do that").size() == 2);
+  CHECK(asks_split("Split this work into subtasks") && !asks_split("hello there"));
+}
+
 static void test_specs() {
   const int64_t mb = 1000000;
   Specs s;
@@ -540,6 +548,7 @@ int main() {
   test_edit_tool(dir);
   test_update(dir);
   test_peers(dir);
+  test_split();
   test_specs();
   test_vision(dir);
   {

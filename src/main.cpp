@@ -347,6 +347,7 @@ struct App {
     DoneActions done;
     int chat = 0;  // the chat this belongs to
     std::string job;  // an isolated job
+    bool combine = false, merge = false;
   };
   std::vector<Waiting> waiting;
   std::string urgent;     // priority input to run as soon as the current operation pauses
@@ -510,6 +511,7 @@ struct App {
     w.kind = Waiting::Chat;
     w.chat = store.chat;
     if (job) w.job = job->id;
+    w.merge = chat_merge;
     w.msgs = std::move(chat_ctx);
     chat_ctx.clear();
     w.steps = tool_steps;
@@ -547,7 +549,9 @@ struct App {
   }
 
   void resume(Waiting w) {
+    if (w.kind == Waiting::Chat && w.combine) return combine(w);
     if (w.kind == Waiting::Chat) {
+      combining = w.merge;
       if (!w.job.empty()) {
         auto j = find_job(w.job);
         if (!j) return;
@@ -1023,10 +1027,11 @@ struct App {
     if (call.name == kSwitchVision) return plan_vision_switch(call);
     if (call.name == kAddVisionType) return plan_vision_type(call);
     if (call.name == kGetModel) return plan_get_model();
+    if (call.name == kSplit) return plan_split(call);
     return plan_action(call);
   }
 
-  void begin_chat(bool remote_req = false) {
+  void begin_chat(bool remote_req = false, bool go = true) {
     chat_remote = remote_req;
     chat_ctx.clear();
     for (auto &m : msgs)
@@ -1035,16 +1040,23 @@ struct App {
     chat_edit_retried = false;
     chat_done = DoneActions();
     chat_resumed = false;
-    start_reply();
+    if (go) start_reply();
   }
 
   void start_reply() {
-    if (pausing) return park_chat();
+    bool merge = combining;
+    combining = false;
+    if (pausing) {
+      if (merge) chat_merge = true;
+      return park_chat();
+    }
     stopped = false;
     task_tool_on = model_tool_on = false;
     extra_tools = 0;
     std::vector<Message> history = chat_ctx;
-    if (store.cfg.tools) {
+    chat_merge = merge;
+    bool use_tools = store.cfg.tools && !merge;
+    if (use_tools) {
       int last = -1, prev = -1;
       for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
         if (history[i].role == Role::User) (last < 0 ? last : prev) = i;
@@ -1057,7 +1069,7 @@ struct App {
           follow_up = find_model(list, ask, err) >= 0 || asks_model_switch("switch to " + ask, list);
         }
         extra_tools = offer_extra_tools(history[last].text);
-        if (!(extra_tools & (kVisionToolOn | kGetModelToolOn)) && (follow_up || asks_model_switch(ask, list))) {
+        if (!(extra_tools & (kVisionToolOn | kGetModelToolOn | kSplitToolOn)) && (follow_up || asks_model_switch(ask, list))) {
           model_tool_on = true;
           std::string o = "\n\n[Installed models:\n";
           for (size_t i = 0; i < list.size() && i < 30; i++)
@@ -1066,7 +1078,7 @@ struct App {
         }
       }
     }
-    if (store.cfg.tools && !tasks.list.empty()) {
+    if (use_tools && !job && !tasks.list.empty()) {
       int last = -1, prev = -1;
       for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
         if (history[i].role == Role::User) (last < 0 ? last : prev) = i;
@@ -1100,7 +1112,7 @@ struct App {
 
   void handle_tool_call(const std::string &raw) {
     ToolCall call;
-    if (!store.cfg.tools) return;
+    if (!store.cfg.tools || chat_merge) return;
     if (!parse_tool_call(raw, call)) {
       if (cut_off_tool_call(raw)) notice(kCutOff);
       return;
@@ -1127,6 +1139,7 @@ struct App {
       if (call.name == kClick && !(extra_tools & kClickToolOn)) pending.error = "Clicks can only be made when you ask for one in chat.";
       if ((call.name == kSwitchVision || call.name == kAddVisionType) && !(extra_tools & kVisionToolOn))
         pending.error = "Vision models can only be changed when you ask about them in chat.";
+      if (call.name == kSplit && !(extra_tools & kSplitToolOn)) pending.error = "Work can only be split when you ask for it in chat.";
       if (call.name == kGetModel && !(extra_tools & kGetModelToolOn))
         pending.error = "Models can only be downloaded when you ask for it in chat.";
       if (!pending.error.empty()) return action_done("Error: " + pending.error);
@@ -1197,6 +1210,11 @@ struct App {
   int offer_extra_tools(std::string &text) {
     std::string ask = text;
     int flags = 0;
+    if (job && job->local) return 0;
+    if (!job && asks_split(ask)) {
+      text += "\n\n[Call split_work with two to six independent subtasks, one per line. Do not do the work yourself.]";
+      return kSplitToolOn;
+    }
     std::string id = mentioned_repo(ask);
     if (!id.empty()) {
       text += "\n\n[To download the model from " + id + " on Hugging Face and switch to it, call download_model with repo " + id + ".]";
@@ -1622,7 +1640,7 @@ struct App {
   // Work that runs in its own conversation, such as a request from a peer.
   struct Job {
     std::string id, from, text, result;
-    bool done = false, remote = true;
+    bool done = false, remote = true, local = false;
     std::vector<Message> shown;
     std::function<void(const std::string &)> after;
   };
@@ -1809,7 +1827,7 @@ struct App {
       return json::object({{"id", j->id}}).dump_safe();
     }
     auto j = find_job(jstr(q, "id"));
-    if (!j || !j->remote) return fail("That request is no longer known.");
+    if (!j || !j->remote || j->local) return fail("That request is no longer known.");
     bool live = job == j;
     if (op == "result") {
       json o = json::object({{"done", j->done}});
@@ -1963,7 +1981,7 @@ struct App {
       peers.stop();
       peers.mode = "off";
       peers.save();
-      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return !w.job.empty() && w.remote; }),
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [this](const Waiting &w) { return !w.job.empty() && w.remote && !(find_job(w.job) && find_job(w.job)->local); }),
                     waiting.end());
       auto out = outgoing;
       for (auto &o : out) finish_out(o, "Peers were turned off.", false);
@@ -2034,6 +2052,159 @@ struct App {
       return notice("No peer is waiting for confirmation.");
     }
     notice(usage);
+  }
+
+  // ---------- Subagents ----------
+
+  struct Sub {
+    std::string text, where, result;
+    bool done = false;
+    std::string job;
+  };
+  struct Split {
+    std::string ask;
+    int chat = 0;
+    bool remote = false;
+    std::vector<Sub> subs;
+    std::vector<int> peer;  // index into the peers used, -1 for local
+    std::vector<Peer> peers;
+  };
+  std::shared_ptr<Split> split, planned;
+
+  Action plan_split(const ToolCall &call) {
+    Action act;
+    act.tool = kSplit;
+    auto parts = parse_subtasks(arg_of(call, "subtasks"));
+    if (split) act.error = "Subtasks are already running. /split cancel stops them.";
+    else if (parts.size() < 2) act.error = "Give at least two subtasks, one per line.";
+    if (!act.error.empty()) return act;
+    auto s = std::make_shared<Split>();
+    s->ask = last_ask(chat_ctx);
+    s->chat = store.chat;
+    s->remote = chat_remote;
+    std::string l = lower(s->ask);
+    bool local_only = l.find("locally") != std::string::npos || l.find("local only") != std::string::npos ||
+                      l.find("on this machine") != std::string::npos || l.find("on this computer") != std::string::npos;
+    bool peers_only = l.find("on peers") != std::string::npos || l.find("on my peers") != std::string::npos ||
+                      l.find("on the peers") != std::string::npos || l.find("on other machines") != std::string::npos;
+    if (peers.on() && !local_only && !chat_remote)
+      for (auto &p : peers.list)
+        if (p.up && peers.allowed(p.addr)) s->peers.push_back(p);
+    std::vector<int> slots;
+    if (!(peers_only && !s->peers.empty())) slots.push_back(-1);
+    for (size_t i = 0; i < s->peers.size(); i++) slots.push_back((int)i);
+    std::string o;
+    for (size_t i = 0; i < parts.size(); i++) {
+      int slot = slots[i % slots.size()];
+      Sub x;
+      x.text = parts[i];
+      x.where = slot < 0 ? "this computer" : s->peers[slot].name;
+      s->subs.push_back(x);
+      s->peer.push_back(slot);
+      o += (i ? "\n" : "") + std::to_string(i + 1) + ". [" + x.where + "] " + x.text;
+    }
+    planned = s;
+    act.a = arg_of(call, "subtasks");
+    act.summary = o;
+    return act;
+  }
+
+  void start_split(std::shared_ptr<Split> s) {
+    split = s;
+    for (size_t i = 0; i < s->subs.size(); i++) {
+      std::string text = "Do this subtask and give the result directly: " + s->subs[i].text;
+      if (s->peer[i] >= 0) {
+        ask_peer(s->peers[s->peer[i]], text, [this, s, i](const std::string &r, bool ok) {
+          sub_done(s, i, ok ? r : "Failed: " + r);
+        });
+      } else {
+        auto j = std::make_shared<Job>();
+        j->id = random_hex(8);
+        j->text = text;
+        j->from = "subtask " + std::to_string(i + 1);
+        j->remote = s->remote;
+        j->local = true;
+        j->after = [this, s, i](const std::string &r) { sub_done(s, i, r); };
+        s->subs[i].job = j->id;
+        queue_job(j);
+      }
+    }
+  }
+
+  void sub_done(std::shared_ptr<Split> s, size_t i, const std::string &r) {
+    if (split != s) return;
+    s->subs[i].result = r;
+    s->subs[i].done = true;
+    size_t n = 0;
+    for (auto &x : s->subs) n += x.done;
+    if (n < s->subs.size()) {
+      bool was = to_stash;
+      to_stash = true;
+      notice("Subtask " + std::to_string(i + 1) + " finished on " + s->subs[i].where + " (" + std::to_string(n) + "/" +
+             std::to_string(s->subs.size()) + ").");
+      to_stash = was;
+      return;
+    }
+    split.reset();
+    std::string all;
+    size_t each = std::max<size_t>(300, 5000 / s->subs.size());
+    for (size_t k = 0; k < s->subs.size(); k++) {
+      std::string res = s->subs[k].result;
+      if (res.size() > each) res = res.substr(0, each) + "...";
+      all += "Subtask " + std::to_string(k + 1) + " (" + s->subs[k].where + "): " + s->subs[k].text + "\n" + res + "\n\n";
+    }
+    Waiting w;
+    w.kind = Waiting::Chat;
+    w.chat = s->chat;
+    w.remote = s->remote;
+    w.input = trim(all);
+    w.combine = true;
+    waiting.push_back(std::move(w));
+  }
+
+  void combine(Waiting &w) {
+    Message m{Role::Tool, w.input, 0, ""};
+    refresh_view(m, false);
+    m.shown = m.view.size();
+    store.append_history(m);
+    msgs.push_back(m);
+    begin_chat(w.remote, false);
+    chat_ctx.push_back({Role::User, "Combine these subtask results into one answer to my request. Do not run any actions.", 0, ""});
+    combining = true;
+    start_reply();
+  }
+  bool combining = false, chat_merge = false;
+
+  void split_command(const std::string &arg) {
+    std::string a = lower(arg);
+    if (a.empty()) {
+      if (!split) return notice("Usage: /split <work> splits work into subtasks that run here and on peers. /split cancel stops them.");
+      std::string o = "Subtasks:";
+      for (size_t i = 0; i < split->subs.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". [" + split->subs[i].where + "] " + (split->subs[i].done ? "done: " : "running: ") +
+             brief(split->subs[i].text);
+      return notice(o);
+    }
+    if (a == "cancel" || a == "stop") {
+      if (!split) return notice("No subtasks are running.");
+      auto s = split;
+      split.reset();
+      for (auto &x : s->subs)
+        waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [&](const Waiting &w) { return !x.job.empty() && w.job == x.job; }),
+                      waiting.end());
+      if (job && job->local) {
+        if (active >= 0) stop_reply();
+        else if (confirming) decide(false);
+      }
+      return notice("Stopped the subtasks.");
+    }
+    if (split) return notice("Subtasks are already running. /split cancel stops them.");
+    if (!store.cfg.tools) return notice("PC actions are off. /tools on turns them on.");
+    if (llm->state() != LlmState::Ready) return notice("Load a model first.");
+    std::string line = "Split this work into subtasks: " + arg;
+    msgs.push_back({Role::User, line, line.size(), line});
+    store.append_history(msgs.back());
+    begin_chat();
   }
 
   // ---------- Remote access ----------
@@ -2331,6 +2502,13 @@ struct App {
         finish_action("The user declined this action: " + brief(pending.summary), false);
       }
       return;
+    }
+    if (pending.tool == kSplit) {
+      auto s = planned;
+      planned.reset();
+      if (!s) return action_done("Error: the subtasks are gone.");
+      action_done("Started " + std::to_string(s->subs.size()) + " subtasks.");
+      return start_split(s);
     }
     if (pending.tool == kGetModel) {
       if (dl.active()) return action_done("Error: a download is already running.");
@@ -3320,6 +3498,11 @@ struct App {
                (task_gen ? eta_text() : "") + "  (Esc to stop)";
     }
     if (remote.on()) status = "[remote on]  " + status;
+    if (split) {
+      int n = 0;
+      for (auto &x : split->subs) n += x.done;
+      status = "[subtasks " + std::to_string(n) + "/" + std::to_string(split->subs.size()) + "]  " + status;
+    }
     if (!outgoing.empty()) status = "[" + std::to_string(outgoing.size()) + " on peers]  " + status;
     if (job) status = "[" + job->from + "]  " + status;
     if (!waiting.empty()) status = "[" + std::to_string(waiting.size()) + " queued]  " + status;
@@ -3408,6 +3591,7 @@ struct App {
                    : pending.tool == kSwitchModel ? "Switch to this model?"
                    : pending.tool == kClick ? "Click here?"
                    : pending.tool == kGetModel ? "Download this model?"
+                   : pending.tool == kSplit ? "Run these subtasks?"
                    : pending.tool == kSwitchVision ? "Switch to this vision model?"
                    : pending.tool == kAddVisionType ? "Add this vision model type?"
                    : pending.tool == kEditTask ? (panel_max ? "Change this task? (scroll to read all)" : "Change this task?")
@@ -3494,6 +3678,7 @@ struct App {
       waiting.erase(std::remove_if(waiting.begin(), waiting.end(),
                                    [id](const Waiting &q) { return q.chat == id && (q.kind == Waiting::Chat || q.kind == Waiting::Input); }),
                     waiting.end());
+      if (split && split->chat == id) split_command("cancel");
       bool here = id == store.chat;
       store.delete_chat(id);
       if (here) show_chat();
@@ -3599,6 +3784,11 @@ struct App {
         run("Retry", "/retry");
         run("Copy last reply", "/copy");
         fill("Save last reply", "/save ");
+        fill("Split into subtasks", "/split ");
+        if (split) {
+          run("Subtask status", "/split");
+          run("Stop subtasks", "/split cancel");
+        }
         run("Queue", "/queue");
         if (!waiting.empty()) run("Clear queue", "/queue clear");
         if (more("Memory")) {
@@ -4357,6 +4547,7 @@ struct App {
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
           "/upgrade chat|vision  offer a better model that fits this computer\n"
+          "/split [work]      split work into subtasks run here and on peers (/split cancel)\n"
           "/peer tailscale|wired|off  link DAN instances that share an access code\n"
           "/peer code <code>  set the shared access code\n"
           "/peer ask <n> <message>  send a request to a peer\n"
@@ -4502,6 +4693,8 @@ struct App {
         if (!pending.error.empty()) notice(pending.error);
         else find_target(true);
       }
+    } else if (cmd == "/split") {
+      split_command(arg);
     } else if (cmd == "/peer" || cmd == "/peers") {
       peer_command(arg);
     } else if (cmd == "/remote") {
@@ -4515,6 +4708,7 @@ struct App {
         }
         if (!waiting.empty()) tasks.save();
         waiting.clear();
+        split.reset();
         notice("Queue cleared.");
       } else if (waiting.empty()) {
         notice("Nothing is queued.");
@@ -4606,6 +4800,7 @@ struct App {
       clear_sel();
       waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [this](const Waiting &w) { return w.kind == Waiting::Chat && w.job.empty() && w.chat == store.chat; }),
                     waiting.end());
+      if (split && split->chat == store.chat) split_command("cancel");
       msgs.clear();
       store.clear_history();
       scroll = 0;
@@ -4726,7 +4921,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/task", "/tasks", "/template",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/split", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/vision"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -4792,7 +4987,7 @@ struct App {
         return;
       }
       bool chat_cmd = c == "/chat" || c == "/chats" || c == "/new";
-      if (c == "/remote" || c == "/profile" || c == "/peer" || c == "/peers" || (chat_cmd && !busy() && !priority && urgent.empty())) {
+      if (c == "/remote" || c == "/profile" || (c == "/split" && (lower(line) == "/split" || lower(line) == "/split cancel" || lower(line) == "/split stop")) || c == "/peer" || c == "/peers" || (chat_cmd && !busy() && !priority && urgent.empty())) {
         input.clear();
         cursor = 0;
         to_stash = true;

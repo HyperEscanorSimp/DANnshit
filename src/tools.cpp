@@ -86,6 +86,9 @@ const Tool kVisionTypeTool = {"add_vision_type", "Add a new type of vision model
 const Tool kGetModelTool = {"download_model", "Download a model from a Hugging Face repository and switch to it. The app picks the file that best fits this computer.",
                             "repo", "The Hugging Face repository as owner/name.", nullptr, nullptr};
 
+const Tool kSplitTool = {"split_work", "Split the user's request into independent subtasks that run separately, here or on other DAN instances.",
+                         "subtasks", "Two to six self-contained subtasks, one per line.", nullptr, nullptr};
+
 string q(const string &s) { return "\"" + s + "\""; }
 
 string schema(const Tool &t) {
@@ -627,6 +630,7 @@ static vector<string> tool_list(int chat_tools) {
   if (chat_tools & kClickToolOn) add(kClickTool);
   if (chat_tools & kVisionToolOn) add(kVisionSwitchTool), add(kVisionTypeTool);
   if (chat_tools & kGetModelToolOn) add(kGetModelTool);
+  if (chat_tools & kSplitToolOn) add(kSplitTool);
   return v;
 }
 
