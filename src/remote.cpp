@@ -13,6 +13,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sstream>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -226,8 +227,9 @@ string tailscale_address() {
 
 Remote::~Remote() { stop(); }
 
-void Remote::load(const string &config_dir) {
+void Remote::load(const string &config_dir, const string &data_dir) {
   path_ = config_dir + "/remote";
+  log_ = (data_dir.empty() ? config_dir : data_dir) + "/remote-signins.log";
   std::ifstream f(path_);
   string line;
   while (std::getline(f, line)) {
@@ -295,14 +297,93 @@ void Remote::stop() {
 
 string Remote::url() const { return on() ? "http://" + host_ + ":" + std::to_string(port) + "/" : ""; }
 
+static string digest(const string &s) {
+  Sha256 h;
+  h.add(s.data(), s.size());
+  return h.finish();
+}
+
+bool Remote::contains_key(const string &text) const {
+  if (hash.empty()) return false;
+  std::vector<string> words;
+  std::istringstream in(text);
+  string w;
+  while (in >> w) {
+    while (!w.empty() && string(".,;:!?\"'()").find(w.back()) != string::npos) w.pop_back();
+    while (!w.empty() && string("\"'(").find(w.front()) != string::npos) w.erase(0, 1);
+    if (!w.empty()) words.push_back(w);
+  }
+  if (!seen_.empty()) {
+    if (same(digest(text), seen_)) return true;
+    for (size_t i = 0; i < words.size(); i++) {
+      string run;
+      for (size_t j = i; j < words.size() && j < i + 8; j++) {
+        run += (j > i ? " " : "") + words[j];
+        if (same(digest(run), seen_)) return true;
+      }
+    }
+    return false;
+  }
+  if (text.size() <= 64 && check_key(text, hash)) return true;
+  int tries = 0;
+  for (auto &x : words) {
+    if (x.size() < 8 || x == text || x[0] == '/') continue;
+    int odd = 0;
+    for (unsigned char ch : x)
+      if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '@' || ch == '!' || ch == '#') odd++;
+    if (!odd && x.size() < 14) continue;
+    if (++tries > 4) break;
+    if (check_key(x, hash)) return true;
+  }
+  return false;
+}
+
 void Remote::set_key(const string &key) {
   hash = hash_key(key);
+  seen_ = digest(key);
   sessions_.clear();
   failures_ = 0;
   locked_until_ = 0;
 }
 
-string Remote::login(const string &key, time_t now, string &error, int &status) {
+std::vector<string> Remote::sign_ins(size_t n) const {
+  std::vector<string> v;
+  std::ifstream f(log_);
+  string line;
+  while (std::getline(f, line))
+    if (!line.empty()) v.push_back(line);
+  if (v.size() > n) v.erase(v.begin(), v.end() - n);
+  return v;
+}
+
+void Remote::clear_sign_ins() { unlink(log_.c_str()); }
+
+// Records only the time, address and outcome of an attempt.
+void Remote::log_sign_in(time_t now, const string &peer, bool ok) {
+  if (log_.empty()) return;
+  char when[32];
+  tm t{};
+  localtime_r(&now, &t);
+  strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &t);
+  string addr;
+  for (unsigned char ch : peer)
+    if ((ch >= '0' && ch <= '9') || ch == '.' || ch == ':' || (ch >= 'a' && ch <= 'f')) addr += (char)ch;
+  if (addr.empty()) addr = "unknown";
+  auto v = sign_ins(199);
+  v.push_back(string(when) + "  " + addr + "  " + (ok ? "success" : "failure"));
+  string s;
+  for (auto &l : v) s += l + "\n";
+  string tmp = log_ + ".tmp";
+  unlink(tmp.c_str());
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) return;
+  bool done = write(fd, s.data(), s.size()) == (ssize_t)s.size();
+  close(fd);
+  if (done) rename(tmp.c_str(), log_.c_str());
+  else unlink(tmp.c_str());
+}
+
+string Remote::login(const string &key, time_t now, string &error, int &status, const string &peer) {
   if (now < locked_until_) {
     status = 429;
     error = "Too many failed attempts. Try again in " + std::to_string(locked_until_ - now) + " seconds.";
@@ -311,6 +392,7 @@ string Remote::login(const string &key, time_t now, string &error, int &status) 
   if (key.empty() || key.size() > 512 || !check_key(key, hash)) {
     status = 401;
     error = "Wrong key.";
+    log_sign_in(now, peer, false);
     if (++failures_ >= 5) {
       int wait = 30 << std::min(failures_ - 5, 5);
       locked_until_ = now + std::min(wait, 900);
@@ -319,6 +401,8 @@ string Remote::login(const string &key, time_t now, string &error, int &status) 
     return "";
   }
   failures_ = 0;
+  seen_ = digest(key);
+  log_sign_in(now, peer, true);
   string s = random_hex(32);
   sessions_.push_back(s);
   if (sessions_.size() > 8) sessions_.erase(sessions_.begin());
@@ -354,13 +438,17 @@ void Remote::poll(const std::function<HttpReply(const HttpRequest &)> &handler) 
   if (fd_ < 0) return;
   time_t now = time(nullptr);
   for (;;) {
-    int c = accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    sockaddr_in sa{};
+    socklen_t sl = sizeof sa;
+    int c = accept4(fd_, (sockaddr *)&sa, &sl, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (c < 0) break;
     if (conns_.size() >= 32) {
       close(c);
       continue;
     }
-    conns_.push_back({c, "", "", 0, now});
+    char ip[INET_ADDRSTRLEN] = {0};
+    inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof ip);
+    conns_.push_back({c, "", "", 0, now, ip});
   }
   for (size_t i = 0; i < conns_.size();) {
     Conn &c = conns_[i];
@@ -411,6 +499,7 @@ void Remote::poll(const std::function<HttpReply(const HttpRequest &)> &handler) 
         else if (len > 32000) c.out = encode(err(413, "Request too large."));
         else if (c.in.size() >= end + 4 + (size_t)len) {
           r.body = c.in.substr(end + 4, len);
+          r.peer = c.peer;
           c.out = encode(handler(r));
         }
       }

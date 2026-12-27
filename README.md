@@ -59,6 +59,8 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/memory` | Show long-term memory |
 | `/remember <fact>` | Save a fact |
 | `/forget <n>` or `/forget all` | Remove one memory or clear them all |
+| `/profile [text]` | Show or replace the short profile the AI knows about itself; `edit` opens it for changes and `reset` restores the default |
+| `/profile user [text]` | Show or set details about you that the AI knows; `edit` opens them and `clear` removes them |
 | `/personality [text]` | Show or change the personality; `reset` restores the default |
 | `/save <file>` | Save the last reply to a text file |
 | `/copy [n]` | Copy the last reply, or the nth most recent one |
@@ -173,10 +175,11 @@ Remote access lets you chat with DAN from a browser on another machine. It is of
 - `/remote tailscale` serves the page on your Tailscale network. `/remote local` serves it on this computer only (`127.0.0.1`). Add a port number to change the default of 8765, for example `/remote tailscale 9000`.
 - `/remote` shows whether it is on and the address to open.
 - `/remote off` turns it off and signs out every browser.
+- `/remote history` lists recent sign-in attempts with their time, address and whether they succeeded. `/remote history clear` erases the list. The keys people typed are never recorded.
 
 The first time you turn it on, the app generates a strong access key and shows it once. To choose your own key, type `/remote key <your key>`. The key is hidden while you type it and is stored only as a salted hash. The app warns you if the key is shorter than 16 characters. `/remote newkey` generates a new one. Changing the key signs out every browser.
 
-After five wrong keys in a row, sign-in is blocked for 30 seconds, and the wait doubles with each further failure, up to 15 minutes.
+After five wrong keys in a row, sign-in is blocked for 30 seconds, and the wait doubles with each further failure, up to 15 minutes. Attempts made while sign-in is blocked are turned away without being added to the history.
 
 Remote messages go into the same queue as messages typed in the desktop app. Any PC action from a remote message needs confirmation, even in folders you granted with `/permissions`. You can confirm it on the remote page or in the desktop app. The remote page cannot run commands such as `/permissions`, `/update` or `/model delete`, and remote actions cannot touch the app's settings, data or model files.
 
@@ -198,9 +201,11 @@ Tailscale encrypts the connection between your devices. DAN listens only on the 
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.
+- `~/.config/matrixchat/user-profile.txt`: details about you, up to 800 characters. Profiles refuse text that looks like a password or key.
+- `~/.config/matrixchat/profile.txt`: the short profile of the AI's name, abilities and main commands, up to 800 characters.
 - `~/.config/matrixchat/personality.txt`: the personality prompt.
 - `~/.config/matrixchat/remote`: remote access mode, port and the hashed access key.
-- `~/.local/share/matrixchat/`: conversation history, memory, recurring tasks and models.
+- `~/.local/share/matrixchat/`: conversation history, memory, recurring tasks, models and the remote sign-in history.
 
 ## Building
 

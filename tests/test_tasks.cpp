@@ -206,6 +206,7 @@ static void test_switch_model() {
   CHECK(!names_missing_model(m, "switch to a smaller model"));
   CHECK(!names_missing_model(m, "switch to model 2"));
   CHECK(asks_model_switch("switch to the Qwen model.", m));
+  CHECK(!asks_model_switch("Which command do I use to switch models?", m));
   CHECK(asks_model_switch("Switch to Qwen", m));
   CHECK(asks_model_switch("Can you change the model to LFM3?", m));
   CHECK(!asks_model_switch("What is the weather today?", m));

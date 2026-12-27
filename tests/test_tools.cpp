@@ -1,3 +1,4 @@
+#include "store.h"
 #include "permissions.h"
 #include "remote.h"
 #include "tools.h"
@@ -464,11 +465,16 @@ int main() {
 
     string e;
     int code = 0;
-    string s1 = r.login("correct horse battery", 1000, e, code);
+    string s1 = r.login("correct horse battery", 1000, e, code, "100.64.1.2");
+    auto log = r.sign_ins(10);
+    CHECK(log.size() == 1 && log[0].find("100.64.1.2  success") != string::npos);
     CHECK(!s1.empty() && code == 200 && r.authorized("Bearer " + s1));
     CHECK(!r.authorized("Bearer nope") && !r.authorized(""));
     for (int i = 0; i < 5; i++) CHECK(r.login("bad", 1000, e, code).empty() && code == 401);
     CHECK(r.login("correct horse battery", 1010, e, code).empty() && code == 429);
+    log = r.sign_ins(10);
+    CHECK(log.size() == 6 && log.back().find("failure") != string::npos);
+    for (auto &l : log) CHECK(l.find("bad") == string::npos && l.find("horse") == string::npos);
     CHECK(r.login("bad", 1031, e, code).empty() && code == 401);
     CHECK(r.login("correct horse battery", 1070, e, code).empty() && code == 429);
     CHECK(!r.login("correct horse battery", 1092, e, code).empty());
@@ -478,7 +484,44 @@ int main() {
     r.set_key("another long access key");
     CHECK(!r.authorized("Bearer " + s2));
     CHECK(r.login("correct horse battery", 1101, e, code).empty());
+    CHECK(r.contains_key("I use another long access key daily."));
+    CHECK(!r.contains_key("I like tea."));
+    Remote r3;
+    r3.hash = hash_key("matrix-remote-test-key", 100);
+    CHECK(r3.contains_key("I use matrix-remote-test-key."));
     CHECK(!r.login("another long access key", 1102, e, code).empty());
+  }
+  {
+    setenv("XDG_CONFIG_HOME", (home + "/pc").c_str(), 1);
+    setenv("XDG_DATA_HOME", (home + "/pd").c_str(), 1);
+    fs::create_directories(home + "/pc/matrixchat");
+    std::ofstream(home + "/pc/matrixchat/personality.txt") << "You are Matrix, a witty," << (kDefaultPersonality + 21) << "\n";
+    Store st;
+    st.init();
+    CHECK(st.personality == kDefaultPersonality);
+    CHECK(st.profile == kDefaultProfile && st.profile.size() < 500);
+    st.set_profile("Your name is Test.");
+    st.set_personality("You are Matrix, my custom helper.");
+    Store st2;
+    st2.init();
+    CHECK(st2.personality == "You are Matrix, my custom helper.");
+    CHECK(st2.profile == "Your name is Test.");
+    st2.set_profile(string(2000, 'x'));
+    CHECK(st2.profile.size() == kMaxProfile);
+    st2.set_user_profile("I am Sam and I build games.");
+    Store st3;
+    st3.init();
+    CHECK(st3.user_profile == "I am Sam and I build games.");
+    st3.set_user_profile("");
+    CHECK(!fs::exists(home + "/pc/matrixchat/user-profile.txt"));
+    CHECK(!looks_secret(kDefaultProfile));
+    CHECK(!looks_secret("I am Sam, I live in Austin and like chess."));
+    CHECK(looks_secret("my password is hunter2"));
+    CHECK(looks_secret("api key: abc"));
+    CHECK(looks_secret("use sk-abcdefghijklmnop1234"));
+    CHECK(looks_secret("key 82f69661785515328acd4b13899b85ca"));
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_DATA_HOME");
   }
   fs::remove_all(home);
   if (failures) {

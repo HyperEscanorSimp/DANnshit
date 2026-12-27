@@ -25,12 +25,14 @@ struct Config {
 struct Store {
   std::string config_dir, data_dir;
   Config cfg;
-  std::string personality;
+  std::string personality, profile, user_profile;
   std::vector<std::string> memory;
 
   void init();
   void save_config();
   void set_personality(const std::string &p);
+  void set_profile(const std::string &p);
+  void set_user_profile(const std::string &p);
   std::vector<Message> load_history();
   void append_history(const Message &m);
   void clear_history();
@@ -39,6 +41,11 @@ struct Store {
 };
 
 extern const char *const kDefaultPersonality;
+extern const char *const kDefaultProfile;
+// Keeps the profile short so every prompt stays quick to process.
+constexpr size_t kMaxProfile = 800;
+// Whether text appears to contain a password, API key or token.
+bool looks_secret(const std::string &text);
 std::string trim(const std::string &s);
 std::string lower(std::string s);
 std::string expand_path(const std::string &p);

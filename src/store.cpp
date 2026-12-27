@@ -8,10 +8,16 @@
 #include <sys/stat.h>
 
 const char *const kDefaultPersonality =
-    "You are Matrix, a witty, curious and candid AI companion running locally on the user's computer. "
+    "You are DAN, a witty, curious and candid AI companion running locally on the user's computer. "
     "You have a dry sense of humor and like to get to the heart of a question. "
     "Answer clearly and briefly in plain text, usually in two to four sentences. "
     "If you do not know something, say so.";
+
+const char *const kDefaultProfile =
+    "About this assistant: the assistant is called DAN. DAN can chat, remember facts, work with files, apps and PC "
+    "settings after the user confirms, and run scheduled tasks. Commands the user types into the app: /help lists all "
+    "commands, /memory and /remember <fact> manage memory, /task every 30m <prompt> or /task at 09:00 <prompt> "
+    "schedules a task, /tasks lists tasks, /model switches models, /permissions, /profile, /remote, /update.";
 
 std::string trim(const std::string &s) {
   size_t a = s.find_first_not_of(" \t\r\n");
@@ -84,6 +90,13 @@ static std::string unescape(const std::string &s) {
   return o;
 }
 
+static std::string clip_profile(std::string p) {
+  if (p.size() <= kMaxProfile) return p;
+  size_t n = kMaxProfile;
+  while (n > 0 && ((unsigned char)p[n] & 0xC0) == 0x80) n--;
+  return trim(p.substr(0, n));
+}
+
 void Store::init() {
   std::string home = env("HOME", ".");
   config_dir = env("XDG_CONFIG_HOME", home + "/.config") + "/matrixchat";
@@ -118,7 +131,14 @@ void Store::init() {
   if (!v2 || !file_exists(config_dir + "/config")) save_config();
 
   personality = trim(read_file(config_dir + "/personality.txt"));
-  if (personality.empty()) set_personality(kDefaultPersonality);
+  // The earlier default personality, which named the AI Matrix.
+  std::string old = kDefaultPersonality;
+  old.replace(0, 11, "You are Matrix");
+  if (personality.empty() || personality == old) set_personality(kDefaultPersonality);
+  profile = trim(read_file(config_dir + "/profile.txt"));
+  if (profile.empty()) profile = kDefaultProfile;
+  else if (profile.size() > kMaxProfile) profile = clip_profile(profile);
+  user_profile = clip_profile(trim(read_file(config_dir + "/user-profile.txt")));
 
   std::ifstream m(data_dir + "/memory.txt");
   while (std::getline(m, line)) {
@@ -148,6 +168,59 @@ void Store::save_config() {
 void Store::set_personality(const std::string &p) {
   personality = trim(p);
   write_file(config_dir + "/personality.txt", personality + "\n");
+}
+
+void Store::set_profile(const std::string &p) {
+  profile = clip_profile(trim(p));
+  if (profile.empty()) profile = kDefaultProfile;
+  write_file(config_dir + "/profile.txt", profile + "\n");
+}
+
+void Store::set_user_profile(const std::string &p) {
+  user_profile = clip_profile(trim(p));
+  std::string f = config_dir + "/user-profile.txt";
+  if (user_profile.empty()) std::remove(f.c_str());
+  else write_file(f, user_profile + "\n");
+}
+
+bool looks_secret(const std::string &text) {
+  std::string l = lower(text);
+  if (l.find("-----begin") != std::string::npos || l.find("/remote key") != std::string::npos) return true;
+  for (const char *w : {"password", "passwd", "passcode", "passphrase", "pin code", "api key", "api_key", "apikey",
+                        "secret key", "access key", "private key", "remote key", "auth token", "access token",
+                        "bearer", "token"}) {
+    std::string k = w;
+    for (size_t at = l.find(k); at != std::string::npos; at = l.find(k, at + 1)) {
+      if (at > 0 && std::isalnum((unsigned char)l[at - 1])) continue;
+      size_t e = at + k.size();
+      if (e < l.size() && std::isalnum((unsigned char)l[e])) continue;
+      std::string rest = trim(l.substr(e, 12));
+      if (rest.empty()) continue;
+      if (rest[0] == ':' || rest[0] == '=' || rest.rfind("is ", 0) == 0 || k == "bearer") return true;
+    }
+  }
+  size_t i = 0;
+  while (i < text.size()) {
+    while (i < text.size() && std::isspace((unsigned char)text[i])) i++;
+    size_t b = i;
+    while (i < text.size() && !std::isspace((unsigned char)text[i])) i++;
+    std::string t = text.substr(b, i - b);
+    while (!t.empty() && std::string("\"'(),;.").find(t.back()) != std::string::npos) t.pop_back();
+    while (!t.empty() && std::string("\"'(").find(t.front()) != std::string::npos) t.erase(0, 1);
+    if (t.size() >= 16)
+      for (const char *p : {"sk-", "sk_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA",
+                            "AIza", "hf_", "eyJ"})
+        if (t.rfind(p, 0) == 0) return true;
+    if (t.size() < 24) continue;
+    bool digit = false, alpha = false, plain = true;
+    for (unsigned char c : t) {
+      if (std::isdigit(c)) digit = true;
+      else if (std::isalpha(c)) alpha = true;
+      else if (c != '_' && c != '-' && c != '+' && c != '=') plain = false;
+    }
+    if (plain && digit && alpha) return true;
+  }
+  return false;
 }
 
 std::vector<Message> Store::load_history() {

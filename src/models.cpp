@@ -454,6 +454,8 @@ bool asks_model_switch(const std::string &text, const std::vector<std::string> &
   if (!has({"switch", "switching", "change", "swap", "use", "load", "try", "go", "move", "select", "choose", "pick",
             "activate", "run", "set", "back"}))
     return false;
+  // Asking which command does it is a question about the app.
+  if (has({"command", "commands"}) && has({"which", "what", "how"})) return false;
   if (has({"model", "models", "llm"})) return true;
   if (!has({"switch", "switching", "swap", "load", "use", "back"})) return false;
   // "switch to Qwen" names a model family without saying "model".

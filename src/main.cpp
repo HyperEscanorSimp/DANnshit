@@ -1191,7 +1191,7 @@ struct App {
     if (q.method == "POST" && q.path == "/api/login") {
       std::string e;
       int st = 401;
-      std::string s = remote.login(str("key"), time(nullptr), e, st);
+      std::string s = remote.login(str("key"), time(nullptr), e, st, q.peer);
       if (s.empty()) return fail(st, e);
       return reply(200, json::object({{"session", s}}));
     }
@@ -1273,7 +1273,8 @@ struct App {
     std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
     const std::string usage =
         "/remote local [port] listens on this computer only, /remote tailscale [port] on your Tailscale network, "
-        "/remote off stops it, /remote key <key> sets your own key, /remote newkey generates a new one.";
+        "/remote off stops it, /remote key <key> sets your own key, /remote newkey generates a new one, "
+        "/remote history lists recent sign-ins.";
     if (sub.empty()) {
       if (!remote.on()) return notice("Remote access is off.\n" + usage);
       return notice("Remote access is on at " + remote.url() + "\n" + usage);
@@ -1284,6 +1285,17 @@ struct App {
       remote.save();
       drop_remote_queue();
       return notice("Remote access is off.");
+    }
+    if (sub == "history" || sub == "logins") {
+      if (lower(rest) == "clear") {
+        remote.clear_sign_ins();
+        return notice("Remote sign-in history cleared.");
+      }
+      auto list = remote.sign_ins(20);
+      if (list.empty()) return notice("No remote sign-ins yet.");
+      std::string o = "Recent remote sign-ins:";
+      for (auto &l : list) o += "\n" + l;
+      return notice(o);
     }
     if (sub == "key") {
       if (rest.empty()) return notice("Usage: /remote key <your key>");
@@ -2466,7 +2478,8 @@ struct App {
   }
 
   std::string system_prompt() {
-    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.";
+    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.\n" + store.profile;
+    if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
     if (!store.memory.empty()) {
       s += "\n\nThings you remember about the user:";
       for (auto &m : store.memory) s += "\n- " + m;
@@ -2789,6 +2802,60 @@ struct App {
     }
   }
 
+  // Rejects profile text that is too long or looks like it holds a secret.
+  std::string profile_problem(const std::string &text) {
+    if (text.size() > kMaxProfile)
+      return "Keep the profile under " + std::to_string(kMaxProfile) + " characters so replies stay fast.";
+    const std::string secret = "Profiles cannot hold passwords or keys. Remove it and try again.";
+    if (looks_secret(text)) return secret;
+    if (remote.contains_key(text)) return secret;
+    return "";
+  }
+
+  bool skip_recall = false;
+
+  void edit_in_input(const std::string &line) {
+    input = line;
+    for (char &c : input)
+      if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    cursor = input.size();
+  }
+
+  void profile_command(const std::string &arg) {
+    std::string a = lower(arg);
+    bool user = a == "user" || a.rfind("user ", 0) == 0;
+    std::string text = user ? trim(arg.substr(4)) : arg;
+    std::string t = lower(text);
+    std::string cmd = user ? "/profile user " : "/profile ";
+    const std::string &cur = user ? store.user_profile : store.profile;
+    if (text.empty()) {
+      if (user) {
+        if (cur.empty()) return notice("No user profile yet. Type /profile user <details about you>.");
+        return notice("User profile: " + cur + "\n/profile user edit changes it and /profile user clear removes it.");
+      }
+      return notice("Profile: " + cur + "\n/profile edit changes it, /profile <text> replaces it, /profile reset "
+                    "restores the default. /profile user holds details about you.");
+    }
+    if (t == "edit") return edit_in_input(cmd + cur);
+    if (user && (t == "clear" || t == "reset")) {
+      store.set_user_profile("");
+      notice("User profile cleared.");
+    } else if (!user && t == "reset") {
+      store.set_profile(kDefaultProfile);
+      notice("Profile set: " + store.profile);
+    } else {
+      std::string why = profile_problem(text);
+      if (!why.empty()) {
+        skip_recall = true;
+        return notice(why);
+      }
+      if (user) store.set_user_profile(text);
+      else store.set_profile(text);
+      notice((user ? "User profile set: " + store.user_profile : "Profile set: " + store.profile));
+    }
+    if (!task_id && !busy() && waiting.empty()) llm->warm(system_prompt(), store.cfg.tools);
+  }
+
   // Updates from older versions replace only the binary, so the new binary renames the menu entry.
   static void fix_menu_entry() {
     if (const char *home = std::getenv("HOME"))
@@ -2805,6 +2872,9 @@ struct App {
           "/memory            show long-term memory\n"
           "/remember <fact>   save a fact to memory\n"
           "/forget <n|all>    remove one memory or clear all\n"
+          "/profile [text]    show or replace what the AI knows about itself\n"
+          "/profile edit      edit the current profile (or 'reset')\n"
+          "/profile user [text]  show or set details about you\n"
           "/personality       show the current personality\n"
           "/personality <txt> set a new personality (or 'reset')\n"
           "/model [n|path]    list models or switch to one\n"
@@ -2835,6 +2905,7 @@ struct App {
           "/queue [clear]     show or clear queued messages and tasks\n"
           "/remote local|tailscale|off  browser access from another machine\n"
           "/remote key <key>  set your own remote access key\n"
+          "/remote history    list recent remote sign-ins\n"
           "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
           "/clear             erase conversation history\n"
           "/quit              exit\n"
@@ -2872,6 +2943,8 @@ struct App {
           notice("Forgot: " + gone);
         }
       }
+    } else if (cmd == "/profile") {
+      profile_command(arg);
     } else if (cmd == "/personality") {
       if (arg.empty()) notice("Personality: " + store.personality);
       else {
@@ -3087,6 +3160,10 @@ struct App {
   void remember_input(const std::string &line) {
     recall = -1;
     if (key_offset(line) != std::string::npos) return;
+    if (skip_recall) {
+      skip_recall = false;
+      return;
+    }
     if (inputs.empty() || inputs.back() != line) inputs.push_back(line);
     if (inputs.size() > 100) inputs.erase(inputs.begin());
   }
@@ -3165,7 +3242,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/backups", "/clear", "/copy", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/now", "/permissions",
-        "/personality", "/queue", "/quit", "/remember", "/remote", "/retry", "/save", "/task", "/tasks", "/template",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/save", "/task", "/tasks", "/template",
         "/tools", "/update"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -3174,11 +3251,12 @@ struct App {
         {"/tools", {"off", "on"}},
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
-        {"/remote", {"key", "local", "newkey", "off", "tailscale"}},
+        {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
         {"/personality", {"reset"}},
+        {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
     std::vector<std::string> options;
     size_t sp = input.find(' ');
@@ -3225,7 +3303,7 @@ struct App {
         running = false;
         return;
       }
-      if (c == "/remote") {
+      if (c == "/remote" || c == "/profile") {
         input.clear();
         cursor = 0;
         command(line);
@@ -3476,7 +3554,7 @@ struct App {
     updater.check();
     tasks.load(store.data_dir);
     perms.load(store.config_dir, store.data_dir);
-    remote.load(store.config_dir);
+    remote.load(store.config_dir, store.data_dir);
     msgs = store.load_history();
     for (auto &m : msgs) {
       refresh_view(m, false);
