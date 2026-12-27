@@ -1,5 +1,6 @@
 #include "llm.h"
 #include "models.h"
+#include "permissions.h"
 #include "store.h"
 #include "tasks.h"
 #include "tools.h"
@@ -273,6 +274,7 @@ struct App {
   int panel_off = 0, panel_max = 0;
 
   bool stopped = false;
+  Permissions perms;
 
   // Recurring tasks share the model with the chat and run one at a time while idle.
   Tasks tasks;
@@ -368,6 +370,14 @@ struct App {
       task_result("Error: " + act.error);
       return;
     }
+    Action permitted = act;
+    if (!is_approved(*t, act) && perms.approve(permitted)) {
+      task_log += "Ran permitted action: " + permitted.summary + "\n";
+      task_acted = true;
+      pending = permitted;
+      run_pending("task " + std::to_string(task_id));
+      return;
+    }
     if (!is_approved(*t, act)) {
       tasks.enqueue(task_id, call);
       task_log += "Waiting for your approval: " + act.summary + "\n";
@@ -392,12 +402,25 @@ struct App {
     else task_reply();
   }
 
-  void run_pending() {
+  // A non-empty `permitted` names the source of an action allowed by the user's permissions.
+  void run_pending(const std::string &permitted = "") {
     working = true;
     worker_done = false;
     Action act = pending;
-    worker = std::thread([this, act] {
-      worker_result = run_action(act);
+    Permissions allowed = permitted.empty() ? Permissions() : perms;
+    worker = std::thread([this, act, allowed, permitted]() mutable {
+      if (permitted.empty()) {
+        worker_result = run_action(act);
+      } else {
+        // Check again right before running in case the paths changed.
+        Action again = act;
+        if (allowed.approve(again) && again.a == act.a && again.b == act.b) {
+          worker_result = run_action(again);
+          allowed.log(permitted, again, worker_result);
+        } else {
+          worker_result = "Error: the path changed, so this action needs confirmation.";
+        }
+      }
       worker_done = true;
     });
   }
@@ -452,6 +475,13 @@ struct App {
     pending = plan_action(call);
     if (!pending.error.empty()) {
       finish_action("Error: " + pending.error, true);
+      return;
+    }
+    Action permitted = pending;
+    if (perms.approve(permitted)) {
+      pending = permitted;
+      notice("Auto-approved: " + pending.summary);
+      run_pending("chat");
       return;
     }
     confirming = true;
@@ -1512,6 +1542,39 @@ struct App {
     }
   }
 
+  void permission_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp));
+    std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    if (sub.empty() || sub == "list") {
+      std::string o = std::string("Create folders without asking: ") + (perms.create_dirs ? "on" : "off");
+      if (perms.dirs.empty()) o += "\nNo directories are granted.";
+      else {
+        o += "\nGranted directories:";
+        for (size_t i = 0; i < perms.dirs.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + perms.dirs[i];
+      }
+      notice(o + "\n/permissions mkdir on|off, /permissions grant <dir>, /permissions revoke <n|dir|all>, "
+                 "/permissions log");
+    } else if (sub == "mkdir") {
+      std::string v = lower(rest);
+      if (v != "on" && v != "off") return notice("Usage: /permissions mkdir on|off");
+      perms.create_dirs = v == "on";
+      perms.save();
+      notice(perms.create_dirs ? "The AI may now create folders without asking."
+                               : "Creating folders needs confirmation again, except in granted directories.");
+    } else if (sub == "grant") {
+      std::string err = perms.grant(rest);
+      notice(err.empty() ? "Granted " + perms.dirs.back() + ". File actions inside it now run without asking." : err);
+    } else if (sub == "revoke") {
+      notice(perms.revoke(rest) ? "Revoked." : "Usage: /permissions revoke <n|dir|all>");
+    } else if (sub == "log") {
+      std::string l = perms.recent(5);
+      notice(l.empty() ? "No auto-approved actions yet." : "Recent auto-approved actions:\n" + l);
+    } else {
+      notice("Unknown /permissions option. Type /permissions to see them.");
+    }
+  }
+
   bool command(const std::string &line) {
     if (line.empty() || line[0] != '/') return false;
     size_t sp = line.find(' ');
@@ -1532,6 +1595,7 @@ struct App {
           "/hf <n>            download a file from that list\n"
           "/template [name]   choose the prompt format\n"
           "/tools [on|off]    allow or block PC actions\n"
+          "/permissions       let some file actions run without asking\n"
           "/task every 30m <prompt>  repeat a prompt on an interval\n"
           "/task at 09:00 <prompt>   run a prompt daily\n"
           "/tasks             list recurring tasks\n"
@@ -1652,6 +1716,8 @@ struct App {
       }
       notice(store.cfg.tools ? "PC actions are on. Each action needs your confirmation."
                              : "PC actions are off.");
+    } else if (cmd == "/permissions" || cmd == "/permission") {
+      permission_command(arg);
     } else if (cmd == "/task" || cmd == "/tasks") {
       task_command(arg);
     } else if (cmd == "/clear") {
@@ -1870,6 +1936,7 @@ struct App {
     resize(W, H);
 
     tasks.load(store.data_dir);
+    perms.load(store.config_dir, store.data_dir);
     msgs = store.load_history();
     for (auto &m : msgs) {
       refresh_view(m, false);

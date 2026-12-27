@@ -56,11 +56,27 @@ Simple statements such as "my name is ..." or "remember that ..." are saved to m
 
 ## PC actions
 
-Ask in plain language, for example "open Firefox", "read Documents/notes.txt", "run df -h" or "set the volume to 40". The app shows the exact action and waits. Press **Y** to run it or **N** to cancel.
+Ask in plain language, for example "open Firefox", "read Documents/notes.txt", "run df -h" or "set the volume to 40". The app shows the exact action and waits. Press **Y** to run it or **N** to cancel. You can relax this for some file actions with [permissions](#permissions).
 
 Available actions: open an app, open a file, list a folder, read, write, copy, move and delete files, create a folder, run a shell command, set the volume and set the screen brightness. Relative paths start in your home folder.
 
 The app refuses to run as root. It rejects `sudo` and similar commands, and the programs it starts cannot gain extra privileges.
+
+## Permissions
+
+By default every action needs your confirmation. You can opt in to letting some file actions run on their own, in chat and in recurring tasks:
+
+| Command | What it does |
+| --- | --- |
+| `/permissions` | Show the current permissions |
+| `/permissions mkdir on` or `off` | Let the AI create folders without asking |
+| `/permissions grant <dir>` | Grant a directory and its subdirectories |
+| `/permissions revoke <n>`, `<dir>` or `all` | Remove a grant |
+| `/permissions log` | Show recent auto-approved actions |
+
+Inside a granted directory, listing, reading, writing, copying, moving, deleting and creating folders run without asking. A copy or move needs both its source and destination to be granted. Paths are resolved through symlinks and `..` first, so an action that leads outside a granted directory still asks. You cannot grant a directory that contains or sits inside the app's config or data folder, which includes your home folder itself.
+
+Only you can change permissions, with these commands. Shell commands, opening apps and files, volume and brightness are never covered by them. Each auto-approved action is logged to `~/.local/share/matrixchat/auto-actions.log`.
 
 ## Recurring tasks
 

@@ -1,3 +1,4 @@
+#include "permissions.h"
 #include "tools.h"
 
 #include <cstdio>
@@ -226,6 +227,113 @@ static void test_exec(const string &home) {
   setenv("PATH", old.c_str(), 1);
 }
 
+static void test_permissions(const string &home) {
+  string cfg = home + "/.config/matrixchat", data = home + "/.local/share/matrixchat";
+  fs::create_directories(cfg);
+  fs::create_directories(data + "/models");
+  fs::create_directories(home + "/work/sub");
+  fs::create_directories(home + "/other");
+  fs::create_directories(home + "/workshop");
+  put(home + "/work/a.txt", "a");
+  put(home + "/other/b.txt", "b");
+  put(home + "/workshop/c.txt", "c");
+  fs::create_directory_symlink(home + "/other", home + "/work/escape");
+  fs::create_symlink(home + "/other/b.txt", home + "/work/link.txt");
+  fs::create_symlink(home + "/other/none.txt", home + "/work/dangling");
+  fs::create_directory_symlink(home + "/work/sub", home + "/work/inner");
+
+  Permissions p;
+  p.load(cfg, data);
+  auto ok = [&](const string &n, std::map<string, string> args) {
+    Action a = plan(n, args);
+    if (!a.error.empty()) std::fprintf(stderr, "%s: %s\n", n.c_str(), a.error.c_str());
+    CHECK(a.error.empty());
+    return p.approve(a);
+  };
+  CHECK(!p.create_dirs && p.dirs.empty());
+  CHECK(!ok("read_file", {{"path", "work/a.txt"}}));
+  CHECK(!ok("create_folder", {{"path", "newdir"}}));
+
+  p.create_dirs = true;
+  CHECK(ok("create_folder", {{"path", "newdir/deep"}}));
+  CHECK(!ok("create_folder", {{"path", cfg + "/x"}}));
+  CHECK(!ok("create_folder", {{"path", data + "/x"}}));
+  CHECK(!ok("read_file", {{"path", "work/a.txt"}}));
+  p.create_dirs = false;
+
+  for (const string &bad : {string("~"), string("/"), string(".config"), cfg, data, data + "/models",
+                            string("work/../.local/share"), string("missing"), string("work/a.txt")})
+    CHECK(!p.grant(bad).empty());
+  fs::create_directory_symlink(cfg, home + "/cfglink");
+  CHECK(!p.grant("cfglink").empty());
+  CHECK(p.dirs.empty());
+
+  CHECK(p.grant("work").empty());
+  CHECK(p.dirs.size() == 1 && p.dirs[0] == home + "/work");
+  CHECK(!p.grant(home + "/work/sub/..").empty());
+
+  CHECK(ok("list_files", {{"path", "work"}}));
+  CHECK(ok("list_files", {{"path", "work/sub"}}));
+  CHECK(ok("read_file", {{"path", "work/a.txt"}}));
+  CHECK(ok("write_file", {{"path", "work/sub/n.txt"}, {"content", "n"}}));
+  CHECK(ok("write_file", {{"path", "work/a.txt"}, {"content", "n"}}));
+  CHECK(ok("create_folder", {{"path", "work/sub/x/y"}}));
+  CHECK(ok("copy_file", {{"source", "work/a.txt"}, {"destination", "work/sub"}}));
+  CHECK(ok("move_file", {{"source", "work/a.txt"}, {"destination", "work/z.txt"}}));
+  CHECK(ok("delete_file", {{"path", "work/a.txt"}}));
+
+  CHECK(!ok("read_file", {{"path", "work/../other/b.txt"}}));
+  CHECK(!ok("read_file", {{"path", "work/escape/b.txt"}}));
+  CHECK(!ok("read_file", {{"path", "work/link.txt"}}));
+  CHECK(!ok("write_file", {{"path", "work/link.txt"}, {"content", "x"}}));
+  CHECK(!ok("write_file", {{"path", "work/escape/n.txt"}, {"content", "x"}}));
+  CHECK(!ok("list_files", {{"path", "work/escape"}}));
+  CHECK(!ok("delete_file", {{"path", "work/link.txt"}}));
+  CHECK(!ok("create_folder", {{"path", "work/escape/new"}}));
+  CHECK(!ok("create_folder", {{"path", "work/../outside"}}));
+  CHECK(!ok("read_file", {{"path", "workshop/c.txt"}}));
+  CHECK(!ok("copy_file", {{"source", "work/a.txt"}, {"destination", "other/a.txt"}}));
+  CHECK(!ok("copy_file", {{"source", "other/b.txt"}, {"destination", "work/b.txt"}}));
+  CHECK(!ok("move_file", {{"source", "work/a.txt"}, {"destination", "work/escape"}}));
+  CHECK(!ok("move_file", {{"source", "other/b.txt"}, {"destination", "work/b.txt"}}));
+  CHECK(!ok("run_command", {{"command", "ls work"}}));
+  Action open;
+  open.tool = "open_file";
+  open.a = home + "/work/a.txt";
+  CHECK(!p.approve(open));
+  CHECK(canonical_path(home + "/work/dangling").empty());
+  CHECK(canonical_path(home + "/work/escape/../x") == home + "/x");
+
+  Action inner = plan("write_file", {{"path", "work/inner/i.txt"}, {"content", "i"}});
+  CHECK(p.approve(inner) && inner.a == home + "/work/sub/i.txt");
+  string res = run_action(inner);
+  CHECK(get(home + "/work/sub/i.txt") == "i");
+  p.log("chat", inner, res);
+  CHECK(has(p.recent(1), "[chat] Create the new file " + home + "/work/sub/i.txt"));
+
+  fs::create_hard_link(home + "/other/b.txt", home + "/work/hard.txt");
+  CHECK(!ok("write_file", {{"path", "work/hard.txt"}, {"content", "x"}}));
+
+  CHECK(p.grant("other").empty());
+  CHECK(ok("copy_file", {{"source", "work/a.txt"}, {"destination", "other/a.txt"}}));
+  CHECK(p.revoke("other"));
+  CHECK(!ok("copy_file", {{"source", "work/a.txt"}, {"destination", "other/a.txt"}}));
+
+  Permissions again;
+  again.load(cfg, data);
+  CHECK(again.dirs == p.dirs && !again.create_dirs);
+  put(cfg + "/permissions", "create_dirs=1\ndir=" + home + "\ndir=" + data + "\n");
+  again.load(cfg, data);
+  CHECK(again.create_dirs && again.dirs.empty());
+
+  CHECK(p.grant("workshop").empty());
+  fs::rename(home + "/workshop", home + "/moved");
+  fs::create_directory_symlink(home + "/other", home + "/workshop");
+  CHECK(!ok("read_file", {{"path", "workshop/b.txt"}}));
+  CHECK(p.revoke("all") && p.dirs.empty());
+  CHECK(!ok("read_file", {{"path", "work/a.txt"}}));
+}
+
 int main() {
   char tmpl[] = "/tmp/test_tools_home_XXXXXX";
   if (!mkdtemp(tmpl)) return 1;
@@ -237,6 +345,7 @@ int main() {
   test_plan(home);
   test_files(home);
   test_exec(home);
+  test_permissions(home);
   fs::remove_all(home);
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
