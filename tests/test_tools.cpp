@@ -118,7 +118,7 @@ static void test_plan(const string &home) {
   CHECK(!plan("nope", {}).error.empty());
   CHECK(!plan("read_file", {}).error.empty());
   CHECK(!plan("write_file", {{"path", "x"}}).error.empty());
-  CHECK(!plan("write_file", {{"path", "x"}, {"content", string(800, 'a')}}).error.empty());
+  CHECK(!plan("write_file", {{"path", "x"}, {"content", string(70000, 'a')}}).error.empty());
   CHECK(!plan("run_command", {{"command", string(800, 'a')}}).error.empty());
   CHECK(!plan("delete_file", {{"path", "~"}}).error.empty());
   CHECK(!plan("delete_file", {{"path", "."}}).error.empty());
@@ -334,6 +334,47 @@ static void test_permissions(const string &home) {
   CHECK(!ok("read_file", {{"path", "work/a.txt"}}));
 }
 
+static void test_writes(const string &home) {
+  string game = home + "/game", venv = game + "/.venv";
+  fs::create_directories(venv + "/bin");
+  fs::create_directories(venv + "/lib/python3/site-packages");
+  fs::create_symlink("/usr/bin/python3", venv + "/bin/python");
+  fs::create_symlink("python", venv + "/bin/python3");
+  fs::create_symlink("lib", venv + "/lib64");
+  fs::create_symlink("/nonexistent/python", venv + "/bin/broken");
+  put(venv + "/pyvenv.cfg", "home = /usr/bin\n");
+  put(venv + "/lib/python3/site-packages/mod.py", "x = 1\n");
+
+  Permissions p;
+  p.load(home + "/.config/matrixchat", home + "/.local/share/matrixchat");
+  p.dirs.clear();
+  p.create_dirs = false;
+  CHECK(p.grant("game").empty());
+  auto ok = [&](const string &n, std::map<string, string> args) {
+    Action a = plan(n, args);
+    return a.error.empty() && p.approve(a);
+  };
+  string body(8000, 'g');
+  Action w = plan("write_file", {{"path", "game/progress.txt"}, {"content", body}});
+  CHECK(w.error.empty() && p.approve(w));
+  CHECK(has(run_action(w), "Wrote 8000 bytes"));
+  CHECK(get(game + "/progress.txt") == body);
+  CHECK(ok("write_file", {{"path", "game/progress.txt"}, {"content", "next"}}));
+  CHECK(ok("list_files", {{"path", "game"}}));
+  CHECK(ok("list_files", {{"path", "game/.venv/bin"}}));
+  CHECK(ok("read_file", {{"path", "game/.venv/lib64/python3/site-packages/mod.py"}}));
+  CHECK(ok("write_file", {{"path", "game/.venv/lib64/note.txt"}, {"content", "n"}}));
+  CHECK(!ok("read_file", {{"path", "game/.venv/bin/python3"}}));
+  CHECK(!ok("write_file", {{"path", "game/.venv/bin/python"}, {"content", "x"}}));
+  CHECK(!ok("delete_file", {{"path", "game/.venv/bin/python"}}));
+  CHECK(canonical_path(venv + "/bin/broken").empty());
+  CHECK(!plan("write_file", {{"path", "game/big.txt"}, {"content", string(70000, 'x')}}).error.empty());
+  CHECK(cut_off_tool_call("<tool_call>\n<function=write_file>\n<parameter=content>\nhalf"));
+  CHECK(!cut_off_tool_call("plain text"));
+  CHECK(!cut_off_tool_call("<tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>"));
+  p.revoke("all");
+}
+
 int main() {
   char tmpl[] = "/tmp/test_tools_home_XXXXXX";
   if (!mkdtemp(tmpl)) return 1;
@@ -346,6 +387,7 @@ int main() {
   test_files(home);
   test_exec(home);
   test_permissions(home);
+  test_writes(home);
   fs::remove_all(home);
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

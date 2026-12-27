@@ -54,6 +54,8 @@ void Tasks::load(const std::string &data_dir) {
       t.paused = o.value("paused", false);
       t.next = (time_t)o.value("next", (long long)0);
       t.prompt = o.value("prompt", "");
+      t.progress = o.value("progress", "");
+      t.progress_pinned = o.value("progress_pinned", false);
       if (o.contains("approved")) t.approved = o.at("approved").get<std::vector<std::string>>();
       if (t.id > 0 && !find(t.id) && !t.prompt.empty() && (t.every >= 60 || (t.every == 0 && t.at >= 0 && t.at < 1440)))
         list.push_back(t);
@@ -78,7 +80,7 @@ void Tasks::save() {
   json ts = json::array();
   for (auto &t : list) {
     json o = json::object({{"id", t.id}, {"every", t.every}, {"at", t.at}, {"paused", t.paused},
-                           {"next", (long long)t.next}, {"prompt", t.prompt}});
+                           {"next", (long long)t.next}, {"prompt", t.prompt}, {"progress", t.progress}, {"progress_pinned", t.progress_pinned}});
     json ap = json::array();
     for (auto &a : t.approved) ap.push_back(a);
     o["approved"] = ap;
@@ -218,6 +220,7 @@ std::string describe(const Task &t) {
   }
   std::string s = std::to_string(t.id) + ". [" + when + (t.paused ? ", paused" : ", next " + stamp(t.next)) + "] " +
                   t.prompt;
+  if (!t.progress.empty()) s += " (progress file " + t.progress + ")";
   if (!t.approved.empty()) s += " (" + std::to_string(t.approved.size()) + " approved action(s))";
   return s;
 }
@@ -238,4 +241,23 @@ bool is_approved(const Task &t, const Action &a) {
   if (!a.error.empty()) return false;
   std::string k = action_key(a);
   return std::find(t.approved.begin(), t.approved.end(), k) != t.approved.end();
+}
+
+std::string read_progress(const std::string &path, size_t max_bytes) {
+  if (path.empty() || !file_exists(path)) return "";
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return "";
+  std::streamoff size = f.tellg();
+  if (size <= 0) return "";
+  size_t n = (size_t)std::min<std::streamoff>(size, (std::streamoff)max_bytes);
+  f.seekg(size - (std::streamoff)n);
+  std::string s(n, '\0');
+  f.read(&s[0], n);
+  if (s.find('\0') != std::string::npos) return "";
+  if ((size_t)size > n) {
+    size_t k = 0;
+    while (k < s.size() && ((unsigned char)s[k] & 0xC0) == 0x80) k++;
+    s = "..." + s.substr(k);
+  }
+  return s;
 }

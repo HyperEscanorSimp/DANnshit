@@ -12,6 +12,8 @@ struct Task {
   bool paused = false;
   time_t next = 0;
   std::string prompt;
+  std::string progress;  // file this task keeps updated
+  bool progress_pinned = false;
   std::vector<std::string> approved;  // action keys allowed to run unattended
 };
 
@@ -41,3 +43,5 @@ struct Tasks {
 std::string describe(const Task &t);
 std::string action_key(const Action &a);
 bool is_approved(const Task &t, const Action &a);
+// Returns the end of a progress file, or "" if it cannot be read.
+std::string read_progress(const std::string &path, size_t max_bytes);

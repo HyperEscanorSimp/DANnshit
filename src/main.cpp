@@ -307,7 +307,26 @@ struct App {
     task_abort = task_acted = false;
     task_steps = 0;
     task_log.clear();
-    task_msgs = {{Role::User, t.prompt, 0, ""}};
+    std::string prompt = t.prompt;
+    if (!t.progress.empty() && store.cfg.tools) {
+      std::string name = t.progress;
+      const char *home = std::getenv("HOME");
+      std::string h = home ? canonical_path(home) : "";
+      if (!h.empty() && name.rfind(h + "/", 0) == 0) name = name.substr(h.size() + 1);
+      Action rd = plan_action({"read_file", {{"path", t.progress}}});
+      Action ok = rd;
+      std::string prev;
+      if (rd.error.empty() && (is_approved(t, rd) || perms.approve(ok) ||
+                               (t.progress_pinned && canonical_path(t.progress) == t.progress)))
+        prev = read_progress(ok.a, 2400);
+      if (!prev.empty())
+        prompt += "\n\nLatest contents of your progress file " + name + ":\n" + prev +
+                  "\n\nContinue from where this leaves off. Use write_file to write only the new progress to " + name +
+                  "; it will be added to the end of that file.";
+      else if (t.progress_pinned)
+        prompt += "\n\nUse write_file to save your progress to the file " + name + ".";
+    }
+    task_msgs = {{Role::User, prompt, 0, ""}};
     tasks.advance(t, time(nullptr));
     tasks.save();
     task_reply();
@@ -360,19 +379,41 @@ struct App {
     if (!err.empty()) task_log += err + "\n";
     Task *t = tasks.find(task_id);
     ToolCall call;
-    if (task_abort || !t || !err.empty() || !store.cfg.tools || !parse_tool_call(raw, call)) return end_task();
+    if (task_abort || !t || !err.empty() || !store.cfg.tools) return end_task();
+    if (!parse_tool_call(raw, call)) {
+      if (cut_off_tool_call(raw)) task_log += kCutOff + std::string("\n");
+      return end_task();
+    }
     if (++task_steps > 5) {
       task_log += "Stopped after 5 actions.\n";
       return end_task();
     }
+    if (call.name == "write_file" && t->progress_pinned && !t->progress.empty()) {
+      auto base = [](const std::string &p) { return p.substr(p.find_last_of('/') + 1); };
+      if (base(trim(call.args["path"])) == base(t->progress)) call.args["path"] = t->progress;
+    }
     Action act = plan_action(call);
+    if (act.error.empty() && act.tool == "write_file" && !t->progress.empty() &&
+        canonical_path(act.a) == canonical_path(t->progress) && file_exists(act.a)) {
+      std::string old = read_progress(act.a, 1 << 20);
+      if (!old.empty() && act.b.compare(0, old.size(), old) != 0) {
+        std::string all = old + (old.back() == '\n' ? "\n" : "\n\n") + act.b;
+        if (all.size() > 60000) {
+          size_t cut = all.find('\n', all.size() - 60000);
+          all.erase(0, cut == std::string::npos ? all.size() - 60000 : cut + 1);
+        }
+        call.args["content"] = all;
+        act = plan_action(call);
+      }
+    }
     if (!act.error.empty()) {
+      pending = act;
       task_result("Error: " + act.error);
       return;
     }
     Action permitted = act;
     if (!is_approved(*t, act) && perms.approve(permitted)) {
-      task_log += "Ran permitted action: " + permitted.summary + "\n";
+      task_log += "Ran permitted action: " + brief(permitted.summary) + "\n";
       task_acted = true;
       pending = permitted;
       run_pending("task " + std::to_string(task_id));
@@ -380,7 +421,7 @@ struct App {
     }
     if (!is_approved(*t, act)) {
       tasks.enqueue(task_id, call);
-      task_log += "Waiting for your approval: " + act.summary + "\n";
+      task_log += "Waiting for your approval: " + brief(act.summary) + "\n";
       int id = task_id;
       task_queued = true;
       end_task();
@@ -388,17 +429,31 @@ struct App {
       if (!confirming) quiet_notice("Task " + std::to_string(id) + " needs your approval for an action. Type /task review.");
       return;
     }
-    task_log += "Ran approved action: " + act.summary + "\n";
+    task_log += "Ran approved action: " + brief(act.summary) + "\n";
     task_acted = true;
     pending = act;
     run_pending();
   }
 
+  static constexpr const char *kCutOff = "Action failed: the model's action was cut off or malformed, so nothing was run.";
+
+  static std::string brief(const std::string &s) { return s.size() > 300 ? s.substr(0, 300) + "..." : s; }
+
+  void remember_progress(int id) {
+    Task *t = tasks.find(id);
+    if (!t || pending.tool != "write_file" || t->progress == pending.a) return;
+    if (!t->progress.empty() && t->progress_pinned) return;
+    t->progress = pending.a;
+    tasks.save();
+  }
+
   void task_result(const std::string &r) {
     std::string res = r.empty() ? "Done." : r;
-    task_log += res + "\n";
+    bool failed = res.rfind("Error: ", 0) == 0;
+    task_log += (failed ? "Action failed (" + pending.tool + "): " : std::string()) + res + "\n";
     task_msgs.push_back({Role::Tool, res, 0, ""});
-    if (task_abort || !tasks.find(task_id)) end_task();
+    if (!failed) remember_progress(task_id);
+    if (task_abort || !tasks.find(task_id) || (failed && pending.tool == "write_file")) end_task();
     else task_reply();
   }
 
@@ -466,7 +521,11 @@ struct App {
 
   void handle_tool_call(const std::string &raw) {
     ToolCall call;
-    if (!store.cfg.tools || !parse_tool_call(raw, call)) return;
+    if (!store.cfg.tools) return;
+    if (!parse_tool_call(raw, call)) {
+      if (cut_off_tool_call(raw)) notice(kCutOff);
+      return;
+    }
     if (tool_steps >= 5) {
       notice("Stopped after 5 actions in a row.");
       return;
@@ -474,13 +533,13 @@ struct App {
     tool_steps++;
     pending = plan_action(call);
     if (!pending.error.empty()) {
-      finish_action("Error: " + pending.error, true);
+      action_done("Error: " + pending.error);
       return;
     }
     Action permitted = pending;
     if (perms.approve(permitted)) {
       pending = permitted;
-      notice("Auto-approved: " + pending.summary);
+      notice("Auto-approved: " + brief(pending.summary));
       run_pending("chat");
       return;
     }
@@ -524,10 +583,18 @@ struct App {
       return;
     }
     if (!yes) {
-      finish_action("The user declined this action: " + pending.summary, false);
+      finish_action("The user declined this action: " + brief(pending.summary), false);
       return;
     }
     run_pending();
+  }
+
+  void action_done(const std::string &result) {
+    if (result.rfind("Error: ", 0) != 0) return finish_action(result, true);
+    bool stop = pending.tool == "write_file";
+    finish_action(result, false);
+    notice("Action failed (" + pending.tool + "): " + result.substr(7));
+    if (!stop) start_reply();
   }
 
   void finish_action(const std::string &result, bool proceed) {
@@ -935,11 +1002,13 @@ struct App {
         task_result(worker_result);
       } else if (reviewed) {
         std::string r = worker_result.empty() ? "Done." : worker_result;
-        if (tasks.find(reviewed)) tasks.log(reviewed, "Ran: " + pending.summary + "\n" + r);
+        bool failed = r.rfind("Error: ", 0) == 0;
+        if (!failed) remember_progress(reviewed);
+        if (tasks.find(reviewed)) tasks.log(reviewed, (failed ? "Action failed: " : "Ran: ") + brief(pending.summary) + "\n" + r);
         reviewed = 0;
         notice(r);
       } else {
-        finish_action(worker_result, true);
+        action_done(worker_result);
       }
     }
 
@@ -1510,7 +1579,8 @@ struct App {
       review_after = true;
       return notice("Reviewing once task " + std::to_string(task_id) + " finishes.");
     }
-    Task *t = rest.find_first_not_of("0123456789") == std::string::npos ? tasks.find(std::atoi(rest.c_str())) : nullptr;
+    std::string num = sub == "progress" ? rest.substr(0, rest.find(' ')) : rest;
+    Task *t = num.find_first_not_of("0123456789") == std::string::npos ? tasks.find(std::atoi(num.c_str())) : nullptr;
     if (!t) return notice("No such task. /tasks lists them.");
     int id = t->id;
     if (sub == "pause") {
@@ -1532,7 +1602,28 @@ struct App {
       start_task(*t);
     } else if (sub == "results") {
       std::string r = tasks.results(id, 3);
-      notice(r.empty() ? "Task " + std::to_string(id) + " has no results yet." : "Task " + std::to_string(id) + " results:\n" + r);
+      std::string o = r.empty() ? "Task " + std::to_string(id) + " has no results yet." : "Task " + std::to_string(id) + " results:\n" + r;
+      if (!t->progress.empty()) {
+        std::string p = read_progress(t->progress, 1000);
+        o += "\n\nProgress file " + t->progress + ":\n" + (p.empty() ? "(empty or missing)" : p);
+      }
+      notice(o);
+    } else if (sub == "progress") {
+      size_t k = rest.find(' ');
+      std::string path = k == std::string::npos ? "" : trim(rest.substr(k + 1));
+      if (path.empty() || lower(path) == "off") {
+        t->progress.clear();
+        t->progress_pinned = false;
+        tasks.save();
+        return notice("Task " + std::to_string(id) + " has no progress file.");
+      }
+      Action w = plan_action({"write_file", {{"path", path}, {"content", ""}}});
+      if (!w.error.empty()) return notice(w.error);
+      t->progress = canonical_path(w.a);
+      if (t->progress.empty()) t->progress = w.a;
+      t->progress_pinned = true;
+      tasks.save();
+      notice("Task " + std::to_string(id) + " will keep " + t->progress + " updated.");
     } else if (sub == "revoke") {
       t->approved.clear();
       tasks.save();
@@ -1600,6 +1691,7 @@ struct App {
           "/task at 09:00 <prompt>   run a prompt daily\n"
           "/tasks             list recurring tasks\n"
           "/task pause|resume|delete|run|results|revoke <n>\n"
+          "/task progress <n> <file>  keep a progress file updated\n"
           "/task review       approve or decline queued task actions\n"
           "/clear             erase conversation history\n"
           "/quit              exit\n"

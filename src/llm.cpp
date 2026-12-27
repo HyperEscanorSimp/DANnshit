@@ -267,7 +267,9 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   const llama_vocab *vocab = llama_model_get_vocab(model_);
   int n_ctx = (int)llama_n_ctx(ctx_);
   int limit = std::min(cfg_.think ? cfg_.max_tokens * 2 : cfg_.max_tokens, n_ctx / 2);
-  int budget = n_ctx - limit;
+  // File writes carry their whole content in the reply, so they get a larger budget.
+  int write_limit = tools ? std::max(limit, std::min(2048, n_ctx / 2)) : limit;
+  int budget = n_ctx - std::max(limit, std::min(write_limit, n_ctx / 4));
 
   std::vector<const Message *> turns;
   for (auto &m : history)
@@ -345,7 +347,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   bool thinking = open != std::string::npos && tail_text.find("</think>", open) == std::string::npos;
   if (thinking) emit(LlmEvent::Piece, "<think>");
 
-  std::string tail, held;
+  std::string tail, held, seen;
   const auto &stops = chat_->stops();
   for (int i = 0; i < limit && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
     llama_token tok = llama_sampler_sample(smpl_, ctx_, -1);
@@ -372,6 +374,13 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       held.erase(0, piece.size());
     }
     if (!piece.empty()) {
+      if (limit < write_limit) {
+        seen += piece;
+        if (seen.size() > 256) seen.erase(0, seen.size() - 256);
+        if (seen.find("<function=write_file>") != std::string::npos || seen.find("write_file(") != std::string::npos ||
+            (seen.find("\"write_file\"") != std::string::npos && seen.find("\"name\"") != std::string::npos))
+          limit = write_limit;
+      }
       tail += piece;
       if (tail.size() > 64) tail.erase(0, tail.size() - 64);
       emit(LlmEvent::Piece, piece);

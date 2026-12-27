@@ -24,7 +24,7 @@ using std::vector;
 
 namespace {
 
-const size_t kMaxSummary = 700, kMaxOutput = 2000;
+const size_t kMaxSummary = 700, kMaxWrite = 64000, kMaxOutput = 2000;
 const int kTimeoutMs = 20000;
 
 struct Tool {
@@ -574,6 +574,11 @@ bool parse_tool_call(const string &raw, ToolCall &out) {
   return ok;
 }
 
+bool cut_off_tool_call(const string &raw) {
+  ToolCall t;
+  return scan(raw, nullptr) != string::npos && !parse_tool_call(raw, t);
+}
+
 string visible_text(const string &raw, bool streaming) {
   string v;
   bool cut = scan(raw, &v) != string::npos;
@@ -722,7 +727,11 @@ Action plan_action(const ToolCall &call) {
       act.summary = (is_dir(a) && !fs::is_symlink(a, ec) ? "Delete the empty folder " : "Delete the file ") + a;
     }
   }
-  if (act.summary.size() > kMaxSummary) return fail("Action is too long to review");
+  if (t == "write_file") {
+    if (act.b.size() > kMaxWrite) return fail("File content is too long (limit " + std::to_string(kMaxWrite) + " bytes)");
+  } else if (act.summary.size() > kMaxSummary) {
+    return fail("Action is too long to review");
+  }
   return act;
 }
 

@@ -255,7 +255,8 @@ void Permissions::log(const string &source, const Action &act, const string &res
   string r = trim(result);
   if (r.size() > 300) r = r.substr(0, 300) + "...";
   std::ofstream f(data_dir + "/auto-actions.log", std::ios::app);
-  f << "\x1e" << when << " [" << source << "] " << act.summary << "\n-> " << (r.empty() ? "Done." : r) << "\n";
+  string what = act.summary.size() > 300 ? act.summary.substr(0, 300) + "..." : act.summary;
+  f << "\x1e" << when << " [" << source << "] " << what << "\n-> " << (r.empty() ? "Done." : r) << "\n";
 }
 
 string Permissions::recent(int count) const {

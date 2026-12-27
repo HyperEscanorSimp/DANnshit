@@ -61,9 +61,21 @@ int main() {
   CHECK(ts.results(a, 1).find("second") != std::string::npos);
   CHECK(ts.results(a, 1).find("first") == std::string::npos);
 
+  ts.find(a)->progress = dir + "/progress.txt";
+  ts.find(a)->progress_pinned = true;
+  ts.save();
+  if (FILE *f = std::fopen((dir + "/progress.txt").c_str(), "w")) {
+    std::fputs("step one", f);
+    std::fclose(f);
+  }
+  CHECK(read_progress(dir + "/progress.txt", 100) == "step one");
+  CHECK(read_progress(dir + "/progress.txt", 3) == "...one");
+  std::remove((dir + "/progress.txt").c_str());
+
   Tasks again;
   again.load(dir);
   CHECK(again.list.size() == 2 && again.queue.size() == 1);
+  CHECK(again.find(a)->progress == dir + "/progress.txt" && again.find(a)->progress_pinned);
   CHECK(again.queue[0].call.args["path"] == ".");
   CHECK(is_approved(*again.find(a), act));
   again.remove(b);

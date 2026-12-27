@@ -23,6 +23,8 @@ std::string tools_json();
 std::string with_tools(const std::string &system);
 // Extracts the first tool call from raw model output.
 bool parse_tool_call(const std::string &raw, ToolCall &out);
+// True if the output starts a tool call that is incomplete or malformed.
+bool cut_off_tool_call(const std::string &raw);
 // Removes reasoning and tool-call markup for display.
 std::string visible_text(const std::string &raw, bool streaming);
 Action plan_action(const ToolCall &call);

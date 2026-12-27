@@ -96,13 +96,16 @@ Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses t
 | `/task pause <n>` and `/task resume <n>` | Pause or resume a task |
 | `/task delete <n>` | Delete a task and its results |
 | `/task run <n>` | Run a task now |
-| `/task results <n>` | Show the latest saved results |
+| `/task results <n>` | Show the latest saved results and the progress file |
+| `/task progress <n> <file>` | Keep a progress file updated; `off` clears it |
 | `/task review` | Review the next PC action a task asked for |
 | `/task revoke <n>` | Withdraw a task's standing approvals |
 
 When a task wants to perform a PC action, the app queues it and shows a reminder above the input box. In `/task review`, press **Y** to run it once, **N** to decline, or **A** to run it and let that one task repeat exactly the same action on its own. Any change to the action, such as a different path or command, asks again.
 
 Results are saved in `~/.local/share/matrixchat/task-<n>.log`.
+
+A task's progress file is the file it writes, or the one you set with `/task progress`. Each later run sees the latest contents and adds its new progress to the end. Grant the folder that holds it with `/permissions grant` so the task can update it unattended. Failed or cut-off actions are reported in the results.
 
 ## Switching models
 
