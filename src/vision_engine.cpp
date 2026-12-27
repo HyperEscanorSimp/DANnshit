@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <thread>
 
 struct VisionEngine::Impl {
@@ -41,9 +43,7 @@ static std::string piece(const llama_vocab *v, llama_token t, bool special) {
   return s;
 }
 
-bool VisionEngine::ask(const std::string &model, const std::string &mmproj, const Image &img,
-                       const std::string &prompt, bool think, int threads, std::string &answer, std::string &error) {
-  answer.clear();
+bool VisionEngine::load(const std::string &model, const std::string &mmproj, int threads, std::string &error) {
   if (impl_->model_path != model || impl_->proj_path != mmproj) {
     unload();
     Impl &v = *impl_;
@@ -56,7 +56,7 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     v.model = llama_model_load_from_file(model.c_str(), mp);
-    if (!v.model) return fail("Could not load the vision model " + model);
+    if (!v.model) return fail("Could not load the model " + model);
     int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = std::min(4096, std::max(1024, llama_model_n_ctx_train(v.model)));
@@ -66,7 +66,7 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     cp.abort_callback = [](void *d) { return static_cast<VisionEngine *>(d)->cancel.load(); };
     cp.abort_callback_data = this;
     v.ctx = llama_init_from_model(v.model, cp);
-    if (!v.ctx) return fail("Could not create a context for the vision model.");
+    if (!v.ctx) return fail("Could not create a context for the model.");
     mtmd_context_params vp = mtmd_context_params_default();
     vp.use_gpu = false;
     vp.n_threads = th;
@@ -74,8 +74,7 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     vp.warmup = false;
     vp.image_max_tokens = 1280;
     v.mctx = mtmd_init_from_file(mmproj.c_str(), v.model, vp);
-    if (!v.mctx) return fail("Could not load the vision projector " + mmproj);
-    if (!mtmd_support_vision(v.mctx)) return fail(mmproj + " is not an image projector.");
+    if (!v.mctx) return fail("Could not load the projector " + mmproj);
     const llama_vocab *vocab = llama_model_get_vocab(v.model);
     v.smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(v.smpl, llama_sampler_init_top_k(50));
@@ -90,13 +89,74 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     v.model_path = model;
     v.proj_path = mmproj;
   }
+  return true;
+}
+
+bool load_image(const std::string &path, Image &img) {
+  mtmd_helper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+  std::ifstream f(path, std::ios::binary);
+  std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  auto opt = mtmd_helper_init_opt_default();
+  mtmd_helper_media_meta meta{};
+  if (data.empty() || mtmd_helper_get_media_meta((const unsigned char *)data.data(), data.size(), opt, &meta) != 0 ||
+      meta.type != MTMD_HELPER_MEDIA_TYPE_IMAGE || (uint64_t)meta.width * meta.height > 60000000)
+    return false;
+  auto w = mtmd_helper_bitmap_init_from_buf(nullptr, (const unsigned char *)data.data(), data.size(), false, opt);
+  if (!w.bitmap) return false;
+  img.w = (int)mtmd_bitmap_get_nx(w.bitmap);
+  img.h = (int)mtmd_bitmap_get_ny(w.bitmap);
+  const unsigned char *d = mtmd_bitmap_get_data(w.bitmap);
+  img.rgb.assign(d, d + mtmd_bitmap_get_n_bytes(w.bitmap));
+  mtmd_bitmap_free(w.bitmap);
+  return img.w > 0 && img.h > 0 && img.rgb.size() == (size_t)img.w * img.h * 3;
+}
+
+bool VisionEngine::ask(const std::string &model, const std::string &mmproj, const Image &img,
+                       const std::string &prompt, bool think, int threads, std::string &answer, std::string &error) {
+  answer.clear();
+  if (!load(model, mmproj, threads, error)) return false;
+  if (!mtmd_support_vision(impl_->mctx)) {
+    error = mmproj + " is not an image projector.";
+    unload();
+    return false;
+  }
+  return run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, think ? 768 : 160, answer, error);
+}
+
+bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj, const std::string &file, const std::string &prompt,
+                            bool think, int threads, int limit, std::string &answer, std::string &error) {
+  answer.clear();
+  Image img;
+  if (load_image(file, img)) {
+    if (!load(model, mmproj, threads, error)) return false;
+    if (!mtmd_support_vision(impl_->mctx)) {
+      error = "That model cannot read images.";
+      return false;
+    }
+    img = shrink(img, 1024);
+    return run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, limit, answer, error);
+  }
+  if (!load(model, mmproj, threads, error)) return false;
+  if (!mtmd_support_audio(impl_->mctx)) {
+    error = "Could not read that file.";
+    return false;
+  }
+  auto w = mtmd_helper_bitmap_init_from_file(impl_->mctx, file.c_str(), false, mtmd_helper_init_opt_default());
+  if (!w.bitmap) {
+    error = "Could not read that audio file.";
+    return false;
+  }
+  return run(w.bitmap, prompt, think, limit, answer, error);
+}
+
+bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int max_out, std::string &answer, std::string &error) {
+  mtmd_bitmap *bmp = (mtmd_bitmap *)bitmap;
   Impl &v = *impl_;
   const llama_vocab *vocab = llama_model_get_vocab(v.model);
   const std::string marker = "@@DAN_IMAGE@@";
   Message m{Role::User, marker + prompt, 0, ""};
   auto parts = v.chat->render("You are a helpful assistant.", {&m}, false, think);
 
-  mtmd_bitmap *bmp = mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data());
   std::vector<std::string> texts;
   std::vector<int> kinds;  // 0 template, 1 input, 2 image
   std::string tail;
@@ -138,13 +198,13 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
   mtmd_bitmap_free(bmp);
   if (rc != 0) {
     mtmd_input_chunks_free(chunks);
-    error = "Could not prepare the screenshot for the vision model.";
+    error = "Could not prepare the input for the model.";
     return false;
   }
   int n_ctx = (int)llama_n_ctx(v.ctx);
   if ((int)mtmd_helper_get_n_tokens(chunks) > n_ctx - 256) {
     mtmd_input_chunks_free(chunks);
-    error = "The screenshot is too large for the vision model.";
+    error = "The input is too large for the model.";
     return false;
   }
   llama_memory_clear(llama_get_memory(v.ctx), true);
@@ -161,13 +221,13 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     return false;
   }
   if (rc != 0) {
-    error = "The vision model failed to read the screenshot.";
+    error = "The model failed to read the input.";
     return false;
   }
   if (tail.size() > 64) tail.erase(0, tail.size() - 64);
   size_t open = tail.rfind("<think>");
   if (open != std::string::npos && tail.find("</think>", open) == std::string::npos) answer = "<think>";
-  int limit = std::min(think ? 768 : 160, n_ctx - (int)pos - 1);
+  int limit = std::min(max_out, n_ctx - (int)pos - 1);
   for (int i = 0; i < limit && !cancel; i++) {
     llama_token t = llama_sampler_sample(v.smpl, v.ctx, -1);
     if (llama_vocab_is_eog(vocab, t)) break;

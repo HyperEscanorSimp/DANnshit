@@ -8,6 +8,7 @@
 #include "todo.h"
 #include "update.h"
 #include "web.h"
+#include "upload.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -365,6 +366,24 @@ static void test_web() {
   CHECK(std::string(search_engine("nope").id) == "bing");
 }
 
+static void test_upload() {
+  namespace fs = std::filesystem;
+  fs::path d = fs::temp_directory_path() / ("dan-up-" + std::to_string(getpid()));
+  fs::create_directories(d);
+  auto put = [&](const char *n, const std::string &c) { std::ofstream(d / n, std::ios::binary) << c; return (d / n).string(); };
+  std::string err;
+  CHECK(read_document(put("a.txt", "hello\r\nworld\n"), err) == "hello\nworld");
+  CHECK(read_document(put("a.html", "<p>Hi <b>there</b></p>"), err) == "Hi there");
+  CHECK(read_document(put("b.bin", std::string(100, '\0')), err).empty() && !err.empty());
+  std::string pdf = "%PDF-1.4\n1 0 obj\n<< >>\nstream\nBT /F1 12 Tf (Hello \\(PDF\\)) Tj ET\nendstream\nendobj\n";
+  CHECK(read_document(put("a.pdf", pdf), err) == "Hello (PDF)");
+  CHECK(upload_kind("x.PNG") == UploadKind::Image);
+  CHECK(uri_path("file:///tmp/a%20b.txt\r") == "/tmp/a b.txt");
+  CHECK(upload_request("upload " + (d / "a.txt").string()) == (d / "a.txt").string());
+  CHECK(upload_request("upload the photos").empty());
+  fs::remove_all(d);
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -570,6 +589,7 @@ int main() {
   test_peers(dir);
   test_split();
   test_web();
+  test_upload();
   test_specs();
   test_vision(dir);
   {

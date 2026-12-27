@@ -242,6 +242,10 @@ Peer traffic is encrypted and authenticated with a key derived from the access c
 
 `/web <query>` searches the web and answers from the results. You can also ask in chat, such as "search the web for Linux Mint." `/web open` opens the search in your browser, and `/web open <n>` opens one result. Choose the search engine and browser in the Settings drawer, or with `/web engine bing|duckduckgo|google|wikipedia` and `/web browser <name>`. If the chosen engine does not return results to DAN, DAN uses another engine and says so. Web results are treated as untrusted: while they are part of the conversation, every action needs your confirmation.
 
+## Uploads
+
+`/upload` opens a file chooser, and `/upload <path>` attaches a file directly. You can also drop a file onto the window or say "upload ~/notes.txt". Your next message is answered using that file, and pressing Enter on an empty input asks for a summary. Documents can be text, Markdown, HTML, PDF, Word (.docx), OpenDocument, PowerPoint, Excel or EPUB. Images need a vision model. Uploaded content is untrusted, so actions while it is part of the conversation always need your confirmation.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.
