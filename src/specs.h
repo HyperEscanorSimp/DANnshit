@@ -29,5 +29,6 @@ struct Candidate {
 
 const std::vector<Candidate> &chat_ladder();
 const std::vector<Candidate> &vision_ladder();
+const std::vector<Candidate> &voice_ladder();
 // The best candidate that fits `s` and improves on the model at `current`. Returns -1 if none.
 int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const std::string &current, int64_t current_size);

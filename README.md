@@ -246,6 +246,10 @@ Peer traffic is encrypted and authenticated with a key derived from the access c
 
 `/upload` opens a file chooser, and `/upload <path>` attaches a file directly. You can also drop a file onto the window or say "upload ~/notes.txt". Your next message is answered using that file, and pressing Enter on an empty input asks for a summary. Documents can be text, Markdown, HTML, PDF, Word (.docx), OpenDocument, PowerPoint, Excel or EPUB. Images need a vision model. Uploaded content is untrusted, so actions while it is part of the conversation always need your confirmation.
 
+## Voice
+
+Voice is an optional add-on. `/voice download` or **Add voice** in the Models drawer offers a voice model that fits this computer. `/listen` or Ctrl+R records from your microphone and puts what you said in the input box. Recording stops when you pause or press Enter. `/listen <file.wav>` transcribes a recording. `/speak` reads the last reply aloud, and `/voice on` makes DAN speak every reply. `/voice female` or `/voice male` changes the voice. Recording and playback use PulseAudio, PipeWire or ALSA tools.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.

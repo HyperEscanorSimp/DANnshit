@@ -9,6 +9,7 @@
 #include "update.h"
 #include "web.h"
 #include "upload.h"
+#include "voice.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -384,6 +385,13 @@ static void test_upload() {
   fs::remove_all(d);
 }
 
+static void test_voice() {
+  CHECK(speakable("**Hi** there\nSee https://x.com/a now") == "Hi there. See a link now");
+  CHECK(voice_listens("LFM3-Audio-2B-Q4_K_M.gguf") && voice_speaks("LFM3-Audio-2B-Q4_K_M.gguf"));
+  CHECK(!voice_listens("Kokoro-82M-F32.gguf") && voice_speaks("Kokoro-82M-F32.gguf"));
+  CHECK(!voice_speaks("Qwen3-ASR-0.6B-Q8_0.gguf"));
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -590,6 +598,7 @@ int main() {
   test_split();
   test_web();
   test_upload();
+  test_voice();
   test_specs();
   test_vision(dir);
   {

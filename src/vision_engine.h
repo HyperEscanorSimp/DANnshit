@@ -15,12 +15,19 @@ class VisionEngine {
   // Answers `prompt` about an image or audio file.
   bool ask_file(const std::string &model, const std::string &mmproj, const std::string &file, const std::string &prompt,
                 bool think, int threads, int limit, std::string &answer, std::string &error);
+  // Transcribes speech in an audio file.
+  bool listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads, std::string &text,
+              std::string &error);
+  // Speaks `text` into a WAV file.
+  bool speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
+             const std::string &out, int threads, std::string &error);
   void unload();
   std::atomic<bool> cancel{false};
 
  private:
   bool load(const std::string &model, const std::string &mmproj, int threads, std::string &error);
-  bool run(void *bitmap, const std::string &prompt, bool think, int limit, std::string &answer, std::string &error);
+  bool run(void *bitmap, const std::string &prompt, bool think, int limit, std::string &answer, std::string &error,
+           const std::string &system = "You are a helpful assistant.");
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

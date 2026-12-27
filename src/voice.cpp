@@ -1,0 +1,188 @@
+#include "voice.h"
+
+#include "models.h"
+#include "store.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <initializer_list>
+#include <iterator>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+
+namespace fs = std::filesystem;
+
+std::vector<VisionModel> voice_models(const std::string &data_dir) {
+  std::vector<VisionModel> out;
+  std::error_code ec;
+  std::vector<fs::path> dirs;
+  for (fs::directory_iterator it(data_dir + "/voice", ec), end; !ec && it != end; it.increment(ec))
+    if (it->is_directory(ec)) dirs.push_back(it->path());
+  std::sort(dirs.begin(), dirs.end());
+  for (auto &d : dirs) {
+    std::string m, p;
+    for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+      std::string f = it->path().string();
+      if (lower(it->path().extension().string()) != ".gguf") continue;
+      (is_mmproj(f) ? p : m) = f;
+    }
+    if (!m.empty() && !p.empty()) out.push_back({m, p});
+  }
+  return out;
+}
+
+static bool named(const std::string &m, std::initializer_list<const char *> l) {
+  std::string b = lower(base_name(m));
+  for (auto x : l)
+    if (b.find(x) != std::string::npos) return true;
+  return false;
+}
+
+bool voice_listens(const std::string &m) { return !named(m, {"kokoro", "soprano", "tts", "phonon", "voca", "chatterbox"}); }
+bool voice_speaks(const std::string &m) { return !named(m, {"asr", "voxtral", "ultravox", "whisper"}); }
+
+static void write_wav(const std::string &path, const std::string &pcm, uint32_t rate) {
+  std::ofstream f(path, std::ios::binary);
+  auto u32 = [&](uint32_t v) { f.write((const char *)&v, 4); };
+  auto u16 = [&](uint16_t v) { f.write((const char *)&v, 2); };
+  f.write("RIFF", 4), u32(36 + (uint32_t)pcm.size()), f.write("WAVEfmt ", 8);
+  u32(16), u16(1), u16(1), u32(rate), u32(rate * 2), u16(2), u16(16);
+  f.write("data", 4), u32((uint32_t)pcm.size());
+  f.write(pcm.data(), (std::streamsize)pcm.size());
+}
+
+std::string record_audio(const std::string &out, const std::atomic<bool> &stop) {
+  const int rate = 16000;
+  std::string raw = out + ".raw";
+  std::vector<std::string> cmd;
+  std::string p;
+  if (!(p = find_program("parecord")).empty())
+    cmd = {p, "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50", raw};
+  else if (!(p = find_program("pw-record")).empty())
+    cmd = {p, "--format", "s16", "--rate", "16000", "--channels", "1", "--raw", raw};
+  else if (!(p = find_program("arecord")).empty())
+    cmd = {p, "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", raw};
+  else return "No audio recorder was found. Install pulseaudio-utils or alsa-utils.";
+  std::remove(raw.c_str());
+  std::atomic<int> pid{0};
+  std::atomic<bool> ended{false};
+  std::string log;
+  std::thread t([&] {
+    capture(cmd, log, &pid);
+    ended = true;
+  });
+  std::string pcm;
+  size_t seen = 0;
+  double noise = 0;
+  int windows = 0, quiet = 0;
+  bool heard = false;
+  const size_t win = rate / 10 * 2;  // 100 ms
+  for (int ticks = 0; !stop && !ended && ticks < 600; ticks++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::ifstream f(raw, std::ios::binary);
+    if (!f) continue;
+    f.seekg((std::streamoff)pcm.size());
+    char buf[8192];
+    while (f.read(buf, sizeof buf) || f.gcount() > 0) pcm.append(buf, (size_t)f.gcount());
+    while (pcm.size() - seen >= win) {
+      double sum = 0;
+      for (size_t i = seen; i < seen + win; i += 2) {
+        int16_t s = (int16_t)((unsigned char)pcm[i] | (unsigned char)pcm[i + 1] << 8);
+        sum += (double)s * s;
+      }
+      seen += win;
+      double rms = std::sqrt(sum / (win / 2));
+      windows++;
+      if (windows <= 3) {
+        noise = std::max(noise, rms);
+        continue;
+      }
+      double floor = std::max(300.0, std::min(noise, 1500.0) * 2.5);
+      if (rms > floor) heard = true, quiet = 0;
+      else if (heard) quiet++;
+    }
+    if (heard && quiet >= 15) break;
+    if (!heard && windows >= 100) break;
+  }
+  bool early = ended;
+  for (int i = 0; i < 50 && !ended; i++) {
+    int id = pid;
+    if (id > 0) kill(id, SIGTERM);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  t.join();
+  std::ifstream f(raw, std::ios::binary);
+  pcm.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  std::remove(raw.c_str());
+  if (early && pcm.empty()) return "Could not record from the microphone. " + trim(log);
+  if (pcm.size() < (size_t)rate / 2) return "The recording was too short.";
+  if (!heard && !stop) return "No speech was heard.";
+  pcm.resize(pcm.size() & ~(size_t)1);
+  write_wav(out, pcm, rate);
+  return "";
+}
+
+std::string speakable(const std::string &text) {
+  std::string o;
+  for (size_t i = 0; i < text.size(); i++) {
+    if (text.compare(i, 3, "```") == 0) {
+      size_t e = text.find("```", i + 3);
+      o += " code omitted. ";
+      if (e == std::string::npos) break;
+      i = e + 2;
+      continue;
+    }
+    if (text.compare(i, 7, "http://") == 0 || text.compare(i, 8, "https://") == 0) {
+      while (i + 1 < text.size() && !std::isspace((unsigned char)text[i + 1])) i++;
+      o += "a link";
+      continue;
+    }
+    char c = text[i];
+    if (c == '*' || c == '`' || c == '#' || c == '|' || c == '_') c = ' ';
+    if (c == '\n') {
+      while (!o.empty() && o.back() == ' ') o.pop_back();
+      if (!o.empty() && std::string(".!?,:;").find(o.back()) == std::string::npos) o += '.';
+      c = ' ';
+    }
+    if (c == ' ' && (o.empty() || o.back() == ' ')) continue;
+    o += c;
+  }
+  o = trim(o);
+  if (o.size() > 600) {
+    size_t cut = o.find_last_of(".!?", 600);
+    if (cut == std::string::npos || cut < 200) cut = o.rfind(' ', 600);
+    if (cut == std::string::npos) cut = 600;
+    o.resize(cut + 1);
+  }
+  return trim(o);
+}
+
+std::string Player::play(const std::string &file) {
+  stop();
+  std::string p = find_program("paplay");
+  if (p.empty()) p = find_program("pw-play");
+  if (p.empty()) p = find_program("aplay");
+  if (p.empty()) return "No audio player was found. Install pulseaudio-utils or alsa-utils.";
+  on_ = true;
+  t_ = std::thread([this, p, file] {
+    std::string out;
+    capture({p, file}, out, &pid_);
+    on_ = false;
+  });
+  return "";
+}
+
+void Player::stop() {
+  if (!t_.joinable()) return;
+  for (int i = 0; i < 50 && on_; i++) {
+    int id = pid_;
+    if (id > 0) kill(id, SIGTERM);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  t_.join();
+}

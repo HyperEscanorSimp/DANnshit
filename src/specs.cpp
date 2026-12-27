@@ -164,6 +164,16 @@ const std::vector<Candidate> &vision_ladder() {
   return v;
 }
 
+const std::vector<Candidate> &voice_ladder() {
+  static const std::vector<Candidate> v = {
+      {"Kokoro 82M (speaks only)", HF "ggml-org/Kokoro-82M-GGUF/resolve/main/Kokoro-82M-F32.gguf",
+       HF "ggml-org/Kokoro-82M-GGUF/resolve/main/mmproj-Kokoro-82M-F16.gguf", 270},
+      {"LFM3-Audio 2B", HF "LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/LFM3-Audio-2B-Q4_K_M.gguf",
+       HF "LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/mmproj-LFM3-Audio-2B-Q8_0.gguf", 1404},
+  };
+  return v;
+}
+
 int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const string &current, int64_t current_size) {
   int64_t budget = model_budget(s);
   string cur = lower(base_name(current));

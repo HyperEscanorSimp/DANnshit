@@ -12,6 +12,7 @@
 #include "tools.h"
 #include "update.h"
 #include "upload.h"
+#include "voice.h"
 #include "web.h"
 
 #include <X11/Xatom.h>
@@ -1548,7 +1549,8 @@ struct App {
 
   void cancel_job() {
     job_cancel = true;
-    if (job_stoppable) eye.cancel = true;
+    if (job_stoppable) eye.cancel = true, ear.cancel = true;
+    stop_rec = true;
     int p = job_pid;
     if (p > 0) kill(p, SIGTERM);
   }
@@ -1557,6 +1559,7 @@ struct App {
     job_cancel = false;
     job_pid = 0;
     eye.cancel = false;
+    ear.cancel = false;
     job_stoppable = stoppable;
     working = true;
     worker_done = false;
@@ -2536,6 +2539,186 @@ struct App {
     }
   }
 
+  // ---------- Add-on downloads ----------
+
+  std::vector<std::pair<std::string, std::string>> addon_dl;
+  std::function<void()> addon_done;
+
+  void fetch_files(std::vector<std::pair<std::string, std::string>> files, std::function<void()> done) {
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    addon_dl.clear();
+    for (auto &f : files)
+      if (!file_exists(f.second)) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(f.second).parent_path(), ec);
+        addon_dl.push_back(f);
+      }
+    if (addon_dl.empty()) return done();
+    addon_done = std::move(done);
+    dl.start(addon_dl[0].first, addon_dl[0].second);
+    notice("Downloading " + base_name(addon_dl[0].second) + "...");
+  }
+
+  void addon_downloaded(const std::string &path, const std::string &err) {
+    addon_dl.erase(addon_dl.begin());
+    if (path.empty()) {
+      addon_dl.clear();
+      addon_done = nullptr;
+      return notice(err);
+    }
+    if (!addon_dl.empty()) {
+      dl.start(addon_dl[0].first, addon_dl[0].second);
+      return notice("Downloading " + base_name(addon_dl[0].second) + "...");
+    }
+    auto done = std::move(addon_done);
+    addon_done = nullptr;
+    if (done) done();
+  }
+
+  // ---------- Voice ----------
+
+  VisionEngine ear;
+  Player player;
+  std::atomic<bool> stop_rec{false};
+  std::atomic<bool> recording{false};
+  std::string heard, voice_err;
+  std::vector<VisionModel> drawer_voice;
+  std::string to_speak;
+
+  bool speaking_on() const { return store.cfg.get("speak") == "on"; }
+
+  VisionModel voice_for(bool listen) {
+    auto list = voice_models(store.data_dir);
+    std::string cur = store.cfg.get("voice");
+    VisionModel pick;
+    for (auto &m : list) {
+      if (!(listen ? voice_listens(m.path) : voice_speaks(m.path))) continue;
+      if (m.path == cur) return m;
+      if (pick.path.empty()) pick = m;
+    }
+    return pick;
+  }
+
+  void offer_voice(const std::string &why) {
+    Specs sp = read_specs(store.data_dir);
+    const auto &l = voice_ladder();
+    int i = best_upgrade(l, sp, "", 0);
+    if (i < 0) return notice(why + " No voice model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    offer_voice_model(l[i], why);
+  }
+
+  void offer_voice_model(Candidate c, const std::string &why) {
+    std::string mn = url_model_name(c.url), pn = url_model_name(c.proj);
+    std::string d = store.data_dir + "/voice/" + mn.substr(0, mn.size() - 5);
+    std::string body = (why.empty() ? "" : why + "\n\n") + "Download the voice add-on " + c.name + "  (" + human_size(c.mb * 1e6) +
+                       ")\n\nChecked: " + describe_specs(read_specs(store.data_dir)) + ".";
+    ask_prompt("Add voice to DAN?", body, "[Y] Download", [this, c, d, mn, pn] {
+      fetch_files({{c.url, d + "/" + mn}, {c.proj, d + "/" + pn}}, [this, d, mn] {
+        store.cfg.extra["voice"] = d + "/" + mn;
+        store.save_config();
+        notice("Voice is ready with " + mn + ". /listen or Ctrl+R takes voice input, and /speak reads the last reply.");
+      });
+    });
+  }
+
+  void listen(const std::string &file) {
+    VisionModel m = voice_for(true);
+    if (m.path.empty()) return offer_voice("Voice input needs a voice model that can listen.");
+    player.stop();
+    stop_rec = false;
+    heard.clear();
+    voice_err.clear();
+    int threads = store.cfg.threads;
+    std::string wav = file.empty() ? store.data_dir + "/voice-in.wav" : file;
+    bool rec = file.empty();
+    recording = rec;
+    run_job(rec ? "listening...  (Enter when done, Esc cancels)" : "transcribing...  (Esc to stop)", [=] {
+      if (rec) {
+        voice_err = record_audio(wav, stop_rec);
+        recording = false;
+        if (!voice_err.empty() || job_cancel) return;
+      }
+      ear.listen(m.path, m.mmproj, wav, threads, heard, voice_err);
+      if (rec) std::remove(wav.c_str());
+    }, [=] {
+      recording = false;
+      if (rec) std::remove(wav.c_str());
+      if (job_cancel) return notice("Voice input stopped.");
+      if (!voice_err.empty()) return notice(voice_err);
+      std::string t = trim(visible_text(heard, false));
+      if (t.empty()) return notice("No speech was heard.");
+      edit_in_input(t);
+      notice("Heard: " + t + "\nPress Enter to send it.");
+    }, true);
+  }
+
+  void speak(const std::string &text) {
+    VisionModel m = voice_for(false);
+    if (m.path.empty()) return offer_voice("Spoken replies need a voice model.");
+    std::string t = speakable(text);
+    if (t.empty()) return notice("There is nothing to say.");
+    player.stop();
+    voice_err.clear();
+    int threads = store.cfg.threads;
+    std::string wav = store.data_dir + "/voice-out.wav", who = store.cfg.get("voice_name");
+    run_job("preparing speech...  (Esc to stop)", [=] {
+      ear.speak(m.path, m.mmproj, t, who, wav, threads, voice_err);
+    }, [=] {
+      if (job_cancel) return;
+      if (!voice_err.empty()) return notice(voice_err);
+      std::string e = player.play(wav);
+      if (!e.empty()) notice(e);
+    }, true);
+  }
+
+  std::string last_reply() const {
+    for (size_t i = msgs.size(); i-- > 0;)
+      if (msgs[i].role == Role::Assistant && !trim(msgs[i].view).empty()) return trim(msgs[i].view);
+    return "";
+  }
+
+  void voice_command(const std::string &arg) {
+    std::string a = lower(arg);
+    auto list = voice_models(store.data_dir);
+    if (a.empty()) {
+      std::string o = list.empty() ? "No voice model is installed. /voice download gets one." : "Voice models:";
+      for (size_t i = 0; i < list.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i].path) + (list[i].path == store.cfg.get("voice") ? "  (in use)" : "");
+      return notice(o + "\nSpoken replies are " + (speaking_on() ? "on" : "off") +
+                    ". /voice on|off, /listen, /speak [text], /voice female|male, /voice download, /voice <n>.");
+    }
+    if (a == "on" || a == "off") {
+      if (a == "on" && voice_for(false).path.empty()) return offer_voice("Spoken replies need a voice model.");
+      store.cfg.extra["speak"] = a;
+      store.save_config();
+      if (a == "off") player.stop();
+      return notice(a == "on" ? "DAN will speak its replies." : "Spoken replies are off.");
+    }
+    if (a == "download") return offer_voice("");
+    if (a == "stop") return player.stop();
+    if (a == "unload") {
+      ear.unload();
+      return notice("Unloaded the voice model.");
+    }
+    int i = index_arg(a, list.size());
+    if (i >= 0) {
+      store.cfg.extra["voice"] = list[i].path;
+      store.save_config();
+      return notice("Using the voice model " + base_name(list[i].path) + ".");
+    }
+    if (a.rfind("get ", 0) == 0) {
+      int k = index_arg(trim(a.substr(4)), voice_ladder().size());
+      if (k < 0) return notice("Usage: /voice get <n>");
+      return offer_voice_model(voice_ladder()[k], "");
+    }
+    if (a.find(' ') == std::string::npos && a.find('/') == std::string::npos) {
+      store.cfg.extra["voice_name"] = a;
+      store.save_config();
+      return notice("Voice set to " + a + ".");
+    }
+    notice("Usage: /voice [on|off|download|female|male|<n>]");
+  }
+
   static std::string find_query(const std::string &line) {
     std::string l = lower(line);
     for (const char *p : {"search my chats for ", "search chats for ", "search my past chats for ", "search past chats for ",
@@ -3337,7 +3520,10 @@ struct App {
             active = -1;
             dirty = true;
             if (!e.text.empty()) notice(e.text);
-            else if (!stopped) handle_tool_call(raw);
+            else if (!stopped) {
+              handle_tool_call(raw);
+              if (speaking_on() && !busy() && !job && !chat_remote) to_speak = trim(visible_text(raw, false));
+            }
           }
           break;
       }
@@ -3345,7 +3531,9 @@ struct App {
 
     if (dl.active() && dl.finished() && !busy() && !task_id && llm->state() != LlmState::Loading) {
       std::string err, path = dl.finish(err);
-      if (!vision_dl.empty()) {
+      if (!addon_dl.empty()) {
+        addon_downloaded(path, err);
+      } else if (!vision_dl.empty()) {
         vision_downloaded(path, err);
       } else if (path.empty()) notice(err);
       else {
@@ -3370,6 +3558,12 @@ struct App {
       bool up = pick_for_upload;
       pick_for_upload = false;
       if (!picked.empty()) up ? attach(picked) : switch_model(picked);
+    }
+
+    if (!to_speak.empty() && !busy() && !task_id && llm->state() == LlmState::Ready) {
+      std::string t;
+      t.swap(to_speak);
+      if (!voice_for(false).path.empty()) speak(t);
     }
 
     if (working && worker_done) {
@@ -3843,7 +4037,8 @@ struct App {
       case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
-    if (working) status = job_done ? job_status : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
+    if (player.playing() && llm->state() != LlmState::Busy) status = "speaking...  (Esc to stop)";
+    if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
     if (active >= 0) {
       std::string p = action_progress(msgs[active].text);
       if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
@@ -4143,6 +4338,7 @@ struct App {
     if (i == 2) {
       drawer_models = known_models();
       drawer_vision = vision.list();
+      drawer_voice = voice_models(store.data_dir);
     }
   }
 
@@ -4194,6 +4390,8 @@ struct App {
         run("Retry", "/retry");
         run("Copy last reply", "/copy");
         fill("Save last reply", "/save ");
+        run("Voice input", "/listen");
+        run("Speak last reply", "/speak");
         run("Upload a file", "/upload");
         if (!attachment.empty()) run("Remove attachment", "/upload cancel");
         fill("Web search", "/web ");
@@ -4250,6 +4448,18 @@ struct App {
         if (more("Vision options")) {
           run("Vision types", "/vision types");
           if (!vision.model.empty()) run("Unload vision", "/vision off");
+        }
+        head("Voice");
+        for (size_t i = 0; i < drawer_voice.size(); i++)
+          run(base_name(drawer_voice[i].path), "/voice " + num(i), drawer_voice[i].path == store.cfg.get("voice"));
+        if (drawer_voice.empty()) run("Add voice", "/voice download");
+        else {
+          toggle("Speak replies", speaking_on(), "/voice");
+          if (more("Voice options")) {
+            stay("Female voice", "/voice female", store.cfg.get("voice_name", "female") == "female");
+            stay("Male voice", "/voice male", store.cfg.get("voice_name") == "male");
+            run("Unload voice", "/voice unload");
+          }
         }
         break;
       }
@@ -4972,6 +5182,9 @@ struct App {
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
           "/upgrade chat|vision  offer a better model that fits this computer\n"
+          "/listen            speak your next message (Ctrl+R)\n"
+          "/speak [text]      read the last reply or some text aloud\n"
+          "/voice [on|off|download]  spoken replies and the voice add-on\n"
           "/upload [path]     attach an image or document to your next message (or drop a file here)\n"
           "/web <query>       search the web (/web open [n], /web engine, /web browser)\n"
           "/split [work]      split work into subtasks run here and on peers (/split cancel)\n"
@@ -5123,6 +5336,14 @@ struct App {
       }
     } else if (cmd == "/upload" || cmd == "/attach") {
       upload_command(arg);
+    } else if (cmd == "/listen") {
+      std::string f = expand_path(arg);
+      if (!f.empty() && !file_exists(f)) notice("No such audio file: " + arg);
+      else listen(f);
+    } else if (cmd == "/speak") {
+      speak(arg.empty() ? last_reply() : arg);
+    } else if (cmd == "/voice") {
+      voice_command(arg);
     } else if (cmd == "/web") {
       web_command(arg);
     } else if (cmd == "/split") {
@@ -5354,9 +5575,9 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/find", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
-        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/split", "/task", "/tasks", "/template",
-        "/tools", "/update", "/upgrade", "/upload", "/vision", "/web"};
+        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/find", "/forget", "/help", "/hf", "/listen", "/memory", "/model", "/new", "/now", "/peer", "/peers", "/permissions",
+        "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/task", "/tasks", "/template",
+        "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
@@ -5367,6 +5588,7 @@ struct App {
         {"/peer", {"add", "ask", "code", "confirm", "find", "name", "newcode", "off", "remove", "tailscale", "wired"}},
         {"/upgrade", {"chat", "vision"}},
         {"/web", {"browser", "engine", "open"}},
+        {"/voice", {"download", "female", "male", "off", "on", "stop", "unload"}},
         {"/chat", {"delete", "new"}},
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
@@ -5486,6 +5708,13 @@ struct App {
 
     std::string f = find_query(line);
     if (!f.empty()) return find_command(f);
+    std::string lv = lower(line);
+    while (!lv.empty() && (lv.back() == '.' || lv.back() == '!' || lv.back() == '?')) lv.pop_back();
+    if (lv == "read that aloud" || lv == "read it aloud" || lv == "say that out loud" || lv == "read your last reply aloud")
+      return speak(last_reply());
+    if (lv == "speak your replies" || lv == "turn on spoken replies" || lv == "enable spoken replies") return voice_command("on");
+    if (lv == "stop speaking" || lv == "turn off spoken replies" || lv == "disable spoken replies") return voice_command("off");
+    if (lv == "listen to me" || lv == "start voice input" || lv == "use voice input") return listen("");
     std::string up = upload_request(line);
     if (!up.empty()) return attach(up);
     std::string fact = auto_memory(line);
@@ -5552,6 +5781,10 @@ struct App {
         case XK_a: cursor = 0; return;
         case XK_e: cursor = input.size(); return;
         case XK_f: edit_in_input("/find "); return;
+        case XK_r:
+          if (working && recording) stop_rec = true;
+          else if (!busy() && !task_id) listen("");
+          return;
         case XK_c:
           if (has_sel()) copy_text(selected_text());
           else if (active >= 0) stop_reply();
@@ -5593,6 +5826,10 @@ struct App {
     switch (ks) {
       case XK_Return:
       case XK_KP_Enter: {
+        if (working && recording) {
+          stop_rec = true;
+          return;
+        }
         if (trim(input).empty() && !attachment.empty() && !busy() && !task_id)
           edit_in_input(upload_kind(attachment) == UploadKind::Image ? "What is in this image?" : "Summarize this document.");
         std::string line = trim(input);
@@ -5608,6 +5845,7 @@ struct App {
         else if (active >= 0) stop_reply();
         else if (looking) eye.cancel = true;
         else if (working && job_done && job_stoppable) cancel_job();
+        else if (player.playing()) player.stop();
         else if (task_id) abort_task();
         else if (dl.active()) dl.cancel();
         return;
@@ -5887,6 +6125,7 @@ struct App {
       m.text = trim(m.text);
       if (!m.text.empty()) store.append_history(m);
     }
+    player.stop();
     remote.stop();
     peers.stop();
     XDestroyImage(img);

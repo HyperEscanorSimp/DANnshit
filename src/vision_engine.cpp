@@ -1,6 +1,11 @@
 #include "vision_engine.h"
 
 #include "chat.h"
+#include "chat-tts-norm.h"
+#include "jinja/lexer.h"
+#include "jinja/parser.h"
+#include "jinja/runtime.h"
+#include "json.h"
 #include "llama.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
@@ -19,6 +24,8 @@ struct VisionEngine::Impl {
   llama_sampler *smpl = nullptr;
   llama_batch_ext *batch = nullptr;
   std::unique_ptr<ChatTemplate> chat;
+  std::string tmpl, bos, eos;
+  std::shared_ptr<common_tts_dicts> dicts;
 };
 
 VisionEngine::VisionEngine() : impl_(new Impl) {}
@@ -86,6 +93,9 @@ bool VisionEngine::load(const std::string &model, const std::string &mmproj, int
     auto tok = [&](llama_token t) { return t == LLAMA_TOKEN_NULL ? std::string() : piece(vocab, t, true); };
     std::string fmt = src ? "" : guess_format(model.substr(model.find_last_of('/') + 1));
     v.chat.reset(new ChatTemplate(src ? src : "", "", tok(llama_vocab_bos(vocab)), tok(llama_vocab_eos(vocab)), fmt));
+    v.tmpl = src ? src : "";
+    v.bos = tok(llama_vocab_bos(vocab));
+    v.eos = tok(llama_vocab_eos(vocab));
     v.model_path = model;
     v.proj_path = mmproj;
   }
@@ -149,13 +159,14 @@ bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj,
   return run(w.bitmap, prompt, think, limit, answer, error);
 }
 
-bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int max_out, std::string &answer, std::string &error) {
+bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int max_out, std::string &answer, std::string &error,
+                       const std::string &system) {
   mtmd_bitmap *bmp = (mtmd_bitmap *)bitmap;
   Impl &v = *impl_;
   const llama_vocab *vocab = llama_model_get_vocab(v.model);
   const std::string marker = "@@DAN_IMAGE@@";
   Message m{Role::User, marker + prompt, 0, ""};
-  auto parts = v.chat->render("You are a helpful assistant.", {&m}, false, think);
+  auto parts = v.chat->render(system, {&m}, false, think);
 
   std::vector<std::string> texts;
   std::vector<int> kinds;  // 0 template, 1 input, 2 image
@@ -207,6 +218,7 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
     error = "The input is too large for the model.";
     return false;
   }
+  llama_set_embeddings(v.ctx, false);
   llama_memory_clear(llama_get_memory(v.ctx), true);
   llama_sampler_reset(v.smpl);
   llama_pos pos = 0;
@@ -249,4 +261,142 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
     return false;
   }
   return true;
+}
+
+bool VisionEngine::listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads,
+                          std::string &text, std::string &error) {
+  text.clear();
+  if (!load(model, mmproj, threads, error)) return false;
+  Impl &v = *impl_;
+  if (!mtmd_support_audio(v.mctx)) {
+    error = "That voice model cannot listen to speech.";
+    return false;
+  }
+  auto w = mtmd_helper_bitmap_init_from_file(v.mctx, file.c_str(), false, mtmd_helper_init_opt_default());
+  if (!w.bitmap || !mtmd_bitmap_is_audio(w.bitmap)) {
+    if (w.bitmap) mtmd_bitmap_free(w.bitmap);
+    error = "Could not read that audio. Use a WAV, MP3 or FLAC file.";
+    return false;
+  }
+  std::string system, prompt = "Transcribe audio to text";
+  if (v.tmpl.find("<additional_tools>") != std::string::npos || v.tmpl.find("List of tools: [") != std::string::npos)
+    system = "Perform ASR.", prompt.clear();
+  else if (v.tmpl.find("<asr_text>") != std::string::npos) prompt.clear();
+  std::string answer;
+  if (!run(w.bitmap, prompt, false, 400, answer, error, system)) return false;
+  size_t a = answer.find("<asr_text>");
+  if (a != std::string::npos) answer = answer.substr(a + 10);
+  text = trim(answer);
+  return true;
+}
+
+bool VisionEngine::speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
+                         const std::string &out, int threads, std::string &error) {
+  if (!load(model, mmproj, threads, error)) return false;
+  Impl &v = *impl_;
+  auto info = mtmd_gen_audio_get_info(v.mctx);
+  if (info.type == MTMD_GEN_AUDIO_TYPE_NONE) {
+    error = "That voice model cannot speak.";
+    return false;
+  }
+  std::string who = voice;
+  mtmd_bitmap *ref = nullptr;
+  if (info.n_voices > 0) {
+    if (!who.empty()) ref = mtmd_gen_audio_get_voice(v.mctx, who.c_str());
+    if (!ref) {
+      who = mtmd_gen_audio_voice_name(v.mctx, 0);
+      ref = mtmd_gen_audio_get_voice(v.mctx, who.c_str());
+    }
+  }
+  std::string prompt = text;
+  if (const char *src = llama_model_chat_template(v.model, "tts")) {
+    if (!v.dicts) {
+      v.dicts = std::make_shared<common_tts_dicts>();
+      for (int32_t i = 0; i < llama_model_meta_arr_n(v.model, "tokenizer.tts_dicts"); i++) {
+        std::string name = llama_model_meta_arr_str(v.model, "tokenizer.tts_dicts", i);
+        std::string k = "tokenizer.tts_dict." + name + ".keys", val = "tokenizer.tts_dict." + name + ".values";
+        int32_t n = llama_model_meta_arr_n(v.model, k.c_str());
+        if (n < 0 || llama_model_meta_arr_n(v.model, val.c_str()) != n) continue;
+        auto &d = (*v.dicts)[name];
+        d.keys.reserve(n), d.values.reserve(n);
+        for (int32_t j = 0; j < n; j++) {
+          d.keys.emplace_back(llama_model_meta_arr_str(v.model, k.c_str(), j));
+          d.values.emplace_back(llama_model_meta_arr_str(v.model, val.c_str(), j));
+        }
+      }
+    }
+    try {
+      jinja::lexer lexer;
+      auto res = lexer.tokenize(src);
+      jinja::program prog = jinja::parse_from_tokens(res);
+      jinja::context ctx(res.source);
+      mtmd_context *mc = v.mctx;
+      common_chat_tts_norm_add_builtins(ctx, v.dicts, [mc](const std::string &word) {
+        char buf[512];
+        return mtmd_gen_audio_g2p(mc, word.c_str(), buf, sizeof buf) > 0 ? std::string(buf) : std::string();
+      });
+      common_json vars = common_json::object();
+      vars["messages"] = common_json::array({common_json::object({{"role", "user"}, {"content", text}})});
+      vars["language"] = "";
+      vars["voice"] = who;
+      jinja::global_from_json(ctx, vars, false);
+      ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(v.bos));
+      ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(v.eos));
+      jinja::runtime rt(ctx);
+      prompt = jinja::runtime::gather_string_parts(rt.execute(prog))->as_string().str();
+    } catch (const std::exception &e) {
+      if (ref) mtmd_bitmap_free(ref);
+      error = std::string("Could not prepare the text to speak: ") + e.what();
+      return false;
+    }
+  }
+  llama_memory_clear(llama_get_memory(v.ctx), true);
+  llama_set_embeddings(v.ctx, true);
+  llama_sampler_reset(v.smpl);
+  mtmd_helper_gen_audio *g = mtmd_helper_gen_audio_init(v.ctx, v.mctx);
+  auto done = [&](const std::string &e) {
+    if (g) mtmd_helper_gen_audio_free(g);
+    if (ref) mtmd_bitmap_free(ref);
+    llama_set_embeddings(v.ctx, false);
+    error = e;
+    return e.empty();
+  };
+  if (!g) return done("The voice model could not start speaking.");
+  mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
+  inp.seq_id = 0;
+  inp.prompt = prompt.c_str();
+  inp.prompt_len = prompt.size();
+  inp.speaker_ref = ref;
+  inp.lang = "";
+  inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
+  if (mtmd_helper_gen_audio_set_input(g, &inp) != 0) return done("The voice model could not read that text.");
+  for (;;) {
+    if (cancel) return done("Stopped.");
+    int rc = mtmd_helper_gen_audio_step_prompt(g, (int32_t)llama_n_batch(v.ctx));
+    if (rc < 0) return done("The voice model failed while reading the text.");
+    if (rc == 0) break;
+  }
+  int limit = mtmd_helper_gen_audio_max_frames(g);
+  if (limit <= 0 || limit > 1500) limit = 1500;
+  llama_token t = llama_sampler_sample(v.smpl, v.ctx, -1);
+  const float *h = llama_get_embeddings_ith(v.ctx, -1);
+  bool stop = false;
+  for (int i = 0; i < limit && !stop; i++) {
+    if (cancel) return done("Stopped.");
+    const float *next = nullptr;
+    if (mtmd_helper_gen_audio_step_gen(g, t, h, &next, &stop) != 0) return done("The voice model failed while speaking.");
+    if (!next) break;
+    h = next;
+    if (!stop) t = llama_sampler_sample(v.smpl, v.ctx, -1);
+  }
+  int32_t rate = 0;
+  const char *data = nullptr;
+  size_t len = 0;
+  int64_t samples = 0;
+  if (mtmd_helper_gen_audio_get_output(g, &rate, &data, &len, &samples) != 0 || !data || samples <= 0)
+    return done("The voice model produced no audio.");
+  std::ofstream f(out, std::ios::binary);
+  f.write(data, (std::streamsize)len);
+  if (!f) return done("Could not save the speech.");
+  return done("");
 }
