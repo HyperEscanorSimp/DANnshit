@@ -343,6 +343,7 @@ struct App {
     int step = 0, budget = 0;
     TodoItem item;
     DoneActions done;
+    int chat = 0;  // the chat this belongs to
   };
   std::vector<Waiting> waiting;
   std::string urgent;     // priority input to run as soon as the current operation pauses
@@ -504,6 +505,7 @@ struct App {
   void park_chat() {
     Waiting w;
     w.kind = Waiting::Chat;
+    w.chat = store.chat;
     w.msgs = std::move(chat_ctx);
     chat_ctx.clear();
     w.steps = tool_steps;
@@ -579,6 +581,7 @@ struct App {
     if (!urgent.empty()) {
       Waiting w;
       w.input = urgent;
+      w.chat = store.chat;
       waiting.insert(waiting.begin(), std::move(w));
     }
     urgent = line;
@@ -626,9 +629,13 @@ struct App {
           waiting.insert(waiting.begin(), std::move(w));
           return;
         }
+        go_chat(w.chat);
         return start_remote(w.input);
       }
-      if (w.kind == Waiting::Input) return send_line(w.input);
+      if (w.kind == Waiting::Input) {
+        go_chat(w.chat);
+        return send_line(w.input);
+      }
       if (llm->state() != LlmState::Ready) {
         waiting.insert(waiting.begin(), std::move(w));
         return;
@@ -637,6 +644,7 @@ struct App {
         if (Task *t = tasks.find(w.task)) return start_task(*t);
         continue;
       }
+      if (w.kind == Waiting::Chat) go_chat(w.chat);
       resume(std::move(w));
       return;
     }
@@ -1673,6 +1681,7 @@ struct App {
       Waiting w;
       w.input = text;
       w.remote = true;
+      w.chat = store.chat;
       waiting.push_back(std::move(w));
       drain_queue();
       return reply(200, json::object({{"queued", !idle}}));
@@ -2152,7 +2161,7 @@ struct App {
       row_scale[y] = s;
       row_off[y] = -std::log(s) * depth / vscale;
       float t = (float)y / view_h;
-      float f = std::clamp(t / 0.2f, 0.0f, 1.0f);
+      float f = std::clamp((y - bar_h()) / (0.2f * view_h), 0.0f, 1.0f);
       f = f * f * (3 - 2 * f);
       Row &r = rows[y];
       Span sp = row_span(s);
@@ -2226,6 +2235,7 @@ struct App {
 
   void update(float dt) {
     time_s += dt;
+    if (drawer >= 0 && drawer_open < 1) drawer_open = std::min(1.0f, drawer_open + dt * 6);
     if (remote.on()) remote.poll([this](const HttpRequest &q) { return remote_handle(q); });
     for (auto &e : llm->poll()) {
       switch (e.kind) {
@@ -2928,9 +2938,395 @@ struct App {
     }
   }
 
+  // ---------- Chats ----------
+
+  void show_chat() {
+    clear_sel();
+    msgs = store.load_history();
+    for (auto &m : msgs) {
+      refresh_view(m, false);
+      m.shown = m.view.size();
+    }
+    chat_ctx.clear();
+    if (msgs.empty()) notice("New chat. Your first message becomes its title.");
+    relayout();
+    follow = true;
+    scroll_v = 0;
+    scroll = bottom_target();
+    crawl_dirty = true;
+  }
+
+  void go_chat(int id) {
+    if (id && id != store.chat && store.open_chat(id)) show_chat();
+  }
+
+  void chat_command(const std::string &arg) {
+    std::string a = lower(arg);
+    auto &list = store.chats;
+    auto pick = [&](const std::string &s) {
+      if (s.rfind("id:", 0) == 0) {
+        int id = std::atoi(s.c_str() + 3);
+        for (auto &c : list)
+          if (c.id == id) return id;
+        return 0;
+      }
+      int i = index_arg(s, list.size());
+      return i < 0 ? 0 : list[i].id;
+    };
+    if (a.empty() || a == "list") {
+      std::string o = "Chats:";
+      for (size_t i = 0; i < list.size(); i++)
+        o += "\n" + std::to_string(i + 1) + ". " + (list[i].title.empty() ? "(untitled)" : list[i].title) +
+             (list[i].id == store.chat ? "  (open)" : "");
+      return notice(o + "\n/chat new starts one, /chat <n> opens one, /chat delete <n> deletes one.");
+    }
+    if (a == "new") {
+      store.new_chat();
+      return show_chat();
+    }
+    if (a == "delete" || a.rfind("delete ", 0) == 0) {
+      std::string w = trim(a.substr(6));
+      int id = w.empty() ? store.chat : pick(w);
+      if (!id) return notice("Usage: /chat delete <number from /chats>");
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(),
+                                   [id](const Waiting &q) { return q.chat == id && (q.kind == Waiting::Chat || q.kind == Waiting::Input); }),
+                    waiting.end());
+      bool here = id == store.chat;
+      store.delete_chat(id);
+      if (here) show_chat();
+      return notice("Chat deleted.");
+    }
+    int id = pick(a);
+    if (!id) return notice("No such chat. /chats lists them.");
+    go_chat(id);
+  }
+
+  // ---------- Drawers ----------
+
+  struct Btn {
+    enum Kind { Run, Stay, Fill, Sure, Tab, Head } kind = Run;
+    std::string label, cmd;
+    bool on = false;
+    int x = 0, y = 0, w = 0, h = 0;
+    bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+  };
+  static constexpr const char *kTabs[] = {"Chats", "Actions", "Models", "Tasks", "Settings"};
+  int drawer = -1;
+  float drawer_open = 0;  // 0..1 while sliding
+  int drawer_scroll = 0, drawer_max = 0, drawer_bottom = 0;
+  std::vector<Btn> btns;
+  std::string armed;  // a destructive button waiting for a second click
+  int hover_x = -1, hover_y = -1;
+  std::vector<std::string> drawer_models;
+  std::vector<VisionModel> drawer_vision;
+
+  int bar_h() const { return u(40); }
+
+  static int glyphs(const std::string &s) {
+    int n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+  }
+
+  static std::string shorten(const std::string &s, int n) {
+    if (n <= 0) return "";
+    if (glyphs(s) <= n) return s;
+    size_t i = 0;
+    for (int k = 0; k < n - 2 && i < s.size(); k++) i = fwd_cp(s, i);
+    return s.substr(0, i) + "..";
+  }
+
+  void open_drawer(int i) {
+    armed.clear();
+    drawer_scroll = 0;
+    if (i == drawer) {
+      drawer = -1;
+      return;
+    }
+    drawer = i;
+    drawer_open = 0;
+    if (i == 2) {
+      drawer_models = known_models();
+      drawer_vision = vision.list();
+    }
+  }
+
+  void close_drawer() {
+    drawer = -1;
+    armed.clear();
+  }
+
+  void drawer_items(std::vector<Btn> &v) {
+    auto add = [&](Btn::Kind k, const std::string &label, const std::string &cmd, bool on = false) {
+      Btn b;
+      b.kind = k, b.label = label, b.cmd = cmd, b.on = on;
+      v.push_back(b);
+    };
+    auto head = [&](const std::string &t) { add(Btn::Head, t, ""); };
+    auto run = [&](const std::string &l, const std::string &c, bool on = false) { add(Btn::Run, l, c, on); };
+    auto stay = [&](const std::string &l, const std::string &c, bool on = false) { add(Btn::Stay, l, c, on); };
+    auto fill = [&](const std::string &l, const std::string &c) { add(Btn::Fill, l, c); };
+    auto sure = [&](const std::string &l, const std::string &c) { add(Btn::Sure, armed == c ? "Click again" : l, c, armed == c); };
+    auto toggle = [&](const std::string &l, bool on, const std::string &c) {
+      stay(l + (on ? ": on" : ": off"), c + (on ? " off" : " on"), on);
+    };
+    auto num = [](size_t i) { return std::to_string(i + 1); };
+    switch (drawer) {
+      case 0:
+        head("Chats");
+        for (size_t i = 0; i < store.chats.size(); i++) {
+          const ChatInfo &c = store.chats[i];
+          run(num(i) + ". " + (c.title.empty() ? "(untitled)" : shorten(c.title, 32)), "/chat id:" + std::to_string(c.id),
+              c.id == store.chat);
+        }
+        head("This chat");
+        run("New chat", "/chat new");
+        sure("Clear chat", "/clear");
+        sure("Delete chat", "/chat delete id:" + std::to_string(store.chat));
+        break;
+      case 1:
+        head("Conversation");
+        run("Retry", "/retry");
+        run("Copy last reply", "/copy");
+        fill("Save last reply", "/save ");
+        run("Queue", "/queue");
+        if (!waiting.empty()) run("Clear queue", "/queue clear");
+        run("Help", "/help");
+        head("Memory");
+        run("Show memory", "/memory");
+        fill("Remember a fact", "/remember ");
+        if (!store.memory.empty()) {
+          fill("Forget one", "/forget ");
+          sure("Clear memory", "/memory clear");
+        }
+        head("Screen");
+        fill("Click something", "/click ");
+        fill("Right-click", "/rightclick ");
+        fill("Double-click", "/doubleclick ");
+        break;
+      case 2: {
+        head("Chat model");
+        for (size_t i = 0; i < drawer_models.size(); i++)
+          run(shorten(base_name(drawer_models[i]), 36), "/model " + drawer_models[i], drawer_models[i] == model_path);
+        head("Get a model");
+        for (size_t i = 0; i < kCatalog.size(); i++) {
+          std::string f = url_model_name(kCatalog[i].url);
+          bool have = false;
+          for (auto &m : drawer_models) have |= base_name(m) == f;
+          if (!have) run(std::string(kCatalog[i].name) + " " + kCatalog[i].size, "/download " + num(i));
+        }
+        fill("Hugging Face repo", "/hf ");
+        fill("Download from link", "/download https://");
+        run("Choose a file", "/model choose");
+        if (!model_path.empty()) run("Delete this model", "/model delete");
+        head("Prompt format");
+        for (auto &f : kFormats) stay(f, "/template " + f, store.cfg.format == f);
+        head("Vision model");
+        for (auto &m : drawer_vision)
+          run(shorten(base_name(m.path), 36), "/vision " + m.path + " " + m.mmproj, m.path == vision.model);
+        bool lfm = false;
+        for (auto &m : drawer_vision) lfm |= base_name(m.path) == url_model_name(kVisionModelUrl);
+        if (!lfm) run("Download LFM3-VL-2B", "/vision download");
+        run("Vision types", "/vision types");
+        if (!vision.model.empty()) run("Unload vision", "/vision off");
+        break;
+      }
+      case 3:
+        head("Tasks");
+        fill("Every interval", "/task every 1h ");
+        fill("Daily", "/task at 09:00 ");
+        fill("Run once", "/task now ");
+        run("Summary", "/task summary");
+        if (!tasks.queue.empty()) run("Review " + std::to_string(tasks.queue.size()) + " action(s)", "/task review");
+        for (auto &t : tasks.list) {
+          std::string n = std::to_string(t.id);
+          head(n + ". " + shorten(t.prompt, 70) + (t.paused ? " (paused)" : ""));
+          run("Run now", "/task run " + n);
+          run("Results", "/task results " + n);
+          stay(t.paused ? "Resume" : "Pause", (t.paused ? "/task resume " : "/task pause ") + n);
+          fill("Edit prompt", "/task edit " + n + " prompt " + t.prompt);
+          fill("Edit schedule", "/task edit " + n + " every ");
+          fill("To-do mode", "/task todo " + n + " ");
+          sure("Delete", "/task delete " + n);
+        }
+        break;
+      case 4:
+        head("DAN");
+        fill("Personality", "/personality " + store.personality);
+        sure("Reset personality", "/personality reset");
+        fill("DAN profile", "/profile " + store.profile);
+        sure("Reset DAN profile", "/profile reset");
+        fill("Your profile", "/profile user " + store.user_profile);
+        head("PC actions");
+        toggle("PC actions", store.cfg.tools, "/tools");
+        toggle("Create folders freely", perms.create_dirs, "/permissions mkdir");
+        fill("Grant a folder", "/permissions grant ");
+        for (size_t i = 0; i < perms.dirs.size(); i++)
+          stay("Revoke " + shorten(base_name(perms.dirs[i]), 20), "/permissions revoke " + perms.dirs[i]);
+        run("Permission log", "/permissions log");
+        run("Backups", "/backups");
+        head("Remote access");
+        stay("Off", "/remote off", !remote.on());
+        run("This computer", "/remote local", remote.on() && remote.mode == "local");
+        run("Tailscale", "/remote tailscale", remote.on() && remote.mode == "tailscale");
+        fill("Set key", "/remote key ");
+        sure("New key", "/remote newkey");
+        run("Sign-in history", "/remote history");
+        head("App");
+        run("Update DAN", "/update");
+        sure("Roll back update", "/update rollback");
+        run("Quit", "/quit");
+        break;
+    }
+  }
+
+  void draw_btn(const Btn &b) {
+    if (b.kind == Btn::Head) {
+      cv.text(small, b.label, b.x, b.y + (b.h - small.height) / 2 + small.asc, kNotice, b.x + b.w);
+      return;
+    }
+    bool hot = b.hit(hover_x, hover_y);
+    int r = u(7);
+    uint32_t bg = b.on ? kGreen : hot ? 0x0A2A14 : 0x020A04;
+    cv.round_rect(b.x, b.y, b.w, b.h, r, b.on || hot ? kGreen : kDim);
+    cv.round_rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, r - 1, bg);
+    int tw = glyphs(b.label) * small.adv;
+    cv.text(small, b.label, b.x + std::max(u(6), (b.w - tw) / 2), b.y + (b.h - small.height) / 2 + small.asc,
+            b.on ? 0 : kGreen, b.x + b.w - u(4));
+  }
+
+  void draw_drawers() {
+    btns.clear();
+    int bh = u(28), gap = u(8), pad = u(14);
+    auto width = [&](const std::string &l) { return glyphs(l) * small.adv + u(20); };
+
+    // The open drawer slides down from under the bar.
+    drawer_bottom = bar_h();
+    if (drawer >= 0) {
+      std::vector<Btn> items;
+      drawer_items(items);
+      int top = bar_h() + u(6), x = pad, y = 0, maxw = W - 2 * pad;
+      for (size_t i = 0; i < items.size(); i++) {
+        Btn &b = items[i];
+        if (b.kind == Btn::Head) {
+          if (i) y += bh + gap + u(4);
+          b.x = pad, b.y = y, b.w = maxw, b.h = small.height + u(4);
+          y += b.h + u(4);
+          x = pad;
+          continue;
+        }
+        b.w = std::min(maxw, width(b.label));
+        b.h = bh;
+        if (x > pad && x + b.w > W - pad) x = pad, y += bh + gap;
+        b.x = x, b.y = y;
+        x += b.w + gap;
+      }
+      int content = y + bh;
+      int room = std::max(bh * 2, (int)(view_h * 0.62f) - top);
+      int shown = std::min(content, room);
+      drawer_max = content - shown;
+      drawer_scroll = std::clamp(drawer_scroll, 0, drawer_max);
+      float e = 1 - (1 - drawer_open) * (1 - drawer_open);
+      int full = shown + u(20);
+      int slide = (int)((1 - e) * full);
+      drawer_bottom = bar_h() + full - slide;
+      cv.rect(0, bar_h(), W, full - slide, 0x010703);
+      cv.rect(0, drawer_bottom - 1, W, 1, kDim);
+      for (Btn &b : items) {
+        b.y += top - drawer_scroll - slide;
+        if (b.y < bar_h() || b.y + b.h > drawer_bottom - u(4)) continue;
+        draw_btn(b);
+        if (b.kind != Btn::Head) btns.push_back(b);
+      }
+      if (drawer_max > 0) {
+        int track = full - slide - u(12);
+        if (track > 0) {
+          int th = std::max(u(16), track * shown / content);
+          cv.rect(W - u(6), bar_h() + u(6) + (track - th) * drawer_scroll / drawer_max, u(3), th, kDim);
+        }
+      }
+    }
+
+    cv.rect(0, 0, W, bar_h(), 0);
+    cv.rect(0, bar_h() - 1, W, 1, 0x0E4A20);
+    int x = pad, y = (bar_h() - bh) / 2;
+    bool tight = W < 70 * small.adv;
+    for (int i = 0; i < (int)(sizeof kTabs / sizeof *kTabs); i++) {
+      Btn b;
+      b.kind = Btn::Tab, b.label = kTabs[i], b.cmd = std::to_string(i), b.on = drawer == i;
+      b.x = x, b.y = y, b.h = bh, b.w = width(b.label) - (tight ? u(8) : 0);
+      draw_btn(b);
+      btns.push_back(b);
+      x += b.w + (tight ? u(4) : gap);
+    }
+    Btn nb;
+    nb.label = tight ? "+" : "+ New", nb.cmd = "/chat new";
+    nb.w = width(nb.label), nb.h = bh, nb.y = y, nb.x = W - pad - nb.w;
+    if (nb.x > x) {
+      draw_btn(nb);
+      btns.push_back(nb);
+      std::string t = store.current_title();
+      int space = (nb.x - gap - x - gap) / small.adv;
+      if (space >= 6) {
+        bool none = t.empty();
+        t = shorten(none ? "Untitled chat" : t, std::min(space, 40));
+        cv.text(small, t, nb.x - gap - glyphs(t) * small.adv, y + (bh - small.height) / 2 + small.asc,
+                none ? kDim : kUser);
+      }
+    }
+  }
+
+  void run_button(const std::string &cmd) {
+    std::string keep = input;
+    size_t kc = cursor;
+    input = cmd;
+    cursor = cmd.size();
+    submit();
+    if (input.empty() || input == cmd) input = keep, cursor = kc;
+  }
+
+  // Handles a click on the bar or an open drawer. Returns whether it was used.
+  bool drawer_click(int x, int y, unsigned button) {
+    if (y >= drawer_bottom) {
+      if (drawer >= 0 && button == Button1) {
+        close_drawer();
+        return y < view_h;
+      }
+      return false;
+    }
+    if (button == Button4 || button == Button5) {
+      drawer_scroll = std::clamp(drawer_scroll + (button == Button4 ? -u(36) : u(36)), 0, drawer_max);
+      return true;
+    }
+    if (button != Button1) return true;
+    for (const Btn &b : btns) {
+      if (!b.hit(x, y)) continue;
+      Btn c = b;
+      if (c.kind == Btn::Tab) {
+        open_drawer(std::atoi(c.cmd.c_str()));
+        return true;
+      }
+      if (c.kind == Btn::Sure && armed != c.cmd) {
+        armed = c.cmd;
+        return true;
+      }
+      armed.clear();
+      if (c.kind == Btn::Fill) {
+        close_drawer();
+        edit_in_input(c.cmd);
+        return true;
+      }
+      if (c.kind != Btn::Stay) close_drawer();
+      run_button(c.cmd);
+      return true;
+    }
+    armed.clear();
+    return true;
+  }
+
   // Full frame rate while anything moves; a slower one when only the rain does.
   int frame_ms() {
-    if (active >= 0 || time_s < active_until) return 33;
+    if (active >= 0 || time_s < active_until || (drawer >= 0 && drawer_open < 1)) return 33;
     LlmState st = llm->state();
     if (st == LlmState::Loading || (st == LlmState::Busy && !task_id)) return 33;
     if (follow && scroll != bottom_target()) return 33;
@@ -2943,6 +3339,7 @@ struct App {
     std::memset(cv.px, 0, (size_t)W * H * 4);
     draw_rain();
     draw_crawl();
+    draw_drawers();
     draw_input();
     if (confirming) draw_confirm();
     XPutImage(dpy, win, gc, img, 0, 0, 0, 0, W, H);
@@ -3381,7 +3778,9 @@ struct App {
           "/remote key <key>  set your own remote access key\n"
           "/remote history    list recent remote sign-ins\n"
           "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
-          "/clear             erase conversation history\n"
+          "/chat new|<n>      start a new chat or open another (/chats lists them)\n"
+          "/chat delete <n>   delete a chat\n"
+          "/clear             clear the current chat\n"
           "/quit              exit\n"
           "Messages typed while the model is busy are queued. Ctrl+Enter runs one first and resumes the paused work after.\n"
           "Tab completes commands. Ctrl+Up/Down recalls earlier inputs. Ctrl+C copies the last reply.\n"
@@ -3615,12 +4014,16 @@ struct App {
       task_command(arg);
     } else if (cmd == "/clear") {
       clear_sel();
-      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return w.kind == Waiting::Chat; }),
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [this](const Waiting &w) { return w.kind == Waiting::Chat && w.chat == store.chat; }),
                     waiting.end());
       msgs.clear();
       store.clear_history();
       scroll = 0;
-      notice("Conversation history cleared.");
+      notice("This chat was cleared.");
+    } else if (cmd == "/chat" || cmd == "/chats") {
+      chat_command(arg);
+    } else if (cmd == "/new") {
+      chat_command("new");
     } else if (cmd == "/quit" || cmd == "/exit") {
       running = false;
     } else {
@@ -3725,7 +4128,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/now", "/permissions",
+        "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/task", "/tasks", "/template",
         "/tools", "/update", "/vision"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -3735,6 +4138,7 @@ struct App {
         {"/tools", {"off", "on"}},
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
+        {"/chat", {"delete", "new"}},
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
@@ -3788,7 +4192,8 @@ struct App {
         running = false;
         return;
       }
-      if (c == "/remote" || c == "/profile") {
+      bool chat_cmd = c == "/chat" || c == "/chats" || c == "/new";
+      if (c == "/remote" || c == "/profile" || (chat_cmd && !busy() && !priority && urgent.empty())) {
         input.clear();
         cursor = 0;
         command(line);
@@ -3812,9 +4217,14 @@ struct App {
       }
       Waiting w;
       w.input = line;
+      w.chat = store.chat;
       waiting.push_back(std::move(w));
       input.clear();
       cursor = 0;
+      if (line.rfind("/chat id:", 0) == 0 || line.rfind("/chat delete id:", 0) == 0) {
+        notice(line.rfind("/chat delete", 0) == 0 ? "Queued: delete this chat." : "Queued: switching chats after the current reply.");
+        return;
+      }
       notice("Queued: " + brief(line));
       return;
     }
@@ -3913,6 +4323,7 @@ struct App {
           cursor = p;
           return;
         }
+        case XK_t: run_button("/chat new"); return;
         case XK_o:
           if (!busy() && !task_id) choose_model();
           return;
@@ -3933,13 +4344,15 @@ struct App {
       case XK_Return:
       case XK_KP_Enter: {
         std::string line = trim(input);
+        if (!line.empty()) close_drawer();
         submit();
         if (!line.empty() && input.empty()) remember_input(line);
         return;
       }
       case XK_Tab: complete(); return;
       case XK_Escape:
-        if (has_sel()) clear_sel();
+        if (drawer >= 0) close_drawer();
+        else if (has_sel()) clear_sel();
         else if (active >= 0) stop_reply();
         else if (looking) eye.cancel = true;
         else if (task_id) abort_task();
@@ -4017,7 +4430,7 @@ struct App {
     sh.min_width = 480;
     sh.min_height = 360;
     XSetWMNormalHints(dpy, win, &sh);
-    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask |
+    XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask |
                                StructureNotifyMask | PropertyChangeMask);
     wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
     fullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
@@ -4050,7 +4463,7 @@ struct App {
       if (m.role == Role::User) remember_input(m.text);
     }
     if (msgs.empty())
-      notice("Welcome to DAN. Everything runs locally on this machine. Type a message below, or /help.");
+      notice("Welcome to DAN. Everything runs locally on this machine. Type a message below, use the menus at the top, or /help.");
     if (model_path.empty()) prompt_for_model();
     else use_model(model_path);
     if (remote.mode != "off") {
@@ -4067,7 +4480,7 @@ struct App {
         XEvent e;
         XNextEvent(dpy, &e);
         if (XFilterEvent(&e, None)) continue;
-        active_until = time_s + 1.0f;
+        if (e.type != MotionNotify || selecting || e.xmotion.y < drawer_bottom) active_until = time_s + 1.0f;
         if (e.type == KeyPress || e.type == ButtonPress) user_back();
         switch (e.type) {
           case KeyPress: key(e.xkey); break;
@@ -4091,6 +4504,7 @@ struct App {
               }
               break;
             }
+            if (drawer_click(e.xbutton.x, e.xbutton.y, e.xbutton.button)) break;
             if (e.xbutton.button == Button4) scroll_by(-lh * 3.0f);
             if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);
             if (e.xbutton.button == Button1) {
@@ -4110,7 +4524,9 @@ struct App {
             if (e.xbutton.button == Button2) XConvertSelection(dpy, XA_PRIMARY, utf8, paste_prop, win, CurrentTime);
             if (e.xbutton.button == Button3 && has_sel()) copy_text(selected_text());
             break;
+          case LeaveNotify: hover_x = hover_y = -1; break;
           case MotionNotify:
+            hover_x = e.xmotion.x, hover_y = e.xmotion.y;
             if (selecting) {
               // Hold the crawl still while the user drags over it.
               if (follow) follow = false, resume_follow = true;

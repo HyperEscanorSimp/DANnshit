@@ -45,6 +45,10 @@ To remove it:
 
 ## Using it
 
+The bar at the top of the window has drawers for **Chats**, **Actions**, **Models**, **Tasks** and **Settings**. Click one to open buttons for common actions and settings. Buttons that need more detail fill in the input box for you to finish. Destructive buttons need a second click. Esc or a click outside closes a drawer. Slash commands still work.
+
+You can keep several chats. Click **+ New** at the top right to start one. A chat's title is its first message. `/clear` clears only the current chat and removes its title until your next message. If a reply is running, switching chats waits until it finishes.
+
 Type in the box and press Enter. While a reply or task runs, the status line shows an estimated time left. Anything you send meanwhile is queued and runs next. To run something right away, press Ctrl+Enter or start it with `/now`. The current reply or task pauses, your command runs first, and the paused work continues afterward without repeating actions it already performed. An action that is already running finishes before the pause. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to switch to fullscreen and back.
 
 - Ctrl+Up and Ctrl+Down (or Ctrl+P and Ctrl+N) recall earlier inputs.
@@ -68,7 +72,11 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/queue [clear]` | Show or clear queued messages and tasks |
 | `/now <message or command>` | Pause the current work and run this first, like Ctrl+Enter |
 | `/update [rollback]` | Install the latest version, or return to the previous one |
-| `/clear` | Erase conversation history |
+| `/chats` | List your chats |
+| `/chat new` or `/new` | Start a new chat (also Ctrl+T) |
+| `/chat <n>` | Open another chat |
+| `/chat delete [n]` | Delete a chat |
+| `/clear` | Clear the current chat |
 | `/tools on` or `/tools off` | Allow or block PC actions |
 | `/quit` | Exit |
 

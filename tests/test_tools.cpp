@@ -520,6 +520,20 @@ int main() {
     CHECK(looks_secret("api key: abc"));
     CHECK(looks_secret("use sk-abcdefghijklmnop1234"));
     CHECK(looks_secret("key 82f69661785515328acd4b13899b85ca"));
+    st3.append_history({Role::User, "first chat", 0, ""});
+    int two = st3.new_chat();
+    CHECK(two != 1 && st3.current_title().empty() && st3.load_history().empty());
+    st3.append_history({Role::User, "hello\nthere", 0, ""});
+    st3.append_history({Role::User, "second", 0, ""});
+    CHECK(st3.current_title() == "hello there");
+    Store st4;
+    st4.init();
+    CHECK(st4.chat == two && st4.chats.size() == 2 && st4.chats[0].title == "first chat");
+    st4.clear_history();
+    CHECK(st4.current_title().empty() && st4.load_chat(1).size() == 1);
+    st4.append_history({Role::User, "again", 0, ""});
+    CHECK(st4.current_title() == "again");
+    CHECK(st4.delete_chat(two) && st4.chat == 1 && st4.chats.size() == 1);
     unsetenv("XDG_CONFIG_HOME");
     unsetenv("XDG_DATA_HOME");
   }

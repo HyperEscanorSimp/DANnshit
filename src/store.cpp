@@ -145,6 +145,7 @@ void Store::init() {
     line = trim(line);
     if (!line.empty()) memory.push_back(line);
   }
+  load_chats();
 }
 
 void Store::save_config() {
@@ -223,9 +224,29 @@ bool looks_secret(const std::string &text) {
   return false;
 }
 
-std::vector<Message> Store::load_history() {
+std::string chat_title(const std::string &text) {
+  std::string o;
+  for (char c : text) {
+    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    if (c == ' ' && (o.empty() || o.back() == ' ')) continue;
+    o += c;
+    if (o.size() >= 200) break;
+  }
+  if (o.size() >= 200) {
+    size_t n = o.size();
+    while (n > 0 && ((unsigned char)o[n - 1] & 0xC0) == 0x80) n--;
+    if (n > 0 && (unsigned char)o[n - 1] >= 0xC0) o.resize(n - 1);
+  }
+  return trim(o);
+}
+
+std::string Store::chat_path(int id) const {
+  return id == 1 ? data_dir + "/history.txt" : data_dir + "/chats/" + std::to_string(id) + ".txt";
+}
+
+std::vector<Message> Store::load_chat(int id) const {
   std::vector<Message> out;
-  std::ifstream f(data_dir + "/history.txt");
+  std::ifstream f(chat_path(id));
   std::string line;
   while (std::getline(f, line)) {
     if (line.size() < 2 || line[1] != '\t') continue;
@@ -235,13 +256,101 @@ std::vector<Message> Store::load_history() {
   return out;
 }
 
-void Store::append_history(const Message &m) {
-  if (m.role == Role::Notice) return;
-  std::ofstream f(data_dir + "/history.txt", std::ios::app);
-  f << (m.role == Role::User ? 'U' : m.role == Role::Tool ? 'T' : 'A') << '\t' << escape(m.text) << '\n';
+std::vector<Message> Store::load_history() { return load_chat(chat); }
+
+void Store::load_chats() {
+  chats.clear();
+  std::ifstream f(data_dir + "/chats/index");
+  int cur = 1, id;
+  if (f >> cur)
+    while (f >> id) {
+      bool seen = id < 1;
+      for (auto &c : chats) seen |= c.id == id;
+      if (!seen) chats.push_back({id, ""});
+    }
+  if (chats.empty()) chats.push_back({1, ""});
+  chat = chats.front().id;
+  for (auto &c : chats) {
+    if (c.id == cur) chat = cur;
+    std::ifstream h(chat_path(c.id));
+    std::string line;
+    while (std::getline(h, line))
+      if (line.size() > 2 && line[0] == 'U' && line[1] == '\t') {
+        c.title = chat_title(unescape(line.substr(2)));
+        break;
+      }
+  }
 }
 
-void Store::clear_history() { write_file(data_dir + "/history.txt", ""); }
+void Store::save_chats() {
+  mkdirs(data_dir + "/chats");
+  std::string o = std::to_string(chat) + "\n";
+  for (auto &c : chats) o += std::to_string(c.id) + "\n";
+  write_file(data_dir + "/chats/index", o);
+}
+
+int Store::new_chat() {
+  int id = 1;
+  for (bool used = true; used;) {
+    used = false;
+    for (auto &c : chats)
+      if (c.id == id) used = true, id++;
+  }
+  mkdirs(data_dir + "/chats");
+  write_file(chat_path(id), "");
+  chats.push_back({id, ""});
+  chat = id;
+  save_chats();
+  return id;
+}
+
+bool Store::open_chat(int id) {
+  for (auto &c : chats)
+    if (c.id == id) {
+      chat = id;
+      save_chats();
+      return true;
+    }
+  return false;
+}
+
+bool Store::delete_chat(int id) {
+  for (size_t i = 0; i < chats.size(); i++) {
+    if (chats[i].id != id) continue;
+    if (chats.size() == 1) {
+      write_file(chat_path(id), "");
+      chats[i].title.clear();
+      return true;
+    }
+    std::remove(chat_path(id).c_str());
+    chats.erase(chats.begin() + i);
+    if (chat == id) chat = chats[i < chats.size() ? i : i - 1].id;
+    save_chats();
+    return true;
+  }
+  return false;
+}
+
+std::string Store::current_title() const {
+  for (auto &c : chats)
+    if (c.id == chat) return c.title;
+  return "";
+}
+
+void Store::append_history(const Message &m) {
+  if (m.role == Role::Notice) return;
+  std::ofstream f(chat_path(chat), std::ios::app);
+  f << (m.role == Role::User ? 'U' : m.role == Role::Tool ? 'T' : 'A') << '\t' << escape(m.text) << '\n';
+  if (m.role == Role::User)
+    for (auto &c : chats)
+      if (c.id == chat && c.title.empty()) c.title = chat_title(m.text);
+}
+
+void Store::clear_history() {
+  write_file(chat_path(chat), "");
+  for (auto &c : chats)
+    if (c.id == chat) c.title.clear();
+}
 
 bool Store::remember(const std::string &fact) {
   std::string f = trim(fact);

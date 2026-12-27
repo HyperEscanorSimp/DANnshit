@@ -22,6 +22,14 @@ struct Config {
   bool think = false;
 };
 
+struct ChatInfo {
+  int id = 0;
+  std::string title;  // the chat's first message, or "" while it is empty
+};
+
+// The title a chat gets from its first message.
+std::string chat_title(const std::string &text);
+
 struct Store {
   std::string config_dir, data_dir;
   Config cfg;
@@ -36,6 +44,18 @@ struct Store {
   std::vector<Message> load_history();
   void append_history(const Message &m);
   void clear_history();
+  std::vector<ChatInfo> chats;
+  int chat = 1;  // the chat in use
+  std::string chat_path(int id) const;
+  std::vector<Message> load_chat(int id) const;
+  void load_chats();
+  void save_chats();
+  // Starts a new empty chat and switches to it.
+  int new_chat();
+  bool open_chat(int id);
+  // Deletes a chat. The last remaining chat is only cleared.
+  bool delete_chat(int id);
+  std::string current_title() const;
   bool remember(const std::string &fact);
   void save_memory();
 };
