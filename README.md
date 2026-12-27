@@ -45,7 +45,7 @@ To remove it:
 
 ## Using it
 
-Type in the box and press Enter. While a reply or task runs, the status line shows an estimated time left. Anything you send meanwhile is queued and runs next. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to switch to fullscreen and back.
+Type in the box and press Enter. While a reply or task runs, the status line shows an estimated time left. Anything you send meanwhile is queued and runs next. To run something right away, press Ctrl+Enter or start it with `/now`. The current reply or task pauses, your command runs first, and the paused work continues afterward without repeating actions it already performed. An action that is already running finishes before the pause. Scroll back with the mouse wheel, Up/Down or PgUp/PgDn, and press Ctrl+End to return to the latest message. Esc stops a reply. Ctrl+V pastes and Ctrl+Q quits. Click **Maximize** above the input box or press F11 to switch to fullscreen and back.
 
 - Ctrl+Up and Ctrl+Down (or Ctrl+P and Ctrl+N) recall earlier inputs.
 - Tab completes a command; press it again to cycle through matches.
@@ -64,6 +64,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/copy [n]` | Copy the last reply, or the nth most recent one |
 | `/retry` | Send your last message again |
 | `/queue [clear]` | Show or clear queued messages and tasks |
+| `/now <message or command>` | Pause the current work and run this first, like Ctrl+Enter |
 | `/update [rollback]` | Install the latest version, or return to the previous one |
 | `/clear` | Erase conversation history |
 | `/tools on` or `/tools off` | Allow or block PC actions |
@@ -107,7 +108,7 @@ Schedule a prompt to run repeatedly while the app is open:
 /task at 09:00 Give me one tip for a productive day.
 ```
 
-Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses the 24-hour clock and repeats daily. Tasks run in the background one at a time while you are not chatting. Messages and tasks you send while one runs are queued and wait for it to finish. A task that came due while the app was closed runs once when you next open it.
+Intervals use `m`, `h` or `d` and must be at least one minute. A set time uses the 24-hour clock and repeats daily. Tasks run in the background one at a time while you are not chatting. Messages and tasks you send while one runs are queued and wait for it to finish, unless you send them with Ctrl+Enter or `/now`. A task that came due while the app was closed runs once when you next open it.
 
 | Command | What it does |
 | --- | --- |

@@ -61,5 +61,16 @@ bool about_tasks(const std::string &text, const std::vector<Task> &list);
 bool asks_change(const std::string &text);
 std::string action_key(const Action &a);
 bool is_approved(const Task &t, const Action &a);
+
+// Actions an operation has already performed, so a resumed operation does not repeat them.
+struct DoneActions {
+  struct Entry {
+    std::string call, action, result;
+  };
+  std::vector<Entry> list;
+  void add(const ToolCall &call, const Action &act, const std::string &result);
+  // The earlier result of the same action, or nullptr.
+  const std::string *find(const ToolCall &call, const Action &act) const;
+};
 // Returns the end of a progress file, or "" if it cannot be read.
 std::string read_progress(const std::string &path, size_t max_bytes);

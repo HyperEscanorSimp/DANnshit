@@ -588,6 +588,29 @@ bool is_approved(const Task &t, const Action &a) {
   return std::find(t.approved.begin(), t.approved.end(), k) != t.approved.end();
 }
 
+static std::string call_key(const ToolCall &c) {
+  std::string k = c.name;
+  for (auto &kv : c.args) k += "\x1f" + kv.first + "\x1e" + trim(kv.second);
+  return k;
+}
+
+static std::string operand_key(const Action &a) {
+  std::string k = a.tool + "\x1f" + a.a + "\x1f" + a.b + "\x1f" + a.c;
+  for (auto &s : a.argv) k += "\x1f" + s;
+  return k;
+}
+
+void DoneActions::add(const ToolCall &call, const Action &act, const std::string &result) {
+  list.push_back({call_key(call), operand_key(act), result});
+}
+
+const std::string *DoneActions::find(const ToolCall &call, const Action &act) const {
+  std::string c = call_key(call), a = operand_key(act);
+  for (auto &e : list)
+    if (e.call == c || (act.error.empty() && e.action == a)) return &e.result;
+  return nullptr;
+}
+
 std::string read_progress(const std::string &path, size_t max_bytes) {
   if (path.empty() || !file_exists(path)) return "";
   std::ifstream f(path, std::ios::binary | std::ios::ate);

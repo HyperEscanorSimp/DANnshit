@@ -325,8 +325,29 @@ struct App {
   std::string task_log;
   int task_steps = 0;
   time_t task_check = 0;
-  std::vector<std::string> queued;  // user input waiting for the model
-  std::vector<int> task_queue;      // tasks the user asked to run next
+  // Work waiting for the model. The front of the queue runs next.
+  struct Waiting {
+    enum Kind { Input, Task, Chat, Paused } kind = Input;
+    std::string input;  // Input: the line to send
+    int task = 0;
+    std::vector<Message> msgs;
+    int steps = 0;
+    bool retried = false, acted = false, failed = false;
+    std::string log, system;
+    int step = 0, budget = 0;
+    TodoItem item;
+    DoneActions done;
+  };
+  std::vector<Waiting> waiting;
+  std::string urgent;     // priority input to run as soon as the current operation pauses
+  bool pausing = false;   // the current operation should pause at the next safe point
+  bool running_urgent = false;
+  ToolCall pending_call;  // the call behind `pending`
+  DoneActions chat_done, task_done_actions;
+  bool chat_resumed = false, task_resumed = false;
+  std::vector<Message> chat_ctx;  // conversation of the current reply
+  std::string todo_system;
+  int todo_budget = 0;
   int review_task = 0;   // task whose queued action is being confirmed
   ToolCall review_call;
   int always_x = -1000, always_y = 0, reviewed = 0;
@@ -350,6 +371,8 @@ struct App {
     task_steps = 0;
     task_log.clear();
     task_failed = edit_retried = false;
+    task_done_actions = DoneActions();
+    task_resumed = false;
     todo_step = TodoStep::Off;
     if (!t.todo_plan.empty()) {
       tasks.advance(t, time(nullptr));
@@ -382,6 +405,7 @@ struct App {
   }
 
   void task_reply() {
+    if (pausing) return park_task();
     llm->generate(system_prompt(), task_msgs, store.cfg.tools);
     task_msgs.push_back({Role::Assistant, "", 0, ""});
     task_gen = true;
@@ -432,27 +456,182 @@ struct App {
     runs_away = 0;
   }
 
-  // Sends the next queued message once the model is free.
-  void drain_queue() {
-    if (queued.empty() || task_id || busy() || llm->state() == LlmState::Loading || llm->state() == LlmState::Busy)
+  // ---------- Queue and priority ----------
+
+  bool task_waiting(int id) const {
+    for (auto &w : waiting)
+      if ((w.kind == Waiting::Task || w.kind == Waiting::Paused) && w.task == id) return true;
+    return false;
+  }
+
+  void queue_task(int id) {
+    Waiting w;
+    w.kind = Waiting::Task;
+    w.task = id;
+    waiting.push_back(std::move(w));
+  }
+
+  // Records a paused task that will not continue.
+  void drop_paused(const Waiting &w) {
+    if (w.kind == Waiting::Paused && tasks.find(w.task)) tasks.log(w.task, trim(w.log + "\n(stopped)"));
+  }
+
+  void unqueue_task(int id, bool paused_only = false) {
+    for (size_t i = 0; i < waiting.size();) {
+      Waiting &w = waiting[i];
+      if (w.task == id && (w.kind == Waiting::Paused || (!paused_only && w.kind == Waiting::Task))) {
+        drop_paused(w);
+        waiting.erase(waiting.begin() + i);
+      } else {
+        i++;
+      }
+    }
+  }
+
+  static std::string last_ask(const std::vector<Message> &v) {
+    for (size_t i = v.size(); i-- > 0;)
+      if (v[i].role == Role::User) return v[i].text;
+    return "";
+  }
+
+  void park_chat() {
+    Waiting w;
+    w.kind = Waiting::Chat;
+    w.msgs = std::move(chat_ctx);
+    chat_ctx.clear();
+    w.steps = tool_steps;
+    w.retried = chat_edit_retried;
+    w.done = std::move(chat_done);
+    chat_done = DoneActions();
+    pausing = false;
+    notice("Paused: " + brief(last_ask(w.msgs)) + "\nIt will continue after this.");
+    waiting.insert(waiting.begin(), std::move(w));
+  }
+
+  void park_task() {
+    Waiting w;
+    w.kind = Waiting::Paused;
+    w.task = task_id;
+    w.msgs = std::move(task_msgs);
+    task_msgs.clear();
+    w.log = task_log;
+    w.steps = task_steps;
+    w.retried = edit_retried;
+    w.acted = task_acted;
+    w.failed = task_failed;
+    w.step = (int)todo_step;
+    w.item = todo_item;
+    w.system = todo_system;
+    w.budget = todo_budget;
+    w.done = std::move(task_done_actions);
+    task_done_actions = DoneActions();
+    task_id = 0;
+    pausing = false;
+    notice("Paused task " + std::to_string(w.task) + ". It will continue after this.");
+    waiting.insert(waiting.begin(), std::move(w));
+  }
+
+  void resume(Waiting w) {
+    if (w.kind == Waiting::Chat) {
+      chat_ctx = std::move(w.msgs);
+      tool_steps = w.steps;
+      chat_edit_retried = w.retried;
+      chat_done = std::move(w.done);
+      chat_resumed = true;
+      notice("Continuing: " + brief(last_ask(chat_ctx)));
+      start_reply();
       return;
-    std::string d = queued.front();
-    queued.erase(queued.begin());
+    }
+    Task *t = tasks.find(w.task);
+    if (!t) return;
+    task_id = w.task;
+    task_abort = false;
+    task_msgs = std::move(w.msgs);
+    task_log = w.log;
+    task_steps = w.steps;
+    edit_retried = w.retried;
+    task_acted = w.acted;
+    task_failed = w.failed;
+    todo_step = (TodoStep)w.step;
+    todo_item = w.item;
+    task_done_actions = std::move(w.done);
+    task_resumed = true;
+    if (todo_step != TodoStep::Off) {
+      if (t->todo_plan.empty() || task_msgs.empty()) return end_task();
+      std::string prompt = task_msgs.front().text;
+      todo_ask(todo_step, w.system, prompt, w.budget);
+    } else {
+      task_reply();
+    }
+  }
+
+  // Sends `line` ahead of the current operation, which pauses and continues afterward.
+  void interrupt(const std::string &line) {
+    if (!urgent.empty()) {
+      Waiting w;
+      w.input = urgent;
+      waiting.insert(waiting.begin(), std::move(w));
+    }
+    urgent = line;
+    if (active >= 0) {
+      if (!stopped) pausing = true, llm->stop();
+    } else if (task_gen) {
+      if (!task_abort) pausing = true, llm->stop();
+    } else if (working) {
+      pausing = true;
+    }
+  }
+
+  void send_line(const std::string &d) {
     std::string keep = input;
     size_t kc = cursor;
     input = d;
     cursor = d.size();
     submit();
     if (!input.empty()) {
-      queued.clear();
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return w.kind == Waiting::Input; }),
+                    waiting.end());
       if (!keep.empty()) input = keep, cursor = kc;
       return;
     }
     input = keep, cursor = kc;
   }
 
+  // Runs the next waiting operation once the model is free.
+  void drain_queue() {
+    if (task_id || busy() || llm->state() == LlmState::Loading || llm->state() == LlmState::Busy) return;
+    pausing = false;
+    if (!urgent.empty()) {
+      std::string d;
+      d.swap(urgent);
+      running_urgent = true;
+      send_line(d);
+      running_urgent = false;
+      return;
+    }
+    while (!waiting.empty()) {
+      Waiting w = std::move(waiting.front());
+      waiting.erase(waiting.begin());
+      if (w.kind == Waiting::Input) return send_line(w.input);
+      if (llm->state() != LlmState::Ready) {
+        waiting.insert(waiting.begin(), std::move(w));
+        return;
+      }
+      if (w.kind == Waiting::Task) {
+        if (Task *t = tasks.find(w.task)) return start_task(*t);
+        continue;
+      }
+      resume(std::move(w));
+      return;
+    }
+  }
+
   void task_done(const std::string &err) {
     task_gen = false;
+    if (pausing && !task_abort && tasks.find(task_id)) {
+      if (todo_step == TodoStep::Off) task_msgs.pop_back();
+      return park_task();
+    }
     std::string &raw = task_msgs.back().text;
     raw = trim(raw);
     std::string shown_text = trim(visible_text(raw, false));
@@ -475,6 +654,7 @@ struct App {
       task_log += "Stopped after 5 actions.\n";
       return end_task();
     }
+    pending_call = call;
     if (writes_file(call.name) && t->progress_pinned && !t->progress.empty()) {
       auto base = [](const std::string &p) { return p.substr(p.find_last_of('/') + 1); };
       if (base(trim(call.args["path"])) == base(t->progress)) call.args["path"] = t->progress;
@@ -498,6 +678,12 @@ struct App {
       task_result("Error: " + act.error);
       return;
     }
+    if (task_resumed)
+      if (const std::string *prev = task_done_actions.find(pending_call, act)) {
+        pending = act;
+        std::string again = "Already done before this task was paused: " + *prev;
+        return task_result(again);
+      }
     Action permitted = act;
     if (!is_approved(*t, act) && perms.approve(permitted)) {
       task_log += "Ran permitted action: " + brief(permitted.summary) + "\n";
@@ -563,7 +749,10 @@ struct App {
 
   void todo_ask(TodoStep step, const std::string &system, const std::string &prompt, int budget) {
     todo_step = step;
+    todo_system = system;
+    todo_budget = budget;
     task_msgs = {{Role::User, prompt, 0, ""}};
+    if (pausing) return park_task();
     llm->generate(system, task_msgs, false, budget);
     task_msgs.push_back({Role::Assistant, "", 0, ""});
     task_gen = true;
@@ -689,6 +878,8 @@ struct App {
   void task_result(const std::string &r) {
     std::string res = r.empty() ? "Done." : r;
     bool failed = res.rfind("Error: ", 0) == 0;
+    if (!failed && res.rfind("Already done before this task was paused: ", 0) != 0)
+      task_done_actions.add(pending_call, pending, res);
     task_log += (failed ? "Action failed (" + pending.tool + "): " : std::string()) + res + "\n";
     task_msgs.push_back({Role::Tool, res, 0, ""});
     Task *t = tasks.find(task_id);
@@ -752,10 +943,22 @@ struct App {
 
   bool task_tool_on = false;
 
+  void begin_chat() {
+    chat_ctx.clear();
+    for (auto &m : msgs)
+      if (m.role != Role::Notice) chat_ctx.push_back({m.role, m.text, 0, ""});
+    tool_steps = 0;
+    chat_edit_retried = false;
+    chat_done = DoneActions();
+    chat_resumed = false;
+    start_reply();
+  }
+
   void start_reply() {
+    if (pausing) return park_chat();
     stopped = false;
     task_tool_on = false;
-    std::vector<Message> history = msgs;
+    std::vector<Message> history = chat_ctx;
     if (store.cfg.tools && !tasks.list.empty()) {
       int last = -1, prev = -1;
       for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
@@ -799,6 +1002,15 @@ struct App {
       return;
     }
     tool_steps++;
+    pending_call = call;
+    if (chat_resumed) {
+      Action probe = call.name == kEditTask ? tasks.plan_edit(call) : plan_action(call);
+      if (const std::string *prev = chat_done.find(call, probe)) {
+        pending = probe;
+        pending.error.clear();
+        return action_done("Already done before this reply was paused: " + *prev);
+      }
+    }
     if (call.name == kEditTask) {
       pending = tasks.plan_edit(call);
       if (!task_tool_on) pending.error = "Tasks can only be edited when you ask about them in chat.";
@@ -872,7 +1084,10 @@ struct App {
     if (pending.tool == kEditTask) {
       int id = std::atoi(pending.a.c_str());
       std::string res = tasks.apply_edit(pending, time(nullptr));
-      if (res.rfind("Error: ", 0) != 0 && !pending.b.empty() && task_id == id) abort_task();
+      if (res.rfind("Error: ", 0) != 0 && !pending.b.empty()) {
+        unqueue_task(id, true);
+        if (task_id == id) abort_task();
+      }
       return action_done(res);
     }
     run_pending();
@@ -880,16 +1095,10 @@ struct App {
 
   void action_done(const std::string &result) {
     if (result.rfind("Error: ", 0) != 0) {
+      if (result.rfind("Already done before this reply was paused: ", 0) != 0) chat_done.add(pending_call, pending, result);
       if (pending.tool == kEditTask) return finish_action(result, false);
       bool more = true;
-      if (writes_file(pending.tool)) {
-        more = false;
-        for (size_t i = msgs.size(); i-- > 0;)
-          if (msgs[i].role == Role::User) {
-            more = multi_step(msgs[i].text);
-            break;
-          }
-      }
+      if (writes_file(pending.tool)) more = multi_step(last_ask(chat_ctx));
       return finish_action(result, more);
     }
     bool stop = writes_file(pending.tool) || pending.tool == kEditTask;
@@ -912,6 +1121,7 @@ struct App {
 
   void finish_action(const std::string &result, bool proceed) {
     Message m{Role::Tool, result.empty() ? "Done." : result, 0, ""};
+    chat_ctx.push_back(m);
     refresh_view(m, false);
     m.shown = m.view.size();
     store.append_history(m);
@@ -1284,6 +1494,12 @@ struct App {
         case LlmEvent::Done:
           if (task_gen) {
             task_done(e.text);
+          } else if (active >= 0 && pausing && !stopped) {
+            clear_sel();
+            msgs.erase(msgs.begin() + active);
+            active = -1;
+            dirty = true;
+            park_chat();
           } else if (active >= 0) {
             Message &m = msgs[active];
             m.text = trim(m.text);
@@ -1294,6 +1510,7 @@ struct App {
               msgs.erase(msgs.begin() + active);
             } else {
               store.append_history(m);
+              chat_ctx.push_back({Role::Assistant, raw, 0, ""});
             }
             active = -1;
             dirty = true;
@@ -1354,22 +1571,17 @@ struct App {
     std::string up = updater.poll(installed);
     if (!up.empty()) quiet_notice(up);
     if (installed) restart_at = time_s + 2;
-    if (restart_at >= 0 && time_s >= restart_at && !task_id && !busy() && queued.empty() && task_queue.empty() &&
+    if (restart_at >= 0 && time_s >= restart_at && !task_id && !busy() && waiting.empty() && urgent.empty() &&
         input.empty() && !dl.active() && !picking && !listing) {
       restart = true;
       running = false;
       return;
     }
     drain_queue();
-    while (!task_queue.empty() && queued.empty() && !task_id && !busy() && llm->state() == LlmState::Ready) {
-      int id = task_queue.front();
-      task_queue.erase(task_queue.begin());
-      if (Task *t = tasks.find(id)) start_task(*t);
-    }
     time_t now = time(nullptr);
     if (now != task_check) {
       task_check = now;
-      if (!task_id && queued.empty() && restart_at < 0 && !busy() && llm->state() == LlmState::Ready)
+      if (!task_id && waiting.empty() && urgent.empty() && restart_at < 0 && !busy() && llm->state() == LlmState::Ready)
         if (Task *t = tasks.due(now)) start_task(*t);
     }
 
@@ -1809,8 +2021,8 @@ struct App {
                           : "task " + std::to_string(task_id) + ": " + p) +
                (task_gen ? eta_text() : "") + "  (Esc to stop)";
     }
-    if (!queued.empty() || !task_queue.empty())
-      status = "[" + std::to_string(queued.size() + task_queue.size()) + " queued]  " + status;
+    if (!waiting.empty()) status = "[" + std::to_string(waiting.size()) + " queued]  " + status;
+    if (!urgent.empty()) status = "[pausing for your priority command]  " + status;
     if (!tasks.queue.empty() && !confirming)
       status = "[" + std::to_string(tasks.queue.size()) + " task action(s) to review: /task review]   " + status;
     if (updater.state() == UpdateState::Building) status = "[" + updater.progress() + "]  " + status;
@@ -1849,7 +2061,7 @@ struct App {
     int x = cv.text(small, "> ", bx + pad, base, kGreen);
     int avail = (bx + bw - pad - x) / small.adv;
     if (input.empty()) {
-      cv.text(small, task_id || active >= 0 ? "Type to queue a message..." : "Ask anything...  /help for commands", x,
+      cv.text(small, task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
               base, 0x1E6A34, bx + bw - pad);
       if ((int)(time_s * 2) % 2 == 0) cv.rect(x, base - small.asc, 2, small.height, kGreen);
       return;
@@ -2063,7 +2275,11 @@ struct App {
       int id = tasks.add(arg, now, err);
       if (!id) return notice(err);
       if (sub == "now") {
-        task_queue.push_back(id);
+        if (running_urgent && llm->state() == LlmState::Ready) {
+          notice("Running task " + describe(*tasks.find(id)));
+          return start_task(*tasks.find(id));
+        }
+        queue_task(id);
         return notice("Queued task " + describe(*tasks.find(id)));
       }
       return notice("Scheduled task " + describe(*tasks.find(id)));
@@ -2088,7 +2304,7 @@ struct App {
     if (sub == "pause") {
       t->paused = true;
       tasks.save();
-      task_queue.erase(std::remove(task_queue.begin(), task_queue.end(), id), task_queue.end());
+      unqueue_task(id);
       if (task_id == id) abort_task();
       notice("Paused task " + std::to_string(id) + ".");
     } else if (sub == "resume") {
@@ -2100,15 +2316,25 @@ struct App {
       notice("Resumed task " + describe(*t));
     } else if (sub == "delete" || sub == "remove") {
       tasks.remove(id);
-      task_queue.erase(std::remove(task_queue.begin(), task_queue.end(), id), task_queue.end());
+      unqueue_task(id);
       if (task_id == id) abort_task();
       notice("Deleted task " + std::to_string(id) + ".");
     } else if (sub == "run") {
       if (llm->state() == LlmState::Empty) return notice("Load a model first.");
-      if (task_id || busy() || llm->state() != LlmState::Ready || !queued.empty()) {
-        if (task_id == id || std::find(task_queue.begin(), task_queue.end(), id) != task_queue.end())
-          return notice("Task " + std::to_string(id) + " is already running or queued.");
-        task_queue.push_back(id);
+      if (running_urgent && llm->state() == LlmState::Ready) {
+        for (size_t i = 0; i < waiting.size(); i++)
+          if ((waiting[i].kind == Waiting::Task || waiting[i].kind == Waiting::Paused) && waiting[i].task == id) {
+            Waiting w = std::move(waiting[i]);
+            waiting.erase(waiting.begin() + i);
+            if (w.kind == Waiting::Paused) return resume(std::move(w));
+            break;
+          }
+        return start_task(*t);
+      }
+      if (task_waiting(id)) return notice("Task " + std::to_string(id) + " is already queued.");
+      if (task_id || busy() || llm->state() != LlmState::Ready || !waiting.empty()) {
+        if (task_id == id) return notice("Task " + std::to_string(id) + " is already running.");
+        queue_task(id);
         return notice("Queued task " + std::to_string(id) + ".");
       }
       start_task(*t);
@@ -2152,6 +2378,7 @@ struct App {
       if (lower(spec) == "off") {
         t->todo_plan.clear(), t->todo_dir.clear(), t->todo_ext.clear();
         tasks.save();
+        unqueue_task(id, true);
         if (task_id == id) abort_task();
         return notice("Task " + std::to_string(id) + " left to-do mode.");
       }
@@ -2183,6 +2410,7 @@ struct App {
         return notice("Use a file extension like .py or .txt.");
       t->todo_plan = path, t->todo_dir = folder, t->todo_ext = ext, t->failures = 0;
       tasks.save();
+      unqueue_task(id, true);
       if (task_id == id) abort_task();
       int left = 0;
       for (auto &it : p.items) left += !it.done;
@@ -2201,6 +2429,7 @@ struct App {
       std::string o = "Updated task " + describe(*t);
       if (t->prompt != before) {
         o += "\nIts standing approvals were cleared.";
+        unqueue_task(id, true);
         if (task_id == id) abort_task();
       }
       notice(o);
@@ -2284,9 +2513,10 @@ struct App {
           "/retry             send your last message again\n"
           "/update [rollback] install the latest version of this app\n"
           "/queue [clear]     show or clear queued messages and tasks\n"
+          "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
           "/clear             erase conversation history\n"
           "/quit              exit\n"
-          "Messages typed while the model is busy are queued.\n"
+          "Messages typed while the model is busy are queued. Ctrl+Enter runs one first and resumes the paused work after.\n"
           "Tab completes commands. Ctrl+Up/Down recalls earlier inputs. Ctrl+C copies the last reply.\n"
           "Drag over text to select it. Ctrl+C or right-click copies it, Ctrl+V or middle-click pastes.\n"
           "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply. F11 toggles fullscreen.");
@@ -2404,20 +2634,28 @@ struct App {
                              : "PC actions are off.");
     } else if (cmd == "/permissions" || cmd == "/permission") {
       permission_command(arg);
+    } else if (cmd == "/now") {
+      notice("Usage: /now <message or command> runs it ahead of the current work.");
     } else if (cmd == "/queue") {
       if (lower(arg) == "clear") {
-        queued.clear();
-        for (int id : task_queue)
-          if (Task *t = tasks.find(id); t && t->every == 0 && t->at < 0) t->paused = true;
-        if (!task_queue.empty()) tasks.save();
-        task_queue.clear();
+        for (auto &w : waiting) {
+          if (w.kind == Waiting::Task)
+            if (Task *t = tasks.find(w.task); t && t->every == 0 && t->at < 0) t->paused = true;
+          drop_paused(w);
+        }
+        if (!waiting.empty()) tasks.save();
+        waiting.clear();
         notice("Queue cleared.");
-      } else if (queued.empty() && task_queue.empty()) {
+      } else if (waiting.empty()) {
         notice("Nothing is queued.");
       } else {
         std::string o = "Queued:";
-        for (auto &q : queued) o += "\n- " + brief(q);
-        for (int id : task_queue) o += "\n- task " + std::to_string(id);
+        for (auto &w : waiting) {
+          if (w.kind == Waiting::Input) o += "\n- " + brief(w.input);
+          else if (w.kind == Waiting::Task) o += "\n- task " + std::to_string(w.task);
+          else if (w.kind == Waiting::Chat) o += "\n- paused reply: " + brief(last_ask(w.msgs));
+          else o += "\n- paused task " + std::to_string(w.task);
+        }
         notice(o + "\n/queue clear empties the queue.");
       }
     } else if (cmd == "/save") {
@@ -2489,14 +2727,14 @@ struct App {
       else {
         msgs.push_back({Role::User, last, last.size(), last});
         store.append_history(msgs.back());
-        tool_steps = 0;
-        chat_edit_retried = false;
-        start_reply();
+        begin_chat();
       }
     } else if (cmd == "/task" || cmd == "/tasks") {
       task_command(arg);
     } else if (cmd == "/clear") {
       clear_sel();
+      waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [](const Waiting &w) { return w.kind == Waiting::Chat; }),
+                    waiting.end());
       msgs.clear();
       store.clear_history();
       scroll = 0;
@@ -2588,7 +2826,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/backups", "/clear", "/copy", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/permissions",
+        "/backups", "/clear", "/copy", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/now", "/permissions",
         "/personality", "/queue", "/quit", "/remember", "/retry", "/save", "/task", "/tasks", "/template",
         "/tools", "/update"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -2635,13 +2873,27 @@ struct App {
     cursor = input.size();
   }
 
-  void submit() {
+  void submit(bool priority = false) {
     std::string line = trim(input);
     if (line.empty()) return;
+    if (lower(line.substr(0, 5)) == "/now " && !trim(line.substr(5)).empty()) {
+      line = trim(line.substr(5));
+      priority = true;
+    }
     if (!confirming && (task_id || active >= 0 || working)) {
       std::string c = lower(line.substr(0, line.find(' ')));
       if (c == "/quit" || c == "/exit") {
         running = false;
+        return;
+      }
+      if (priority) {
+        input.clear();
+        cursor = 0;
+        if (c == "/queue" || c == "/help" || c == "/tasks" || c == "/copy") {
+          command(line);
+          return;
+        }
+        interrupt(line);
         return;
       }
       if (c == "/task" || c == "/tasks" || c == "/help" || c == "/queue" || c == "/update" || c == "/copy") {
@@ -2650,7 +2902,9 @@ struct App {
         command(line);
         return;
       }
-      queued.push_back(line);
+      Waiting w;
+      w.input = line;
+      waiting.push_back(std::move(w));
       input.clear();
       cursor = 0;
       notice("Queued: " + brief(line));
@@ -2677,9 +2931,7 @@ struct App {
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
     if (!fact.empty()) store.remember(fact);
-    tool_steps = 0;
-    chat_edit_retried = false;
-    start_reply();
+    begin_chat();
   }
 
   void insert(const std::string &s) {
@@ -2756,6 +3008,13 @@ struct App {
           if (!busy() && !task_id) choose_model();
           return;
         case XK_q: running = false; return;
+        case XK_Return:
+        case XK_KP_Enter: {
+          std::string line = trim(input);
+          submit(true);
+          if (!line.empty() && input.empty()) remember_input(line);
+          return;
+        }
         case XK_End: follow = true; return;
         case XK_Home: scroll_by(-1e9f); return;
       }
@@ -2993,6 +3252,17 @@ struct App {
         t->next = time(nullptr);
         if (t->every == 0 && t->at < 0) t->paused = false;
         tasks.save();
+      }
+    }
+    for (auto &w : waiting) {
+      if (w.kind != Waiting::Paused) continue;
+      if (Task *t = tasks.find(w.task)) {
+        if (w.acted) tasks.log(w.task, trim(w.log + "\n(stopped)"));
+        else {
+          t->next = time(nullptr);
+          if (t->every == 0 && t->at < 0) t->paused = false;
+          tasks.save();
+        }
       }
     }
     if (active >= 0) {

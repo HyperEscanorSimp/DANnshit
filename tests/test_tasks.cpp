@@ -185,6 +185,22 @@ static void test_todo() {
   CHECK(check_todo_output("def jump(player):\n    player.velocity_y = 8.0\n    player.on_ground = False\n", it).empty());
 }
 
+static void test_done_actions() {
+  DoneActions d;
+  ToolCall c{"write_file", {{"path", "a.txt"}, {"content", "hi"}}};
+  Action a;
+  a.tool = "write_file", a.a = "/h/a.txt", a.b = "hi", a.summary = "Create";
+  CHECK(!d.find(c, a));
+  d.add(c, a, "Wrote");
+  Action again = a;
+  again.summary = "Overwrite";
+  CHECK(d.find({"write_file", {{"path", "/h/a.txt"}, {"content", "hi"}}}, again));
+  CHECK(*d.find(c, again) == "Wrote");
+  Action other = a;
+  other.b = "bye";
+  CHECK(!d.find({"write_file", {{"path", "a.txt"}, {"content", "bye"}}}, other));
+}
+
 static void test_edit_tool(const std::string &dir) {
   Tasks ts;
   std::filesystem::create_directories(dir + "/et");
@@ -354,6 +370,7 @@ int main() {
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_todo();
+  test_done_actions();
   test_edit_tool(dir);
   test_update(dir);
   std::remove((dir + "/tasks.json").c_str());
