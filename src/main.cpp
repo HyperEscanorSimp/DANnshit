@@ -1549,6 +1549,54 @@ struct App {
     });
   }
 
+  // ---------- Confirmations started by a command ----------
+
+  struct Prompt {
+    std::string title, yes;
+    std::function<void()> accept;
+    bool on = false;
+  } prompt;
+
+  void ask_prompt(const std::string &title, const std::string &body, const std::string &yes, std::function<void()> accept) {
+    pending = Action();
+    pending.summary = body;
+    prompt = {title, yes, std::move(accept), true};
+    ask_confirm();
+  }
+
+  static int64_t bytes_of(const std::string &p) {
+    std::error_code ec;
+    auto n = std::filesystem::file_size(p, ec);
+    return ec ? 0 : (int64_t)n;
+  }
+
+  void upgrade_command(const std::string &arg) {
+    std::string a = lower(arg);
+    bool vis = a == "vision";
+    if (!vis && a != "chat" && a != "text" && a != "model") return notice("Usage: /upgrade chat or /upgrade vision");
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    Specs sp = read_specs(store.data_dir);
+    std::string cur = vis ? (vision_ready() ? vision.model : "") : model_path;
+    int64_t size = cur.empty() ? 0 : bytes_of(cur) + (vis ? bytes_of(vision.mmproj) : 0);
+    const auto &ladder = vis ? vision_ladder() : chat_ladder();
+    int i = best_upgrade(ladder, sp, cur, size);
+    std::string kind = vis ? "vision" : "chat";
+    if (i < 0)
+      return notice("No better " + kind + " model fits this computer right now.\nChecked: " + describe_specs(sp) + ".");
+    Candidate c = ladder[i];
+    std::string name = url_model_name(c.url);
+    std::string folder = name.substr(0, name.size() - 5);
+    std::string dest = (vis ? vision.dir() + "/" + folder : models_dir(store.data_dir)) + "/" + name;
+    bool have = file_exists(dest) && (!vis || file_exists(vision.dir() + "/" + folder + "/" + url_model_name(c.proj)));
+    std::string body = std::string(have ? "Switch to " : "Download and switch to ") + c.name + "  (" +
+                       human_size(c.mb * 1e6) + ")\n\nCurrent: " + (cur.empty() ? "none" : base_name(cur)) +
+                       "\nNew: " + name + "\nChecked: " + describe_specs(sp) + ".";
+    ask_prompt("Upgrade the " + kind + " model?", body, have ? "[Y] Switch" : "[Y] Download", [this, c, vis, folder] {
+      if (vis) download_vision(c.url, c.proj, folder);
+      else download_model(c.url);
+    });
+  }
+
   // ---------- Remote access ----------
 
   Remote remote;
@@ -1602,7 +1650,7 @@ struct App {
 
   bool remote_confirming() const {
     // A click's target is only visible on the desktop.
-    return confirming && chat_remote && !click_direct && pending.tool != kClick && pending.tool != kGetModel && !review_task && delete_target.empty() && !saving && !task_id;
+    return confirming && chat_remote && !prompt.on && !click_direct && pending.tool != kClick && pending.tool != kGetModel && !review_task && delete_target.empty() && !saving && !task_id;
   }
 
   HttpReply remote_handle(const HttpRequest &q) {
@@ -1787,6 +1835,13 @@ struct App {
     if (yes && !from_remote && time_s - confirm_at < 0.4f) return;  // ignore keys already being pressed
     confirming = false;
     hide_marker();
+    if (prompt.on) {
+      auto accept = std::move(prompt.accept);
+      prompt = Prompt();
+      if (yes) accept();
+      else notice("Cancelled.");
+      return;
+    }
     if (pending.tool == kClick && !review_task && delete_target.empty()) {
       bool direct = click_direct;
       click_direct = false;
@@ -2900,7 +2955,7 @@ struct App {
     int px = (W - pw) / 2, py = std::max(10, (view_h - ph) / 2);
     cv.rect(px, py, pw, ph, kGreen);
     cv.rect(px + 2, py + 2, pw - 4, ph - 4, 0x031208);
-    cv.text(small, review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
+    cv.text(small, prompt.on ? prompt.title : review_task ? "Task " + std::to_string(review_task) + (panel_max ? " action (scroll to read all):" : " wants to run this action:")
                    : !delete_target.empty() ? "Delete this model?"
                    : pending.tool == kSwitchModel ? "Switch to this model?"
                    : pending.tool == kClick ? "Click here?"
@@ -2924,7 +2979,7 @@ struct App {
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
-    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : pending.tool == kGetModel ? "[Y] Get it" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.text(small, prompt.on ? prompt.yes : !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : pending.tool == kGetModel ? "[Y] Get it" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
     cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
     cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
@@ -3108,6 +3163,7 @@ struct App {
         head("Chat model");
         for (size_t i = 0; i < drawer_models.size(); i++)
           run(shorten(base_name(drawer_models[i]), 36), "/model " + drawer_models[i], drawer_models[i] == model_path);
+        run("Upgrade chat model", "/upgrade chat");
         head("Get a model");
         for (size_t i = 0; i < kCatalog.size(); i++) {
           std::string f = url_model_name(kCatalog[i].url);
@@ -3127,6 +3183,7 @@ struct App {
         bool lfm = false;
         for (auto &m : drawer_vision) lfm |= base_name(m.path) == url_model_name(kVisionModelUrl);
         if (!lfm) run("Download LFM3-VL-2B", "/vision download");
+        run("Upgrade vision model", "/upgrade vision");
         run("Vision types", "/vision types");
         if (!vision.model.empty()) run("Unload vision", "/vision off");
         break;
@@ -3774,6 +3831,7 @@ struct App {
           "/queue [clear]     show or clear queued messages and tasks\n"
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/vision [n|path]   list or switch vision models\n"
+          "/upgrade chat|vision  offer a better model that fits this computer\n"
           "/remote local|tailscale|off  browser access from another machine\n"
           "/remote key <key>  set your own remote access key\n"
           "/remote history    list recent remote sign-ins\n"
@@ -3904,6 +3962,8 @@ struct App {
       permission_command(arg);
     } else if (cmd == "/now") {
       notice("Usage: /now <message or command> runs it ahead of the current work.");
+    } else if (cmd == "/upgrade") {
+      upgrade_command(arg);
     } else if (cmd == "/vision") {
       vision_command(arg);
     } else if (cmd == "/click" || cmd == "/rightclick" || cmd == "/doubleclick") {
@@ -4130,7 +4190,7 @@ struct App {
     static const std::vector<std::string> cmds = {
         "/backups", "/chat", "/chats", "/clear", "/click", "/copy", "/doubleclick", "/download", "/forget", "/help", "/hf", "/memory", "/model", "/new", "/now", "/permissions",
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/task", "/tasks", "/template",
-        "/tools", "/update", "/vision"};
+        "/tools", "/update", "/upgrade", "/vision"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
@@ -4138,6 +4198,7 @@ struct App {
         {"/tools", {"off", "on"}},
         {"/update", {"rollback"}},
         {"/queue", {"clear"}},
+        {"/upgrade", {"chat", "vision"}},
         {"/chat", {"delete", "new"}},
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},

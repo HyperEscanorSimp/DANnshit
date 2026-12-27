@@ -20,3 +20,14 @@ int64_t model_budget(const Specs &s);
 int best_gguf(const std::vector<RepoFile> &files, const Specs &s, std::string &why);
 // The owner/repo named in a chat message about Hugging Face, or "".
 std::string mentioned_repo(const std::string &text);
+
+// A recommended model for upgrading.
+struct Candidate {
+  const char *name, *url, *proj;  // proj is the vision projector, or nullptr
+  int mb;                         // total download size
+};
+
+const std::vector<Candidate> &chat_ladder();
+const std::vector<Candidate> &vision_ladder();
+// The best candidate that fits `s` and improves on the model at `current`. Returns -1 if none.
+int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const std::string &current, int64_t current_size);

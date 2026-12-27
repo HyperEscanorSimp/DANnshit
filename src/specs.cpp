@@ -135,3 +135,47 @@ string mentioned_repo(const string &text) {
   }
   return "";
 }
+
+#define HF "https://huggingface.co/"
+
+const std::vector<Candidate> &chat_ladder() {
+  static const std::vector<Candidate> v = {
+      {"Qwen3.5 0.8B", HF "unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf", nullptr, 532},
+      {"LFM3 1.7B", HF "LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf", nullptr, 1099},
+      {"LFM3 1.7B (Q8)", HF "LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q8_0.gguf", nullptr, 1846},
+      {"Qwen3.5 4B", HF "unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf", nullptr, 2740},
+      {"Qwen3.5 9B", HF "unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf", nullptr, 5680},
+      {"Qwen3.5 27B", HF "unsloth/Qwen3.5-27B-GGUF/resolve/main/Qwen3.5-27B-Q4_K_M.gguf", nullptr, 16740},
+  };
+  return v;
+}
+
+const std::vector<Candidate> &vision_ladder() {
+  static const std::vector<Candidate> v = {
+      {"LFM3-VL 2B", HF "LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-QAD-Q4_0.gguf",
+       HF "LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf", 1252},
+      {"LFM3-VL 2B (Q8)", HF "LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q8_0.gguf",
+       HF "LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf", 2049},
+      {"Qwen3-VL 4B", HF "Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+       HF "Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", 2950},
+      {"Qwen3-VL 8B", HF "Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+       HF "Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf", 5779},
+  };
+  return v;
+}
+
+int best_upgrade(const std::vector<Candidate> &ladder, const Specs &s, const string &current, int64_t current_size) {
+  int64_t budget = model_budget(s);
+  string cur = lower(base_name(current));
+  int have = -1;
+  for (size_t i = 0; i < ladder.size(); i++)
+    if (!cur.empty() && lower(url_model_name(ladder[i].url)) == cur) have = (int)i;
+  int best = -1;
+  for (size_t i = 0; i < ladder.size(); i++) {
+    int64_t size = (int64_t)ladder[i].mb * 1000000;
+    if (size > budget) continue;
+    if (have >= 0 ? (int)i <= have : (!cur.empty() && size <= current_size + current_size / 10)) continue;
+    best = (int)i;
+  }
+  return best;
+}

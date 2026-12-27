@@ -328,6 +328,13 @@ static void test_specs() {
   CHECK(mentioned_repo("use game/plan.txt").empty());
   CHECK(mentioned_repo("what is owner/repo on Hugging Face?").empty());
   CHECK(read_specs("/tmp").ram_total > 0);
+  const auto &cl = chat_ladder();
+  CHECK(best_upgrade(cl, s, "/m/LFM3-1.7B-Q4_K_M.gguf", 1099 * mb) == 3);
+  CHECK(best_upgrade(cl, small, "/m/LFM3-1.7B-Q4_K_M.gguf", 1099 * mb) == 2);
+  CHECK(best_upgrade(cl, s, "/m/Qwen3.5-9B-Q4_K_M.gguf", 5680 * mb) == -1);
+  CHECK(best_upgrade(cl, s, "/m/other.gguf", 3000 * mb) == -1);
+  CHECK(best_upgrade(vision_ladder(), s, "", 0) == 2);
+  CHECK(best_upgrade(vision_ladder(), tight, "", 0) == -1);
 }
 
 static void test_vision(const std::string &dir) {
