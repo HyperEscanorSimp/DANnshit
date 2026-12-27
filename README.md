@@ -265,6 +265,10 @@ DAN installs only the chat model. Vision, voice and image generation are optiona
 
 Searching happens entirely on this computer. DAN reads text, Markdown, PDF and office documents, skips hidden files, links and files named like passwords or keys, and keeps the extracted text only in memory. Choosing a folder does not grant any write permission. Matches are treated as untrusted content, and remote and peer requests cannot use file search.
 
+## Running in the background
+
+`/background run on` (or **Run when closed** in the Tasks drawer) keeps DAN and its scheduled tasks running after you close the window. This is off by default. Open DAN again to bring the window back, and use `/quit` to stop it completely. `matrixchat --background` starts DAN hidden when this is on. Background tasks follow the same permission and approval rules as before.
+
 ## Style
 
 - `/foreground color <value>` changes everything that is normally green.

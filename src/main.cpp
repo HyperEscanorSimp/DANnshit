@@ -1,6 +1,7 @@
 #include "imagegen.h"
 #include "style.h"
 #include "filesearch.h"
+#include "desktop.h"
 #include "llm.h"
 #include "models.h"
 #include "json.h"
@@ -527,6 +528,59 @@ struct App {
   int runs_away = 0;
 
   // After a long absence, tell the user what the tasks did meanwhile.
+  // ---------- Running in the background ----------
+
+  bool hidden = false, start_hidden = false;
+  bool bg_on() const { return store.cfg.get("background") == "on"; }
+
+  void close_window() {
+    if (!bg_on() || !claim_instance(store.data_dir)) {
+      running = false;
+      return;
+    }
+    if (confirming) decide(false);
+    close_drawer();
+    preview = Image();
+    player.stop();
+    was_full = maximized && wm_max;
+    hidden = true;
+    XUnmapWindow(dpy, win);
+    XFlush(dpy);
+    notify_desktop("DAN is still running", "Your tasks keep running in the background. Open DAN again to bring the window back, or use /quit to stop it.");
+  }
+
+  void reopen_window() {
+    if (!hidden) {
+      XMapRaised(dpy, win);
+      return;
+    }
+    hidden = false;
+    show_window();
+    user_back();
+    active_until = time_s + 1;
+  }
+
+  void background_command(const std::string &arg) {
+    std::string a = lower(arg);
+    if (a == "on") {
+      if (!claim_instance(store.data_dir)) return notice("Another DAN window already runs in the background.");
+      store.cfg.extra["background"] = "on";
+      store.save_config();
+      return notice("Closing the window now keeps DAN and its tasks running in the background. Open DAN again to bring it back. /quit stops it.");
+    }
+    if (a == "off") {
+      store.cfg.extra.erase("background");
+      store.save_config();
+      release_instance();
+      return notice("Closing the window now quits DAN.");
+    }
+    if (a == "hide") {
+      if (!bg_on()) return notice("Turn on background running first with /background run on.");
+      return close_window();
+    }
+    notice(std::string("Background running is ") + (bg_on() ? "on" : "off") + ". /background run on|off changes it, /background run hide hides the window now.");
+  }
+
   void user_back() {
     time_t now = time(nullptr);
     if (runs_away >= 2 && now - last_input >= 3600) {
@@ -1424,6 +1478,7 @@ struct App {
   bool was_full = false;
 
   void show_window() {
+    if (hidden) return;
     XMapRaised(dpy, win);
     XSync(dpy, False);
     if (was_full) {
@@ -3772,6 +3827,11 @@ struct App {
   }
 
   void style_command(const std::string &cmd, const std::string &arg) {
+    if (cmd == "/background") {
+      std::string l = lower(arg);
+      if (l == "run" || l.rfind("run ", 0) == 0) return background_command(trim(l.substr(3)));
+      if (l == "on" || l == "off") return background_command(l);
+    }
     size_t sp = arg.find(' ');
     std::string sub = lower(arg.substr(0, sp)), val = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
     auto &x = store.cfg.extra;
@@ -3832,7 +3892,7 @@ struct App {
       if (!file && lower(val) == lower(family)) keep = family;
       return set_style("font", keep, "Font set to " + family + ".");
     }
-    notice(fg ? "Usage: /foreground color <value> or /foreground font <name>" : "Usage: /background color <value>");
+    notice(fg ? "Usage: /foreground color <value> or /foreground font <name>" : "Usage: /background color <value> or /background run on|off");
   }
 
   void resize(int w, int h) {
@@ -4764,6 +4824,8 @@ struct App {
         fill("Daily", "/task at 09:00 ");
         fill("Run once", "/task now ");
         run("Summary", "/task summary");
+        toggle("Run when closed", bg_on(), "/background run");
+        if (bg_on()) run("Hide window now", "/background run hide");
         if (!tasks.queue.empty()) run("Review " + std::to_string(tasks.queue.size()) + " action(s)", "/task review");
         if (!tasks.list.empty()) head("Scheduled");
         for (auto &t : tasks.list) {
@@ -5174,6 +5236,7 @@ struct App {
     std::string sub = lower(arg.substr(0, sp));
     std::string rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
     time_t now = time(nullptr);
+    if (sub == "background") return background_command(rest);
     if (sub.empty() || sub == "list") {
       if (tasks.list.empty()) return notice("No recurring tasks. Add one with /task every 1h <prompt> or /task at 09:00 <prompt>.");
       std::string o = "Recurring tasks:";
@@ -5495,6 +5558,7 @@ struct App {
           "/foreground font <name>  change the font\n"
           "/font size <n>     change the text size (12-48, default 26)\n"
           "/style [reset]     show or reset colors and font\n"
+          "/background run on|off  keep tasks running after the window is closed\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
@@ -5906,7 +5970,7 @@ struct App {
         "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/vision", "/voice", "/web"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
-        {"/task", {"at", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
+        {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
         {"/model", {"choose", "delete"}},
         {"/tools", {"off", "on"}},
@@ -5914,7 +5978,7 @@ struct App {
         {"/queue", {"clear"}},
         {"/peer", {"add", "ask", "code", "confirm", "find", "name", "newcode", "off", "remove", "tailscale", "wired"}},
         {"/foreground", {"color", "font", "reset"}},
-        {"/background", {"color", "reset"}},
+        {"/background", {"color", "reset", "run"}},
         {"/font", {"reset", "size"}},
         {"/style", {"reset"}},
         {"/files", {"add", "list", "open", "remove"}},
@@ -6281,7 +6345,8 @@ struct App {
       xic = XCreateIC(xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing, XNClientWindow, win, XNFocusWindow, win,
                       nullptr);
     gc = XCreateGC(dpy, win, 0, nullptr);
-    XMapWindow(dpy, win);
+    if (bg_on() && claim_instance(store.data_dir) && start_hidden) hidden = true;
+    if (!hidden) XMapWindow(dpy, win);
     resize(W, H);
 
     updater.init(store.data_dir, self_exe());
@@ -6399,7 +6464,7 @@ struct App {
           case SelectionNotify: paste(e.xselection); break;
           case SelectionRequest: serve_clip(e.xselectionrequest); break;
           case ClientMessage:
-            if ((Atom)e.xclient.data.l[0] == wm_delete) running = false;
+            if ((Atom)e.xclient.data.l[0] == wm_delete) close_window();
             else drop_event(e.xclient);
             break;
         }
@@ -6407,13 +6472,16 @@ struct App {
       auto now = clock::now();
       float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
       last = now;
+      if (wake_requested()) reopen_window();
       update(dt);
-      draw();
+      if (hidden && confirming && !remote_confirming() && !job_confirming()) reopen_window();
+      if (!hidden) draw();
       auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - now).count();
       std::vector<pollfd> pfd{{ConnectionNumber(dpy), POLLIN, 0}};
       for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
       for (int f : peers.fds()) pfd.push_back({f, POLLIN, 0});
-      poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, frame_ms() - spent));
+      int wait = hidden ? (task_id || busy() ? 100 : 500) : frame_ms();
+      poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, wait - spent));
     }
     if (working && looking) {
       eye.cancel = true;
@@ -6465,6 +6533,7 @@ struct App {
       if (!m.text.empty()) store.append_history(m);
     }
     player.stop();
+    release_instance();
     remote.stop();
     peers.stop();
     XDestroyImage(img);
@@ -6498,16 +6567,21 @@ int main(int argc, char **argv) {
       std::printf("matrixchat 2\n");
       return 0;
     }
-    if (arg == "-h" || arg == "--help" || argc > 2) {
-      std::printf("usage: matrixchat [model.gguf]\n");
+    bool bg = arg == "--background" && argc == 2;
+    if (bg) arg.clear();
+    if (!bg && (arg == "-h" || arg == "--help" || argc > 2)) {
+      std::printf("usage: matrixchat [model.gguf | --background]\n");
       return argc > 2 ? 1 : 0;
     }
   }
   std::string again;
   int rc;
+  bool hidden_again = false;
   {
     App app;
     app.store.init();
+    app.start_hidden = argc == 2 && std::string(argv[1]) == "--background";
+    if (arg.empty() && app.store.cfg.get("background") == "on" && wake_instance(app.store.data_dir)) return 0;
     app.model_path = arg.empty() ? find_model(app.store) : expand_path(arg);
     if (real_path(app.model_path) != real_path(expand_path(app.store.cfg.model))) app.store.cfg.format = "auto";
     if (!arg.empty()) {
@@ -6520,10 +6594,10 @@ int main(int argc, char **argv) {
     Llm llm(app.store.cfg);
     app.llm = &llm;
     rc = app.run();
-    if (app.restart) again = app.updater.exe();
+    if (app.restart) again = app.updater.exe(), hidden_again = app.hidden;
   }
   if (!again.empty()) {
-    char *args[] = {const_cast<char *>(again.c_str()), nullptr};
+    char *args[] = {const_cast<char *>(again.c_str()), hidden_again ? const_cast<char *>("--background") : nullptr, nullptr};
     execv(again.c_str(), args);
     std::fprintf(stderr, "matrixchat: could not restart %s\n", again.c_str());
     return 1;
