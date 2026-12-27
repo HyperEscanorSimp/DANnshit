@@ -1129,7 +1129,8 @@ struct App {
     extra_tools = 0;
     std::vector<Message> history = chat_ctx;
     chat_merge = merge;
-    bool use_tools = store.cfg.tools && !merge;
+    bool plain = plain_mode();
+    bool use_tools = store.cfg.tools && !merge && !plain;
     if (use_tools) {
       int last = -1, prev = -1;
       for (int i = (int)history.size() - 1; i >= 0 && prev < 0; i--)
@@ -1173,7 +1174,13 @@ struct App {
     chat_tainted = fold_untrusted(history);
     if (merge && chat_tainted && !history.empty() && history.back().role == Role::User)
       history.back().text += "\nReply in plain text. Do not call any tools.";
-    llm->generate(system_prompt(), history, store.cfg.tools, 0,
+    if (plain) {
+      std::vector<Message> kept;
+      for (auto &m : history)
+        if (m.role != Role::Tool) kept.push_back(std::move(m));
+      history.swap(kept);
+    }
+    llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
                   (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools);
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
@@ -1187,7 +1194,29 @@ struct App {
     llm->stop();
   }
 
+  // Chat-only mode applies to the open chat, not to peer jobs or subtasks.
+  static constexpr const char *kPlainOff = "This is a chat-only conversation. /chat only off turns PC actions and tools back on.";
+  bool plain_mode() const { return !job && store.plain_chat(); }
+
+  std::string plain_prompt() {
+    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.\n"
+                    "This is chat-only mode. You cannot create or change files, run programs, or control the computer. "
+                    "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
+    if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
+    if (!store.memory.empty()) {
+      s += "\n\nThings you remember about the user:";
+      for (auto &m : store.memory) s += "\n- " + m;
+    }
+    return s;
+  }
+
+  void warm_chat() {
+    bool p = plain_mode();
+    llm->warm(p ? plain_prompt() : system_prompt(), store.cfg.tools && !p);
+  }
+
   void handle_tool_call(const std::string &raw) {
+    if (plain_mode()) return;
     ToolCall call;
     if (chat_merge && chat_tainted && store.cfg.tools && parse_tool_call(raw, call) && trim(visible_text(raw, false)).empty())
       notice("DAN tried to run an action instead of answering, so nothing was run. /retry tries again.");
@@ -2307,6 +2336,7 @@ struct App {
     }
     if (split) return notice("Subtasks are already running. /split cancel stops them.");
     if (!store.cfg.tools) return notice("PC actions are off. /tools on turns them on.");
+    if (plain_mode()) return notice(kPlainOff);
     if (llm->state() != LlmState::Ready) return notice("Load a model first.");
     std::string line = "Split this work into subtasks: " + arg;
     msgs.push_back({Role::User, line, line.size(), line});
@@ -2460,6 +2490,7 @@ struct App {
       int i = index_arg(rest, web_results.size());
       return open_url(i >= 0 ? web_results[i].url : engine().page + url_encode(web_last));
     }
+    if (plain_mode()) return notice(kPlainOff);
     if (llm->state() != LlmState::Ready) return notice("Load a model first.");
     std::string line = "Search the web for " + arg;
     msgs.push_back({Role::User, line, line.size(), line});
@@ -2529,6 +2560,7 @@ struct App {
       Action act = plan_action({"open_file", {{"path", file_hits[index_arg(rest, file_hits.size())].path}}});
       return notice(act.error.empty() ? run_action(act) : act.error);
     }
+    if (plain_mode()) return notice(kPlainOff);
     if (files.dirs.empty()) return notice("Choose a folder to search first with /files add <folder>.");
     if (llm->state() != LlmState::Ready) return notice("Load a model first.");
     std::string line = "Search my files for " + arg;
@@ -2978,6 +3010,7 @@ struct App {
     }
     if (a.rfind("get ", 0) == 0 && index_arg(trim(a.substr(4)), image_ladder().size()) >= 0)
       return offer_image_model(image_ladder()[index_arg(trim(a.substr(4)), image_ladder().size())], "");
+    if (plain_mode()) return notice(kPlainOff);
     std::string line = "Draw " + arg;
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
@@ -3135,6 +3168,7 @@ struct App {
 
   // Starts the reply to a message the user just sent.
   void chat_request(const std::string &line, bool remote_req) {
+    if (plain_mode()) return begin_chat(remote_req);
     if (!remote_req && !job) {
       std::string f = files_query(line);
       if (!f.empty()) return search_files(f);
@@ -3905,7 +3939,7 @@ struct App {
           if (format_used != "model")
             notice("Using the " + format_used + " prompt format. Change it with /template <name>.");
           prev_model.clear();
-          llm->warm(system_prompt(), store.cfg.tools);
+          warm_chat();
           break;
         case LlmEvent::Failed:
           model_desc.clear();
@@ -4267,6 +4301,7 @@ struct App {
                (task_gen ? eta_text() : "") + "  (Esc to stop)";
     }
     if (remote.on()) status = "[remote on]  " + status;
+    if (plain_mode()) status = "[chat only]  " + status;
     if (split) {
       int n = 0;
       for (auto &x : split->subs) n += x.done;
@@ -4407,7 +4442,7 @@ struct App {
       m.shown = m.view.size();
     }
     chat_ctx.clear();
-    if (msgs.empty()) notice("New chat. Your first message becomes its title.");
+    if (msgs.empty()) notice(store.plain_chat() ? "New chat-only conversation. PC actions and tools are off here." : "New chat. Your first message becomes its title.");
     relayout();
     follow = true;
     scroll = bottom_target();
@@ -4434,8 +4469,22 @@ struct App {
       std::string o = "Chats:";
       for (size_t i = 0; i < list.size(); i++)
         o += "\n" + std::to_string(i + 1) + ". " + (list[i].title.empty() ? "(untitled)" : list[i].title) +
-             (list[i].id == store.chat ? "  (open)" : "");
-      return notice(o + "\n/chat new starts one, /chat <n> opens one, /chat delete <n> deletes one.");
+             (list[i].plain ? "  (chat only)" : "") + (list[i].id == store.chat ? "  (open)" : "");
+      return notice(o + "\n/chat new starts one, /chat <n> opens one, /chat delete <n> deletes one, /chat only on|off|new sets chat-only mode.");
+    }
+    if (a == "only" || a.rfind("only ", 0) == 0) {
+      std::string w = trim(a.substr(4));
+      if (w == "new") {
+        store.new_chat();
+        store.set_plain(true);
+        show_chat();
+      } else if (w.empty() || w == "on" || w == "off") {
+        bool on = w.empty() ? !store.plain_chat() : w == "on";
+        store.set_plain(on);
+        notice(on ? "Chat-only mode is on for this chat. PC actions and tools are off." : "Chat-only mode is off. PC actions and tools work in this chat again.");
+      } else return notice("Usage: /chat only on|off|new");
+      if (!task_id && !busy() && waiting.empty()) warm_chat();
+      return;
     }
     if (a == "new") {
       store.new_chat();
@@ -4591,10 +4640,12 @@ struct App {
       case 0:
         for (size_t i = 0; i < store.chats.size(); i++) {
           const ChatInfo &c = store.chats[i];
-          run(c.title.empty() ? "(untitled)" : c.title, "/chat id:" + std::to_string(c.id), c.id == store.chat);
+          run((c.plain ? "[chat] " : "") + (c.title.empty() ? std::string("(untitled)") : c.title), "/chat id:" + std::to_string(c.id), c.id == store.chat);
         }
         head("");
         run("New chat", "/chat new");
+        run("New chat-only chat", "/chat only new");
+        toggle("Chat-only mode", store.plain_chat(), "/chat only");
         fill("Search chats", "/find ");
         if (!hits.empty() && more("Results: " + hits_for, "hits"))
           for (size_t i = 0; i < hits.size(); i++) run(hits[i].snippet, "/find " + num(i));
@@ -5385,7 +5436,7 @@ struct App {
       else store.set_profile(text);
       notice((user ? "User profile set: " + store.user_profile : "Profile set: " + store.profile));
     }
-    if (!task_id && !busy() && waiting.empty()) llm->warm(system_prompt(), store.cfg.tools);
+    if (!task_id && !busy() && waiting.empty()) warm_chat();
   }
 
   // Updates from older versions replace only the binary, so the new binary renames the menu entry.
@@ -5460,6 +5511,7 @@ struct App {
           "/remote history    list recent remote sign-ins\n"
           "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
           "/chat new|<n>      start a new chat or open another (/chats lists them)\n"
+          "/chat only on|off|new  chat-only mode with no PC actions or tools\n"
           "/chat delete <n>   delete a chat\n"
           "/find <words>      search all chats (Ctrl+F); /find <n> opens a result\n"
           "/clear             clear the current chat\n"
@@ -5593,6 +5645,7 @@ struct App {
     } else if (cmd == "/click" || cmd == "/rightclick" || cmd == "/doubleclick") {
       if (arg.empty()) notice("Usage: " + cmd + " <what to click>");
       else if (!store.cfg.tools) notice("PC actions are off. /tools on turns them on.");
+      else if (plain_mode()) notice(kPlainOff);
       else if (!vision_ready()) offer_vision("Clicking on the screen needs the vision add-on.");
       else {
         pending = plan_click({kClick, {{"target", arg}, {"button", cmd == "/rightclick" ? "right" : cmd == "/doubleclick" ? "double" : "left"}}}, true);
@@ -5736,7 +5789,8 @@ struct App {
     } else if (cmd == "/find") {
       find_command(arg);
     } else if (cmd == "/new") {
-      chat_command("new");
+      std::string a = lower(arg);
+      chat_command(a == "chat" || a == "only" || a == "chat-only" ? "only new" : "new");
     } else if (cmd == "/quit" || cmd == "/exit") {
       running = false;
     } else {
@@ -5870,7 +5924,7 @@ struct App {
         {"/web", {"browser", "engine", "open"}},
         {"/draw", {"download", "open", "show"}},
         {"/voice", {"download", "female", "male", "off", "on", "stop", "unload"}},
-        {"/chat", {"delete", "new"}},
+        {"/chat", {"delete", "new", "only"}},
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
@@ -5995,15 +6049,16 @@ struct App {
     if (lv == "speak your replies" || lv == "turn on spoken replies" || lv == "enable spoken replies") return voice_command("on");
     if (lv == "stop speaking" || lv == "turn off spoken replies" || lv == "disable spoken replies") return voice_command("off");
     if (lv == "listen to me" || lv == "start voice input" || lv == "use voice input") return listen("");
-    std::string up = upload_request(line);
+    bool plain = plain_mode();
+    std::string up = plain ? "" : upload_request(line);
     if (!up.empty()) return attach(up);
     std::string fact = auto_memory(line);
     msgs.push_back({Role::User, line, line.size(), line});
     store.append_history(msgs.back());
     if (!fact.empty()) store.remember(fact);
     std::string addon;
-    if (attachment.empty() && addon_request(line, addon)) return addons_command(addon);
-    std::string subject = attachment.empty() ? image_request(line) : "";
+    if (!plain && attachment.empty() && addon_request(line, addon)) return addons_command(addon);
+    std::string subject = !plain && attachment.empty() ? image_request(line) : "";
     if (!subject.empty()) return draw_image(subject);
     if (!attachment.empty()) {
       std::string path;

@@ -74,6 +74,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/update [rollback]` | Install the latest version, or return to the previous one |
 | `/chats` | List your chats |
 | `/chat new` or `/new` | Start a new chat (also Ctrl+T) |
+| `/chat only on\|off\|new` | Chat-only mode for simple conversations, with PC actions and tools off. Also in the Chats drawer |
 | `/chat <n>` | Open another chat |
 | `/chat delete [n]` | Delete a chat |
 | `/find <words>` | Search all chats |

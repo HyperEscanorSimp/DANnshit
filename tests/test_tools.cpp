@@ -526,8 +526,10 @@ int main() {
     st3.append_history({Role::User, "hello\nthere", 0, ""});
     st3.append_history({Role::User, "second", 0, ""});
     CHECK(st3.current_title() == "hello there");
+    st3.set_plain(true);
     Store st4;
     st4.init();
+    CHECK(st4.plain_chat() && !st4.chats[0].plain);
     CHECK(st4.chat == two && st4.chats.size() == 2 && st4.chats[0].title == "first chat");
     st4.clear_history();
     CHECK(st4.current_title().empty() && st4.load_chat(1).size() == 1);

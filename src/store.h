@@ -31,6 +31,7 @@ struct Config {
 struct ChatInfo {
   int id = 0;
   std::string title;  // the chat's first message, or "" while it is empty
+  bool plain = false;  // chat-only mode: no PC actions or tools
 };
 
 struct ChatHit {
@@ -65,6 +66,8 @@ struct Store {
   std::vector<Message> load_chat(int id) const;
   void load_chats();
   void save_chats();
+  bool plain_chat() const;
+  void set_plain(bool on);
   // Starts a new empty chat and switches to it.
   int new_chat();
   bool open_chat(int id);

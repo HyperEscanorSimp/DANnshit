@@ -302,6 +302,10 @@ void Store::load_chats() {
     }
   if (chats.empty()) chats.push_back({1, ""});
   chat = chats.front().id;
+  std::ifstream pf(data_dir + "/chats/plain");
+  while (pf >> id)
+    for (auto &c : chats)
+      if (c.id == id) c.plain = true;
   for (auto &c : chats) {
     if (c.id == cur) chat = cur;
     std::ifstream h(chat_path(c.id));
@@ -319,6 +323,22 @@ void Store::save_chats() {
   std::string o = std::to_string(chat) + "\n";
   for (auto &c : chats) o += std::to_string(c.id) + "\n";
   write_file(data_dir + "/chats/index", o);
+  std::string p;
+  for (auto &c : chats)
+    if (c.plain) p += std::to_string(c.id) + "\n";
+  write_file(data_dir + "/chats/plain", p);
+}
+
+bool Store::plain_chat() const {
+  for (auto &c : chats)
+    if (c.id == chat) return c.plain;
+  return false;
+}
+
+void Store::set_plain(bool on) {
+  for (auto &c : chats)
+    if (c.id == chat) c.plain = on;
+  save_chats();
 }
 
 int Store::new_chat() {
@@ -352,6 +372,8 @@ bool Store::delete_chat(int id) {
     if (chats.size() == 1) {
       write_file(chat_path(id), "");
       chats[i].title.clear();
+      chats[i].plain = false;
+      save_chats();
       return true;
     }
     std::remove(chat_path(id).c_str());
