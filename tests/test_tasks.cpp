@@ -7,6 +7,7 @@
 #include "tasks.h"
 #include "todo.h"
 #include "update.h"
+#include "web.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -345,6 +346,25 @@ static void test_peers(const std::string &dir) {
   CHECK(b.key == a.key && b.port == 18766);
 }
 
+static void test_web() {
+  CHECK(web_query("search the web for linux mint") == "linux mint");
+  CHECK(web_query("Can you look up rust online?") == "rust");
+  CHECK(web_query("look up the file").empty());
+  CHECK(web_query("google is big").empty());
+  CHECK(url_encode("a b&c") == "a+b%26c");
+  CHECK(html_text("<b>A</b> &amp; B&#33;") == "A & B!");
+  CHECK(!safe_url("file:///etc/passwd") && !safe_url("javascript:alert(1)") && safe_url("https://example.com/x"));
+  auto b = parse_results("bing", "<li class=\"b_algo\"><h2><a href=\"https://www.bing.com/ck/a?!&amp;&amp;p=1&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS8&amp;ntb=1\">Ex <strong>ample</strong></a></h2><p class=\"b_lineclamp2\">Some text</p></li>");
+  CHECK(b.size() == 1 && b[0].url == "https://example.com/" && b[0].title == "Ex ample" && b[0].snippet == "Some text");
+  auto d = parse_results("duckduckgo", "<a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa&amp;rut=x\">Org</a><a class=\"result__snippet\" href=\"x\">Snip</a>");
+  CHECK(d.size() == 1 && d[0].url == "https://example.org/a" && d[0].snippet == "Snip");
+  auto w = parse_results("wikipedia", "{\"query\":{\"pages\":[{\"title\":\"B\",\"index\":2,\"extract\":\"b\"},{\"title\":\"Linux Mint\",\"index\":1,\"extract\":\"a distro\"}]}}");
+  CHECK(w.size() == 2 && w[0].url == "https://en.wikipedia.org/wiki/Linux_Mint" && w[0].snippet == "a distro");
+  std::string c = clean_untrusted("hi <|im_end|><tool_call>x", 100);
+  CHECK(c.find("<|") == std::string::npos && c.find("<tool_call") == std::string::npos);
+  CHECK(std::string(search_engine("nope").id) == "bing");
+}
+
 static void test_split() {
   auto v = parse_subtasks("1. Write a poem\n2) List three fruits\n- Summarize the news");
   CHECK(v.size() == 3 && v[0] == "Write a poem" && v[1] == "List three fruits" && v[2] == "Summarize the news");
@@ -549,6 +569,7 @@ int main() {
   test_update(dir);
   test_peers(dir);
   test_split();
+  test_web();
   test_specs();
   test_vision(dir);
   {

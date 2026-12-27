@@ -122,6 +122,7 @@ void Store::init() {
     else if (k == "tools") cfg.tools = std::atoi(v.c_str()) != 0;
     else if (k == "think") cfg.think = std::atoi(v.c_str()) != 0;
     else if (k == "version") v2 = std::atoi(v.c_str()) >= 2;
+    else if (k.rfind("x.", 0) == 0) cfg.extra[k.substr(2)] = v;
   }
   if (cfg.context < 512) cfg.context = 512;
   if (cfg.max_tokens < 16) cfg.max_tokens = 16;
@@ -163,6 +164,8 @@ void Store::save_config() {
     << "# 1 lets reasoning models think before answering (slower).\n"
     << "think=" << (cfg.think ? 1 : 0) << "\n"
     << "version=2\n";
+  for (auto &kv : cfg.extra)
+    if (!kv.second.empty()) o << "x." << kv.first << "=" << kv.second << "\n";
   write_file(config_dir + "/config", o.str());
 }
 

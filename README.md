@@ -237,6 +237,10 @@ Peer traffic is encrypted and authenticated with a key derived from the access c
 
 `/split <work>` asks DAN to divide work into subtasks. You can also ask in chat, such as "split planning my trip into subtasks." DAN shows the subtasks and where each will run, and starts them after you confirm. Subtasks are shared between this computer and any connected peers. Say "locally" to keep them on this computer or "on peers" to send them all to peers. Each subtask runs in its own conversation, and DAN combines the results when they finish. `/split` shows progress and `/split cancel` stops them.
 
+## Web search
+
+`/web <query>` searches the web and answers from the results. You can also ask in chat, such as "search the web for Linux Mint." `/web open` opens the search in your browser, and `/web open <n>` opens one result. Choose the search engine and browser in the Settings drawer, or with `/web engine bing|duckduckgo|google|wikipedia` and `/web browser <name>`. If the chosen engine does not return results to DAN, DAN uses another engine and says so. Web results are treated as untrusted: while they are part of the conversation, every action needs your confirmation.
+
 ## Settings
 
 - `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.

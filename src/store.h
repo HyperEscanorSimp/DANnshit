@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,11 @@ struct Config {
   int threads = 0;
   bool tools = true;
   bool think = false;
+  std::map<std::string, std::string> extra;  // settings of optional features
+  std::string get(const std::string &k, const std::string &def = "") const {
+    auto it = extra.find(k);
+    return it == extra.end() || it->second.empty() ? def : it->second;
+  }
 };
 
 struct ChatInfo {
