@@ -83,6 +83,9 @@ const Tool kVisionTypeTool = {"add_vision_type", "Add a new type of vision model
                               "The prompt sent with the screenshot. Use {target} where the thing to find goes.",
                               "coordinates", "How the model gives coordinates: 1000 for 0-1000, 1 for 0-1, or pixels."};
 
+const Tool kGetModelTool = {"download_model", "Download a model from a Hugging Face repository and switch to it. The app picks the file that best fits this computer.",
+                            "repo", "The Hugging Face repository as owner/name.", nullptr, nullptr};
+
 string q(const string &s) { return "\"" + s + "\""; }
 
 string schema(const Tool &t) {
@@ -623,6 +626,7 @@ static vector<string> tool_list(int chat_tools) {
   if (chat_tools & kModelToolOn) add(kModelTool);
   if (chat_tools & kClickToolOn) add(kClickTool);
   if (chat_tools & kVisionToolOn) add(kVisionSwitchTool), add(kVisionTypeTool);
+  if (chat_tools & kGetModelToolOn) add(kGetModelTool);
   return v;
 }
 

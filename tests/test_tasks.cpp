@@ -1,3 +1,4 @@
+#include "specs.h"
 #include "vision.h"
 #include "chat.h"
 #include "models.h"
@@ -302,6 +303,33 @@ static void test_edit_tool(const std::string &dir) {
   CHECK(c.name == kEditTask && c.args["task"] == "1");
 }
 
+static void test_specs() {
+  const int64_t mb = 1000000;
+  Specs s;
+  s.ram_total = 16000 * mb, s.ram_free = 12000 * mb, s.disk_free = 100000 * mb, s.cpus = 8, s.avx2 = true;
+  std::vector<RepoFile> f = {{"mmproj-x-F16.gguf", 300 * mb}, {"x-Q2_K.gguf", 900 * mb}, {"x-Q4_K_M.gguf", 1500 * mb},
+                             {"x-Q6_K.gguf", 2000 * mb}, {"x-Q8_0.gguf", 2600 * mb}, {"x-F16.gguf", 4800 * mb},
+                             {"x-Q8_0-00001-of-00002.gguf", 1300 * mb}};
+  std::string why;
+  CHECK(best_gguf(f, s, why) == 4);
+  Specs small = s;
+  small.cpus = 2;
+  CHECK(best_gguf(f, small, why) == 1);
+  small.cpus = 4;
+  CHECK(best_gguf(f, small, why) == 3);
+  Specs tight = s;
+  tight.disk_free = 2600 * mb;
+  CHECK(best_gguf(f, tight, why) == 2);
+  tight.ram_free = 1000 * mb;
+  CHECK(best_gguf(f, tight, why) == -1 && !why.empty());
+  CHECK(best_gguf({{"mmproj.gguf", mb}}, s, why) == -1);
+  CHECK(mentioned_repo("change the text model to owner/repo on Hugging Face and pick the one that best fits my system.") == "owner/repo");
+  CHECK(mentioned_repo("download https://huggingface.co/unsloth/Qwen3-1.7B-GGUF.") == "unsloth/Qwen3-1.7B-GGUF");
+  CHECK(mentioned_repo("use game/plan.txt").empty());
+  CHECK(mentioned_repo("what is owner/repo on Hugging Face?").empty());
+  CHECK(read_specs("/tmp").ram_total > 0);
+}
+
 static void test_vision(const std::string &dir) {
   Vision v;
   v.load(dir, dir);
@@ -462,6 +490,7 @@ int main() {
   test_done_actions();
   test_edit_tool(dir);
   test_update(dir);
+  test_specs();
   test_vision(dir);
   {
     std::string d = dir + "/matrixchat.desktop";

@@ -161,6 +161,7 @@ The default model is LFM3 1.7B (Q4_K_M, 1.1 GB). It was the most reliable tool c
 - `/download` lists a few small instruct models. `/download 3` downloads one and loads it.
 - `/download https://example.com/model.gguf` downloads from any HTTPS link to a `.gguf` file.
 - `/hf owner/repository` lists the GGUF files in a Hugging Face repository, for example `/hf TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF`. `/hf 4` downloads and loads the fourth file.
+- You can also ask in chat, such as "change the text model to unsloth/Qwen3-1.7B-GGUF on Hugging Face and pick the one that best fits my system." DAN picks the GGUF file that fits your free RAM, CPU, and free disk space, shows it, and downloads and switches to it after you confirm. Background tasks cannot download models.
 - `/model delete 2` deletes a model file after you confirm. `/model delete` deletes the one in use.
 - From a terminal: `matrixchat /path/to/model.gguf`.
 

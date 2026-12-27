@@ -3,6 +3,7 @@
 #include "json.h"
 #include "permissions.h"
 #include "remote.h"
+#include "specs.h"
 #include "vision_engine.h"
 #include "store.h"
 #include "tasks.h"
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <cstdlib>
 #include <cstring>
@@ -992,6 +994,7 @@ struct App {
     if (call.name == kClick) return plan_click(call);
     if (call.name == kSwitchVision) return plan_vision_switch(call);
     if (call.name == kAddVisionType) return plan_vision_type(call);
+    if (call.name == kGetModel) return plan_get_model();
     return plan_action(call);
   }
 
@@ -1026,7 +1029,7 @@ struct App {
           follow_up = find_model(list, ask, err) >= 0 || asks_model_switch("switch to " + ask, list);
         }
         extra_tools = offer_extra_tools(history[last].text);
-        if (!(extra_tools & kVisionToolOn) && (follow_up || asks_model_switch(ask, list))) {
+        if (!(extra_tools & (kVisionToolOn | kGetModelToolOn)) && (follow_up || asks_model_switch(ask, list))) {
           model_tool_on = true;
           std::string o = "\n\n[Installed models:\n";
           for (size_t i = 0; i < list.size() && i < 30; i++)
@@ -1096,8 +1099,11 @@ struct App {
       if (call.name == kClick && !(extra_tools & kClickToolOn)) pending.error = "Clicks can only be made when you ask for one in chat.";
       if ((call.name == kSwitchVision || call.name == kAddVisionType) && !(extra_tools & kVisionToolOn))
         pending.error = "Vision models can only be changed when you ask about them in chat.";
+      if (call.name == kGetModel && !(extra_tools & kGetModelToolOn))
+        pending.error = "Models can only be downloaded when you ask for it in chat.";
       if (!pending.error.empty()) return action_done("Error: " + pending.error);
       if (call.name == kClick) return find_target(false);
+      if (call.name == kGetModel) return look_up_model();
       // These changes always need confirmation.
       confirm_id++;
       confirming = true;
@@ -1163,6 +1169,11 @@ struct App {
   int offer_extra_tools(std::string &text) {
     std::string ask = text;
     int flags = 0;
+    std::string id = mentioned_repo(ask);
+    if (!id.empty()) {
+      text += "\n\n[To download the model from " + id + " on Hugging Face and switch to it, call download_model with repo " + id + ".]";
+      return kGetModelToolOn;
+    }
     if (asks_vision(ask)) {
       flags |= kVisionToolOn;
       std::string o = "\n\n[Installed vision models:\n";
@@ -1465,6 +1476,71 @@ struct App {
     notice("Using the vision model " + base_name(vision.model) + ".");
   }
 
+  // ---------- Background jobs ----------
+
+  std::function<void()> job_done;
+  std::string job_status;
+
+  // Runs `work` off the UI thread, then `done` on it.
+  void run_job(const std::string &status, std::function<void()> work, std::function<void()> done) {
+    working = true;
+    worker_done = false;
+    worker_result.clear();
+    job_status = status;
+    job_done = std::move(done);
+    worker = std::thread([this, work = std::move(work)] {
+      work();
+      worker_done = true;
+    });
+  }
+
+  void ask_confirm() {
+    confirm_id++;
+    confirming = true;
+    panel_off = 0;
+    confirm_at = time_s;
+  }
+
+  // ---------- Downloading a model from chat ----------
+
+  std::vector<RepoFile> found_files;
+
+  Action plan_get_model() {
+    Action act;
+    act.tool = kGetModel;
+    // Only the repository the user named is used.
+    act.a = mentioned_repo(last_ask(chat_ctx));
+    if (act.a.empty()) act.error = "Name a Hugging Face repository as owner/name.";
+    else if (dl.active()) act.error = "A download is already running.";
+    act.summary = "Download a model from " + act.a;
+    return act;
+  }
+
+  void look_up_model() {
+    std::string id = pending.a;
+    found_files.clear();
+    run_job("looking up " + id + "...", [this, id] {
+      std::string err;
+      found_files = hf_list(id, err);
+      worker_result = err;
+    }, [this, id] {
+      if (!worker_result.empty()) return action_done("Error: " + worker_result);
+      Specs sp = read_specs(store.data_dir);
+      std::string why;
+      int i = best_gguf(found_files, sp, why);
+      if (i < 0) return action_done("Error: " + id + ": " + why);
+      const RepoFile &f = found_files[i];
+      std::string url = hf_file_url(id, f.path), name = url_model_name(url);
+      if (name.empty()) return action_done("Error: that file cannot be downloaded.");
+      pending.b = url;
+      pending.c = name;
+      bool have = file_exists(models_dir(store.data_dir) + "/" + name);
+      pending.summary = (have ? "Switch to " : "Download and switch to ") + name + "  (" + human_size((double)f.size) +
+                        ")\n\nFrom huggingface.co/" + id + "\n" + why;
+      ask_confirm();
+    });
+  }
+
   // ---------- Remote access ----------
 
   Remote remote;
@@ -1518,7 +1594,7 @@ struct App {
 
   bool remote_confirming() const {
     // A click's target is only visible on the desktop.
-    return confirming && chat_remote && !click_direct && pending.tool != kClick && !review_task && delete_target.empty() && !saving && !task_id;
+    return confirming && chat_remote && !click_direct && pending.tool != kClick && pending.tool != kGetModel && !review_task && delete_target.empty() && !saving && !task_id;
   }
 
   HttpReply remote_handle(const HttpRequest &q) {
@@ -1751,6 +1827,13 @@ struct App {
         finish_action("The user declined this action: " + brief(pending.summary), false);
       }
       return;
+    }
+    if (pending.tool == kGetModel) {
+      if (dl.active()) return action_done("Error: a download is already running.");
+      std::string url = pending.b, name = pending.c;
+      bool have = file_exists(models_dir(store.data_dir) + "/" + name);
+      action_done(have ? "Switching to " + name + "." : "Downloading " + name + ". DAN will switch to it when it finishes.");
+      return download_model(url);
     }
     if (pending.tool == kSwitchVision) {
       if (!is_gguf(pending.a) || !is_gguf(pending.b)) return action_done("Error: that vision model is no longer installed.");
@@ -2247,7 +2330,11 @@ struct App {
     if (working && worker_done) {
       worker.join();
       working = false;
-      if (looking) {
+      if (job_done) {
+        auto done = std::move(job_done);
+        job_done = nullptr;
+        done();
+      } else if (looking) {
         looking = false;
         target_found();
       } else if (task_id) {
@@ -2711,7 +2798,7 @@ struct App {
       case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
-    if (working) status = looking ? "looking at the screen...  (Esc to stop)" : "running action...";
+    if (working) status = job_done ? job_status : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
     if (active >= 0) {
       std::string p = action_progress(msgs[active].text);
       if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
@@ -2807,6 +2894,7 @@ struct App {
                    : !delete_target.empty() ? "Delete this model?"
                    : pending.tool == kSwitchModel ? "Switch to this model?"
                    : pending.tool == kClick ? "Click here?"
+                   : pending.tool == kGetModel ? "Download this model?"
                    : pending.tool == kSwitchVision ? "Switch to this vision model?"
                    : pending.tool == kAddVisionType ? "Add this vision model type?"
                    : pending.tool == kEditTask ? (panel_max ? "Change this task? (scroll to read all)" : "Change this task?")
@@ -2826,7 +2914,7 @@ struct App {
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
     cv.rect(yes_x, btn_y, btn_w, btn_h, kGreen);
-    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
+    cv.text(small, !delete_target.empty() ? "[Y] Delete" : pending.tool == kEditTask ? "[Y] Change" : pending.tool == kSwitchModel || pending.tool == kSwitchVision ? "[Y] Switch" : pending.tool == kClick ? "[Y] Click" : pending.tool == kAddVisionType ? "[Y] Add" : pending.tool == kGetModel ? "[Y] Get it" : "[Y] Run", yes_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, 0);
     cv.rect(no_x, btn_y, btn_w, btn_h, kNotice);
     cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0x031208);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
@@ -4070,6 +4158,11 @@ struct App {
       working = looking = false;
     }
     hide_marker();
+    if (working && job_done) {
+      worker.join();
+      working = false;
+      job_done = nullptr;
+    }
     if (working) {
       worker.join();
       std::string r = worker_result.empty() ? "Done." : worker_result;
