@@ -208,6 +208,13 @@ struct Parker {
   ~Parker() { f(); }
 };
 
+// Drops model-file pages the loaded weights no longer need. Runs before Parker.
+static void drop_file_pages(VisionEngine::Impl *impl) {
+  if (!impl || !impl->model) return;
+  release_mapped_pages(impl->model_path);
+  release_mapped_pages(impl->proj_path);
+}
+
 static bool stop_now(void *d) { return static_cast<VisionEngine *>(d)->cancel.load(); }
 
 bool VisionEngine::load(const std::string &model, const std::string &mmproj, int threads, std::string &error) {
@@ -370,7 +377,9 @@ bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj,
     error = "Could not read that audio file.";
     return false;
   }
-  return run(w.bitmap, prompt, think, limit, answer, error);
+  bool ok = run(w.bitmap, prompt, think, limit, answer, error);
+  drop_file_pages(impl_.get());
+  return ok;
 }
 
 bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int max_out, std::string &answer, std::string &error,
@@ -480,6 +489,7 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
 bool VisionEngine::listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads,
                           std::string &text, std::string &error) {
   Parker done_with{[this] { park(); }};
+  Parker drop{[this] { drop_file_pages(impl_.get()); }};
   text.clear();
   if (!load(model, mmproj, threads, error)) return false;
   Impl &v = *impl_;
@@ -508,6 +518,7 @@ bool VisionEngine::listen(const std::string &model, const std::string &mmproj, c
 bool VisionEngine::speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
                          const std::string &out, int threads, std::string &error) {
   Parker done_with{[this] { park(); }};
+  Parker drop{[this] { drop_file_pages(impl_.get()); }};
   if (!load(model, mmproj, threads, error)) return false;
   Impl &v = *impl_;
   auto info = mtmd_gen_audio_get_info(v.mctx);
