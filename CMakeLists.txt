@@ -62,6 +62,7 @@ if(MATRIXCHAT_GPU STREQUAL "vulkan")
   list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_PROJECT_ggml-vulkan-shaderc_INCLUDE)
   # Build the shader generator with the same compiler as the rest of DAN.
   set(VULKAN_SHADER_GEN_CMAKE_ARGS "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
+  include(cmake/vulkan-shader-cache.cmake)
 elseif(WIN32 AND MATRIXCHAT_GPU STREQUAL "cuda")
   message(FATAL_ERROR "GPU support on Windows uses vulkan.")
 elseif(MATRIXCHAT_GPU STREQUAL "cuda")

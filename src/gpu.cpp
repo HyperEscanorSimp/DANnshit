@@ -195,6 +195,12 @@ int gpu_bench_main(int argc, char **argv) {
   }).detach();
 #endif
   llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+  if (const char *dir = std::getenv("MATRIXCHAT_SHADER_CACHE"); !dir || !*dir) {
+    const char *home = std::getenv("HOME");
+    const char *xdg = std::getenv("XDG_DATA_HOME");
+    std::string root = xdg && *xdg ? xdg : std::string(home && *home ? home : ".") + "/.local/share";
+    use_shader_cache(root + "/matrixchat/shader-cache");
+  }
   llama_backend_init();
   std::string model = argv[2];
   int threads = std::atoi(argv[3]);
@@ -284,6 +290,10 @@ static std::string auto_cache;
 void set_gpu_auto(const std::string &cache) {
   std::lock_guard<std::mutex> l(auto_mu);
   auto_cache = cache;
+}
+
+void use_shader_cache(const std::string &dir) {
+  if (!dir.empty()) setenv("MATRIXCHAT_SHADER_CACHE", dir.c_str(), 1);
 }
 bool gpu_auto() {
   std::lock_guard<std::mutex> l(auto_mu);

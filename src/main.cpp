@@ -10114,6 +10114,7 @@ int main(int argc, char **argv) {
       std::snprintf(guard_path, sizeof guard_path, "%s", app.gpu_guard().c_str());
       for (int sig : {SIGTERM, SIGINT, SIGHUP}) signal(sig, on_quit_signal);
     }
+    use_shader_cache(app.store.data_dir + "/shader-cache");
     Llm llm(app.store.cfg);
     llm.keep_prompt(app.store.data_dir + "/prompt-cache");
     app.llm = &llm;

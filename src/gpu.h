@@ -36,6 +36,8 @@ void stop_gpu_bench();
 // In automatic mode, chooses the GPU for each chat model only when it is faster than the CPU.
 // `cache` is the file that keeps results; "" turns automatic mode off.
 void set_gpu_auto(const std::string &cache);
+// Folder for compiled Vulkan shaders, so the next GPU launch can reuse them.
+void use_shader_cache(const std::string &dir);
 // Picks the device for a chat model in automatic mode. Returns a message for the user, or "".
 std::string choose_gpu(const std::string &model, int threads);
 // Records that the GPU failed with `model`, so automatic mode stays on the CPU for it.
