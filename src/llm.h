@@ -116,6 +116,10 @@ class Llm {
   std::vector<PromptPart> prompt_parts_;
   std::vector<int32_t> prompt_toks_;
   std::vector<size_t> prompt_end_;  // token index just after each part
+  // Tokenized prompt of the chat opened before this one.
+  std::vector<PromptPart> left_parts_;
+  std::vector<int32_t> left_toks_;
+  std::vector<size_t> left_end_;
   std::vector<int32_t> head_toks_;
   size_t head_n_ = 0;
   std::string head_key_;

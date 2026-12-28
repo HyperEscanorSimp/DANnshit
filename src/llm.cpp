@@ -201,6 +201,9 @@ void Llm::unload() {
   prompt_parts_.clear();
   prompt_toks_.clear();
   prompt_end_.clear();
+  left_parts_.clear();
+  left_toks_.clear();
+  left_end_.clear();
   head_toks_.clear();
   head_n_ = 0;
   head_key_.clear();
@@ -674,6 +677,22 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     std::vector<const Message *> window(turns.begin() + start, turns.end());
     auto parts = chat_->render(system, window, tools, cfg_.think, chat_tools);
     std::vector<size_t> ends;
+    auto shared = [&](const std::vector<PromptPart> &saved) {
+      size_t n = 0;
+      while (n < parts.size() && n < saved.size() && parts[n].input == saved[n].input && parts[n].text == saved[n].text) n++;
+      return n;
+    };
+    // Reopening the previous chat can reuse its tokens when its messages have not changed.
+    if (shared(left_parts_) > shared(prompt_parts_)) {
+      prompt_parts_.swap(left_parts_);
+      prompt_toks_.swap(left_toks_);
+      prompt_end_.swap(left_end_);
+    } else if (prompt_parts_.size() > shared(prompt_parts_) + 2) {
+      // A different chat replaced this prompt. Keep the old tokens for when that chat is opened again.
+      left_parts_ = prompt_parts_;
+      left_toks_ = prompt_toks_;
+      left_end_ = prompt_end_;
+    }
     prompt = tokenize_prompt_reuse(vocab, parts, prompt_parts_, prompt_toks_, prompt_end_, ends);
     prompt_parts_ = parts;
     prompt_toks_ = prompt;
