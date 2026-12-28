@@ -188,6 +188,12 @@ void Llm::unload() {
   kept_.clear();
   keep_read_ = false;
   fresh_ = true;
+  prompt_parts_.clear();
+  prompt_toks_.clear();
+  prompt_end_.clear();
+  head_toks_.clear();
+  head_n_ = 0;
+  head_key_.clear();
   prompt_rate_ = gen_rate_ = typical_ = 0;
 }
 
@@ -414,8 +420,10 @@ static void tokenize(const llama_vocab *v, const std::string &s, bool special, s
   out.insert(out.end(), t.begin(), t.begin() + std::max(0, n));
 }
 
-static std::vector<llama_token> tokenize_prompt(const llama_vocab *v, const std::vector<PromptPart> &parts) {
+static std::vector<llama_token> tokenize_prompt(const llama_vocab *v, const std::vector<PromptPart> &parts,
+                                                std::vector<size_t> *end = nullptr) {
   std::vector<llama_token> out;
+  if (end) end->clear();
   llama_token bos = llama_vocab_bos(v);
   if (llama_vocab_get_add_bos(v) && bos != LLAMA_TOKEN_NULL) out.push_back(bos);
   // Conversation text is tokenized as plain text so it cannot inject control tokens.
@@ -426,6 +434,26 @@ static std::vector<llama_token> tokenize_prompt(const llama_vocab *v, const std:
       if (!b.empty() && s.compare(0, b.size(), b) == 0) s.erase(0, b.size());
     }
     tokenize(v, s, !parts[i].input, out);
+    if (end) end->push_back(out.size());
+  }
+  return out;
+}
+
+// Each prompt part is tokenized on its own, so an unchanged start can keep its tokens.
+static std::vector<llama_token> tokenize_prompt_reuse(const llama_vocab *v, const std::vector<PromptPart> &parts,
+                                                      const std::vector<PromptPart> &prev,
+                                                      const std::vector<int32_t> &prev_toks,
+                                                      const std::vector<size_t> &prev_end, std::vector<size_t> &end) {
+  size_t same = 0;
+  while (same < parts.size() && same < prev.size() && same < prev_end.size() && parts[same].input == prev[same].input &&
+         parts[same].text == prev[same].text)
+    same++;
+  if (!same || prev_end[same - 1] > prev_toks.size()) return tokenize_prompt(v, parts, &end);
+  std::vector<llama_token> out(prev_toks.begin(), prev_toks.begin() + (long)prev_end[same - 1]);
+  end.assign(prev_end.begin(), prev_end.begin() + (long)same);
+  for (size_t i = same; i < parts.size(); i++) {
+    tokenize(v, parts[i].text, !parts[i].input, out);
+    end.push_back(out.size());
   }
   return out;
 }
@@ -635,15 +663,16 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     while (start < request && turns[start]->role != Role::User) start++;
     std::vector<const Message *> window(turns.begin() + start, turns.end());
     auto parts = chat_->render(system, window, tools, cfg_.think, chat_tools);
-    prompt = tokenize_prompt(vocab, parts);
+    std::vector<size_t> ends;
+    prompt = tokenize_prompt_reuse(vocab, parts, prompt_parts_, prompt_toks_, prompt_end_, ends);
+    prompt_parts_ = parts;
+    prompt_toks_ = prompt;
+    prompt_end_.swap(ends);
     mark = 0;
     if (hybrid_) {
       size_t last = parts.size();
       while (last > 0 && !parts[last - 1].input) last--;
-      if (last > 1) {
-        std::vector<PromptPart> head(parts.begin(), parts.begin() + last - 1);
-        mark = tokenize_prompt(vocab, head).size();
-      }
+      if (last > 1 && last - 1 <= prompt_end_.size()) mark = prompt_end_[last - 2];
     }
     tail_text.clear();
     for (auto &p : parts) tail_text += p.text;
@@ -690,11 +719,20 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
         window.back() = turns.back();
       }
       if (hybrid_ && !window.empty()) {
-        // Locate the end of the shared system prompt by rendering a different first turn.
-        Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
-        auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, cfg_.think, chat_tools));
-        while (head_n < other.size() && head_n < prompt.size() && other[head_n] == prompt[head_n]) head_n++;
-        if (head_n) head_n--;
+        std::string key = system + (tools ? "|t" : "|n") + (cfg_.think ? "|k" : "|p") + "|" + std::to_string(chat_tools);
+        if (head_n_ && head_key_ == key && head_toks_.size() == head_n_ && prompt.size() >= head_n_ &&
+            std::equal(head_toks_.begin(), head_toks_.end(), prompt.begin())) {
+          head_n = head_n_;
+        } else {
+          // Locate the end of the shared system prompt by rendering a different first turn.
+          Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
+          auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, cfg_.think, chat_tools));
+          while (head_n < other.size() && head_n < prompt.size() && other[head_n] == prompt[head_n]) head_n++;
+          if (head_n) head_n--;
+          head_n_ = head_n;
+          head_key_ = key;
+          head_toks_.assign(prompt.begin(), prompt.begin() + (long)head_n);
+        }
       }
       break;
     }

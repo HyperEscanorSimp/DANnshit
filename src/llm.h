@@ -106,4 +106,11 @@ class Llm {
   void write_kept();
   size_t window_ = 0;  // first history turn kept in the prompt
   std::string window_text_;
+  // Last rendered prompt, so the next turn can retokenize only the changed tail.
+  std::vector<PromptPart> prompt_parts_;
+  std::vector<int32_t> prompt_toks_;
+  std::vector<size_t> prompt_end_;  // token index just after each part
+  std::vector<int32_t> head_toks_;
+  size_t head_n_ = 0;
+  std::string head_key_;
 };
