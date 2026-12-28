@@ -1,0 +1,312 @@
+package app.dan.mobile;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.os.Build;
+import android.os.Bundle;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class MainActivity extends Activity {
+  private static final String ALIAS = "dan-session";
+  private WebView web;
+  private SharedPreferences prefs;
+  private File model;
+  private final Net net = new Net();
+  private final ExecutorService io = Executors.newFixedThreadPool(3);
+  // One queue for the whole process, since the engine holds a single model.
+  private static final ExecutorService engine = Executors.newSingleThreadExecutor();
+  private final ExecutorService downloads = Executors.newSingleThreadExecutor();
+  private boolean engineUsed;
+
+  @Override
+  protected void onCreate(Bundle saved) {
+    super.onCreate(saved);
+    prefs = getSharedPreferences("dan", MODE_PRIVATE);
+    model = new File(getNoBackupFilesDir(), "model.gguf");
+    new File(model.getPath() + ".part").delete();
+
+    web = new WebView(this);
+    web.setBackgroundColor(Color.BLACK);
+    WebSettings s = web.getSettings();
+    s.setJavaScriptEnabled(true);
+    s.setAllowFileAccess(false);
+    s.setAllowContentAccess(false);
+    s.setBlockNetworkLoads(true);
+    s.setGeolocationEnabled(false);
+    web.setWebViewClient(new WebViewClient() {
+      @Override
+      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+        return true;
+      }
+    });
+    web.addJavascriptInterface(new Bridge(), "DANNative");
+
+    FrameLayout root = new FrameLayout(this);
+    root.setBackgroundColor(Color.BLACK);
+    root.addView(web);
+    root.setOnApplyWindowInsetsListener((v, in) -> {
+      if (Build.VERSION.SDK_INT >= 30) {
+        android.graphics.Insets i = in.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime()
+            | WindowInsets.Type.displayCutout());
+        v.setPadding(i.left, i.top, i.right, i.bottom);
+      } else {
+        v.setPadding(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
+            in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
+      }
+      return in;
+    });
+    setContentView(root);
+    web.loadDataWithBaseURL("https://dan.invalid/", page(), "text/html", "utf-8", null);
+  }
+
+  private String page() {
+    try (InputStream in = getAssets().open("index.html")) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buf = new byte[8192];
+      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  @Override
+  protected void onStart() {
+    super.onStart();
+    event("shown", null);
+  }
+
+  @Override
+  protected void onStop() {
+    event("hidden", null);
+    super.onStop();
+  }
+
+  @Override
+  protected void onDestroy() {
+    net.cancelDownload();
+    if (engineUsed) {
+      Engine.stop();
+      engine.execute(Engine::unload);
+    }
+    io.shutdownNow();
+    downloads.shutdown();
+    web.destroy();
+    super.onDestroy();
+  }
+
+  private void js(String fn, JSONObject o) {
+    String code = "window." + fn + "&&" + fn + "(" + o + ")";
+    runOnUiThread(() -> {
+      if (!isDestroyed()) web.evaluateJavascript(code, null);
+    });
+  }
+
+  private void event(String type, JSONObject o) {
+    try {
+      if (o == null) o = new JSONObject();
+      js("danEvent", o.put("type", type));
+    } catch (Exception ignored) {
+    }
+  }
+
+  private void reply(int id, JSONObject data, String error) {
+    try {
+      JSONObject r = new JSONObject().put("id", id);
+      if (error != null) r.put("error", error);
+      else r.put("data", data == null ? new JSONObject() : data);
+      js("danReply", r);
+    } catch (Exception ignored) {
+    }
+  }
+
+  private interface Job {
+    JSONObject run() throws Exception;
+  }
+
+  private void run(ExecutorService on, int id, Job job) {
+    on.execute(() -> {
+      try {
+        reply(id, job.run(), null);
+      } catch (Throwable e) {
+        String m = e.getMessage();
+        reply(id, null, m == null || m.isEmpty() ? "Something went wrong." : m);
+      }
+    });
+  }
+
+  private void keepAwake(boolean on) {
+    runOnUiThread(() -> {
+      if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    });
+  }
+
+  private static void check(String error) throws Exception {
+    if (!error.isEmpty()) throw new Exception(error);
+  }
+
+  private static byte[] utf8(String s) {
+    return s.getBytes(StandardCharsets.UTF_8);
+  }
+
+  private final class Bridge {
+    @JavascriptInterface
+    public void post(String message) {
+      int id = 0;
+      try {
+        JSONObject m = new JSONObject(message);
+        id = m.getInt("id");
+        switch (m.getString("op")) {
+          case "init":
+            reply(id, new JSONObject().put("state", prefs.getString("state", ""))
+                .put("token", readToken()).put("model", model.isFile()), null);
+            break;
+          case "save":
+            prefs.edit().putString("state", m.getString("state")).apply();
+            reply(id, null, null);
+            break;
+          case "token":
+            writeToken(m.getString("token"));
+            reply(id, null, null);
+            break;
+          case "http":
+            run(io, id, () -> {
+              Net.Reply r = Net.request(m.getString("base"), m.getString("path"), m.optString("token"),
+                  m.optString("body"));
+              return new JSONObject().put("status", r.status).put("body", r.body);
+            });
+            break;
+          case "download":
+            net.beginDownload();
+            keepAwake(true);
+            run(downloads, id, () -> {
+              try {
+                net.download(m.getString("url"), model, (done, total) -> {
+                  try {
+                    event("progress", new JSONObject().put("done", done).put("total", total));
+                  } catch (Exception ignored) {
+                  }
+                });
+                return null;
+              } finally {
+                keepAwake(false);
+              }
+            });
+            break;
+          case "cancelDownload":
+            net.cancelDownload();
+            reply(id, null, null);
+            break;
+          case "load":
+            Engine.init();
+            engineUsed = true;
+            run(engine, id, () -> {
+              check(Engine.load(utf8(model.getPath())));
+              return null;
+            });
+            break;
+          case "chat":
+            Engine.resetStop();
+            run(engine, id, () -> {
+              JSONArray t = m.getJSONArray("turns");
+              byte[][] turns = new byte[t.length()][];
+              for (int i = 0; i < turns.length; i++) turns[i] = utf8(t.getString(i));
+              check(Engine.chat(turns, new Engine.Sink() {
+                @Override
+                public void piece(byte[] piece) {
+                  try {
+                    event("piece", new JSONObject().put("text", new String(piece, StandardCharsets.UTF_8)));
+                  } catch (Exception ignored) {
+                  }
+                }
+              }));
+              return null;
+            });
+            break;
+          case "stop":
+            if (engineUsed) Engine.stop();
+            reply(id, null, null);
+            break;
+          case "removeModel":
+            run(engine, id, () -> {
+              if (engineUsed) Engine.unload();
+              model.delete();
+              return null;
+            });
+            break;
+          default:
+            reply(id, null, "Unknown request.");
+        }
+      } catch (Throwable e) {
+        reply(id, null, e instanceof UnsatisfiedLinkError ? "The chat engine could not start." : "Something went wrong.");
+      }
+    }
+  }
+
+  // The session token is encrypted with a key that stays in the Android Keystore.
+  private SecretKey key() throws Exception {
+    KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+    ks.load(null);
+    if (ks.containsAlias(ALIAS)) return (SecretKey) ks.getKey(ALIAS, null);
+    KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+    g.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+    return g.generateKey();
+  }
+
+  private void writeToken(String token) {
+    if (token.isEmpty()) {
+      prefs.edit().remove("token").apply();
+      return;
+    }
+    try {
+      Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+      c.init(Cipher.ENCRYPT_MODE, key());
+      String v = Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":"
+          + Base64.encodeToString(c.doFinal(utf8(token)), Base64.NO_WRAP);
+      prefs.edit().putString("token", v).apply();
+    } catch (Exception e) {
+      prefs.edit().remove("token").apply();
+    }
+  }
+
+  private String readToken() {
+    String v = prefs.getString("token", "");
+    if (v.isEmpty()) return "";
+    try {
+      String[] p = v.split(":");
+      Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+      c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(p[0], Base64.NO_WRAP)));
+      return new String(c.doFinal(Base64.decode(p[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
+    } catch (Exception e) {
+      return "";
+    }
+  }
+}

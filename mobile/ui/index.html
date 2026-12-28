@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DAN</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{margin:0;background:#000;color:#33ff66;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid #0f3d1c}
+h1{font-size:16px;margin:0 auto 0 4px;font-weight:normal;color:#b6ff7a}
+button{background:#000;color:#33ff66;border:1px solid #33ff66;border-radius:10px;padding:8px 12px;font:inherit;font-size:14px;cursor:pointer}
+button.on,button.y{background:#33ff66;color:#000}
+button:disabled{opacity:.4}
+input{width:100%;min-width:0;background:#000;color:#33ff66;border:1px solid #33ff66;border-radius:12px;padding:10px 12px;font:inherit;outline:none}
+input::placeholder{color:#1f7a3c}
+#menu{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px;border-bottom:1px solid #0f3d1c}
+#log{flex:1;overflow-y:auto;padding:14px;-webkit-overflow-scrolling:touch}
+.m{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;-webkit-user-select:text;user-select:text}
+.u{color:#b8ffc9}.u:before{content:"> "}
+.t{color:#4fd6a0}.t:before{content:"$ "}
+.n{color:#d8e86a}.n:before{content:"# "}
+#status{padding:4px 14px;color:#1f9a45;font-size:13px;min-height:26px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#send{display:flex;gap:8px;padding:0 10px 10px}
+#send input{flex:1}
+#confirm{margin:6px 10px;padding:12px;border:1px solid #33ff66;background:#031208}
+#confirm pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 10px;font:inherit;max-height:35vh;overflow:auto}
+#confirm button{margin-right:8px}
+.panel{margin:auto;width:min(420px,100%);padding:16px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
+.panel p{margin:0;color:#b8ffc9;font-size:14px}
+.err{color:#d8e86a!important}
+progress{width:100%;accent-color:#33ff66}
+[hidden]{display:none!important}
+</style></head><body>
+<header><h1>DAN</h1><button id="mRemote">Desktop</button><button id="mPhone">Phone</button><button id="more" aria-label="More">...</button></header>
+<div id="menu" hidden></div>
+
+<form id="login" class="panel" hidden>
+<p>Connect to DAN on your computer. Turn on Tailscale on both devices, then type /remote tailscale in the desktop app.</p>
+<input id="addr" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="100.x.y.z:8765" aria-label="DAN address">
+<input id="key" type="password" autocomplete="off" placeholder="Access key" aria-label="Access key">
+<button class="y" id="go">Connect</button>
+<p class="err" id="lerr"></p>
+</form>
+
+<div id="setup" class="panel" hidden>
+<p>Chat on this phone without your computer. This needs a one-time model download.</p>
+<button class="y" id="dl">Download model (230 MB)</button>
+<input id="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Or paste an https:// link to a .gguf" aria-label="Model link">
+<progress id="bar" max="1" value="0" hidden></progress>
+<button id="cancel" hidden>Cancel download</button>
+<p class="err" id="serr"></p>
+</div>
+
+<div id="log" hidden></div>
+<div id="confirm" hidden><div class="n">Allow this action?</div><pre id="ctext"></pre>
+<button class="y" id="yes">Allow</button><button id="no">Cancel</button></div>
+<div id="status" hidden></div>
+<form id="send" hidden><input id="msg" maxlength="8000" autocomplete="off" enterkeyhint="send" placeholder="Ask anything..." aria-label="Message">
+<button class="y" id="sbtn">Send</button></form>
+
+<script>
+const $=i=>document.getElementById(i);
+const MODEL='https://huggingface.co/LiquidAI/LFM2-350M-GGUF/resolve/main/LFM2-350M-Q4_K_M.gguf';
+
+// Native bridge: the app shell answers each call with danReply.
+let seq=0;const calls={};
+function call(op,args){return new Promise((ok,no)=>{const id=++seq;calls[id]={ok,no};const m=JSON.stringify(Object.assign({id,op},args||{}));
+if(window.DANNative)DANNative.post(m);else webkit.messageHandlers.dan.postMessage(m)})}
+window.danReply=r=>{const c=calls[r.id];delete calls[r.id];if(c)r.error?c.no(r.error):c.ok(r.data||{})};
+window.danEvent=e=>{
+if(e.type=='progress'){const f=e.total>0?e.done/e.total:0;$('bar').value=f;$('serr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
+if(e.type=='piece'&&busy){raw+=e.text;hist[hist.length-1]=clean(raw);render()}
+if(e.type=='hidden'){hidden=true;clearTimeout(timer)}
+if(e.type=='shown'){hidden=false;tick()}};
+
+let S={mode:'remote',addr:'',hist:[]},tok='',hist=[],raw='',busy=false,halted=false,loaded=false,hasModel=false,dl=false;
+let remote=[],rstatus='',cid=0,timer=0,note='',last='',hidden=false,gen=0;
+const save=()=>call('save',{state:JSON.stringify(Object.assign(S,{hist}))}).catch(()=>{});
+
+function clean(t){t=t.replace(/<think>[\s\S]*?(<\/think>|$)/g,'');const i=t.indexOf('</think>');if(i>=0)t=t.slice(i+8);return t.trim()}
+
+// Turns what the user typed into http://host:port. The shell checks it again.
+function address(s){s=s.trim().replace(/\/+$/,'');if(!s)return '';if(!/^https?:\/\//i.test(s))s='http://'+s;
+let u;try{u=new URL(s)}catch(e){return ''}if(u.username||u.password||(u.pathname!='/'&&u.pathname!='')||u.search||u.hash)return '';
+const port=u.port||(u.protocol=='https:'?'443':'8765');return u.protocol+'//'+u.hostname+':'+port}
+
+async function api(path,body){const r=await call('http',{base:S.addr,path,token:tok,body:body?JSON.stringify(body):''});
+let j;try{j=JSON.parse(r.body)}catch(e){j={error:'No response from DAN.'}}
+if(r.status==401&&path!='/api/login'){drop();throw 0}if(r.status!=200)throw j.error||'Request failed.';return j}
+
+function drop(msg){tok='';gen++;clearTimeout(timer);remote=[];cid=0;call('token',{token:''}).catch(()=>{});$('lerr').textContent=msg||'Sign in again.';view()}
+
+async function tick(){clearTimeout(timer);if(!tok||S.mode!='remote'||hidden)return;const g=++gen;
+try{const s=await api('/api/state');if(g!=gen)return;remote=s.messages||[];rstatus=s.status||'';cid=s.confirm?s.confirm.id:0;
+if(cid)$('ctext').textContent=s.confirm.text;render();timer=setTimeout(tick,s.busy?500:2000)}
+catch(e){if(e&&g==gen){rstatus='Disconnected. Retrying...';render();timer=setTimeout(tick,3000)}}}
+
+function flash(t){note=t;render();setTimeout(()=>{if(note==t){note='';render()}},4000)}
+
+function view(){const R=S.mode=='remote',chat=R?!!tok:hasModel;
+$('mRemote').className=R?'on':'';$('mPhone').className=R?'':'on';
+$('login').hidden=!(R&&!tok);$('setup').hidden=!(!R&&!hasModel);$('menu').hidden=true;
+for(const i of['log','status','send'])$(i).hidden=!chat;$('confirm').hidden=true;last='';$('log').textContent='';
+if(chat)render()}
+
+function render(){const R=S.mode=='remote';if(R?!tok:!hasModel)return;
+const list=R?remote:hist.map((t,i)=>({r:i%2?'a':'u',t})).filter(m=>m.t);
+const k=JSON.stringify(list);
+if(k!=last){const L=$('log'),end=!last||L.scrollHeight-L.scrollTop-L.clientHeight<80;last=k;L.textContent='';
+for(const m of list){const d=document.createElement('div');d.className='m '+m.r;d.textContent=m.t;L.appendChild(d)}if(end)L.scrollTop=L.scrollHeight}
+$('confirm').hidden=!(R&&cid);
+$('status').textContent=note||(R?rstatus:busy?(loaded?'thinking...':'loading model...'):'on this phone');
+$('sbtn').textContent=!R&&busy?'Stop':'Send'}
+
+function mode(m){S.mode=m;note='';save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
+$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=()=>mode('phone');
+
+$('more').onclick=()=>{const M=$('menu');if(!M.hidden){M.hidden=true;return}M.textContent='';
+const add=(t,f,sure)=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>{if(sure){sure=false;b.textContent='Tap again to remove';return}M.hidden=true;f()};M.appendChild(b)};
+if(S.mode=='remote'){if(tok)add('Sign out',async()=>{try{await api('/api/logout',{})}catch(e){}drop('Signed out.')})}
+else if(hasModel){add('New chat',()=>{if(busy)return flash('Stop the reply first.');hist=[];save();render()});
+add('Remove model',async()=>{if(busy)return flash('Stop the reply first.');await call('removeModel');hasModel=loaded=false;view()},true)}
+if(!M.children.length)add('Close',()=>{});M.hidden=false};
+
+$('login').onsubmit=async e=>{e.preventDefault();$('lerr').textContent='';const a=address($('addr').value),k=$('key').value;
+if(!a)return $('lerr').textContent='Enter the address DAN shows, like 100.64.0.1:8765.';if(!k)return $('lerr').textContent='Enter your access key.';
+S.addr=a;$('go').disabled=true;
+try{const j=await api('/api/login',{key:k});tok=j.session;$('key').value='';await save();await call('token',{token:tok});view();tick()}
+catch(x){$('lerr').textContent=x||'Could not sign in.'}finally{$('go').disabled=false}};
+
+$('send').onsubmit=async e=>{e.preventDefault();
+if(S.mode=='phone'&&busy){halted=true;return call('stop')}
+const t=$('msg').value.trim();if(!t)return;
+if(S.mode=='remote'){try{const j=await api('/api/send',{text:t});$('msg').value='';if(j.queued)flash('Queued.');tick()}catch(x){if(x)flash(x)}return}
+$('msg').value='';busy=true;halted=false;raw='';hist.push(t,'');render();
+try{if(!loaded){await call('load');loaded=true;render()}if(!halted)await call('chat',{turns:hist.slice(0,-1)})}
+catch(x){flash(x)}
+busy=false;if(!hist[hist.length-1])hist[hist.length-1]='(no reply)';if(hist.length>40)hist=hist.slice(-40);save();render()};
+
+async function decide(yes){try{await api('/api/confirm',{id:cid,yes})}catch(x){if(x)flash(x)}tick()}
+$('yes').onclick=()=>decide(true);$('no').onclick=()=>decide(false);
+
+function downloading(on){dl=on;$('dl').hidden=on;$('url').hidden=on;$('bar').hidden=!on;$('cancel').hidden=!on}
+$('dl').onclick=async()=>{const u=$('url').value.trim()||MODEL;$('serr').textContent='';
+if(!/^https:\/\/[^/?#]+\/[^?#]*\.gguf([?#].*)?$/i.test(u))return $('serr').textContent='Use an https:// link to a .gguf file.';
+$('bar').value=0;downloading(true);$('serr').textContent='Starting download...';
+try{await call('download',{url:u});hasModel=true;loaded=false;$('url').value='';$('serr').textContent='';downloading(false);view()}
+catch(x){downloading(false);$('serr').textContent=x}};
+$('cancel').onclick=()=>call('cancelDownload');
+
+(async()=>{const i=await call('init');try{Object.assign(S,JSON.parse(i.state||'{}'))}catch(e){}
+hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
+</script></body></html>
