@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <ctime>
 #include <functional>
 #include <string>
@@ -19,6 +20,8 @@ std::string random_hex(size_t bytes);
 // Salted PBKDF2-SHA256 hash of a key.
 std::string hash_key(const std::string &key, int rounds = 100000);
 bool check_key(const std::string &key, const std::string &stored);
+// Hex SHA-256 of a file, or "" if it cannot be read or `stop` is set.
+std::string file_sha256(const std::string &path, const std::atomic<bool> *stop = nullptr);
 std::string hmac_sha256(const std::string &key, const std::string &msg);
 std::string derive_key(const std::string &code, const std::string &salt, int rounds);
 std::string secure_bytes(size_t n);

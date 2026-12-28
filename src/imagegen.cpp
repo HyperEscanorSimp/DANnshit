@@ -58,15 +58,15 @@ static void add_vc_runtime(const std::string &data_dir, const std::string &dir) 
   std::string from = data_dir + "/audio/engine", tmp = dir + "/runtime", zip = dir + "/runtime.zip", out;
   bool fetched = false;
   if (!file_exists(from + "/vcomp140.dll")) {
-    std::string curl = find_program("curl"), sum = find_program("sha256sum"), tar = find_program("tar");
-    if (curl.empty() || sum.empty() || tar.empty()) return;
+    std::string sum = find_program("sha256sum"), tar = find_program("tar");
+    if (sum.empty() || tar.empty()) return;
     fetched = true;
     from = tmp + "/libs";
     fs::create_directories(tmp, ec);
-    bool ok = capture({curl, "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "300", "-o", zip, "--",
-                       "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-lib-windows-x64-cpu-portable.zip"},
-                      out) == 0;
-    out.clear();
+    Download d;
+    d.start("https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-lib-windows-x64-cpu-portable.zip", zip);
+    std::string err;
+    bool ok = !d.finish(err).empty();
     ok = ok && capture({sum, zip}, out) == 0 && out.compare(0, 64, "c840d7ec02983597be12f9362af2d3552f7353795788d3b5504f2059496e7fe8") == 0;
     ok = ok && capture({tar, "-xf", zip, "-C", tmp}, out) == 0;
     fs::remove(zip, ec);

@@ -50,6 +50,10 @@ int capture_live(const std::vector<std::string> &args, std::string &out, std::at
 bool has_file_picker();
 std::string pick_model_file();
 
+// Fetches a small https resource, retrying briefly after network trouble. Returns curl's exit code.
+int fetch_url(const std::string &url, int seconds, std::string &out);
+
+// Downloads a file to `dest`.part, resumes it after interruptions, and checks it before saving it as `dest`.
 class Download {
  public:
   ~Download();
@@ -63,9 +67,12 @@ class Download {
 
  private:
   void run(std::string url);
+  int exec(const std::vector<std::string> &args, std::string &out);
+  bool wait(int seconds);
+  std::string sha256(const std::string &path);
   std::thread thread_;
-  std::atomic<bool> active_{false}, done_{false}, cancelled_{false};
-  std::atomic<int> pid_{0};
+  std::atomic<bool> active_{false}, done_{false}, cancelled_{false}, checking_{false};
+  std::atomic<int> pid_{0}, retry_{0};
   std::atomic<int64_t> total_{0};
   std::string dest_, error_;
 };

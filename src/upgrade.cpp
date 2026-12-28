@@ -257,9 +257,8 @@ string gguf_name(const string &model) {
 static string str(const json &j, const char *k) { return j.is_object() && j.contains(k) && j.at(k).is_string() ? j.at(k).get<string>() : ""; }
 
 static json fetch(const string &url) {
-  string curl = find_program("curl"), out;
-  if (curl.empty()) return json();
-  if (capture({curl, "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "--", url}, out)) return json();
+  string out;
+  if (fetch_url(url, 15, out)) return json();
   return json::parse_no_throw(out);
 }
 

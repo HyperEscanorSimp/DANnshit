@@ -191,6 +191,24 @@ HttpReply err(int s, const string &m) { return {s, "application/json", "{\"error
 }  // namespace
 
 string random_hex(size_t bytes) { return hex(random_bytes(bytes)); }
+string file_sha256(const string &path, const std::atomic<bool> *stop) {
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) return "";
+  Sha256 s;
+  std::vector<char> buf(1 << 20);
+  size_t n;
+  bool ok = true;
+  while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+    if (stop && *stop) {
+      ok = false;
+      break;
+    }
+    s.add(buf.data(), n);
+  }
+  ok = ok && !std::ferror(f);
+  std::fclose(f);
+  return ok ? hex(s.finish()) : "";
+}
 string hmac_sha256(const string &key, const string &msg) { return Hmac(key).mac(msg); }
 string derive_key(const string &code, const string &salt, int rounds) { return pbkdf2(code, salt, rounds); }
 string secure_bytes(size_t n) { return random_bytes(n); }

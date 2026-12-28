@@ -1,9 +1,12 @@
 #include "models.h"
+#include "gguf.h"
 #include "json.h"
+#include "remote.h"
 #include "store.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +17,7 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -118,7 +122,7 @@ std::string find_exe(const char *name) {
 
 // Runs a program and captures its output.
 int run(const std::vector<std::string> &args, std::string &out, std::atomic<int> *pid_out = nullptr,
-        const std::function<void(const std::string &)> *seen = nullptr) {
+        const std::function<void(const std::string &)> *seen = nullptr, const std::atomic<bool> *stop = nullptr) {
   int fd[2];
   if (pipe2(fd, O_CLOEXEC) != 0) return -1;
   std::vector<char *> argv;
@@ -145,6 +149,7 @@ int run(const std::vector<std::string> &args, std::string &out, std::atomic<int>
     _exit(127);
   }
   if (pid_out) *pid_out = pid;
+  if (stop && *stop) kill(pid, SIGTERM);
   close(fd[1]);
   char buf[1024];
   ssize_t n;
@@ -185,6 +190,151 @@ std::string hf_repo_id(const std::string &in) {
   return owner + "/" + name;
 }
 
+namespace {
+
+// Whether a failed curl run may work if tried again.
+bool transient(int rc, int http) {
+  if (rc == 22) return http == 408 || http == 425 || http == 429 || http >= 500;
+  switch (rc) {
+    case 5: case 6: case 7: case 16: case 18: case 28: case 35: case 52: case 55: case 56: case 92: case 95: return true;
+  }
+  return false;
+}
+
+const char *const kStatus = "\nDANHTTP%{http_code}";
+
+// Removes the HTTP status that kStatus appends to curl's output and returns it.
+int take_status(std::string &out) {
+  size_t k = out.rfind("\nDANHTTP");
+  if (k == std::string::npos) return 0;
+  int http = std::atoi(out.c_str() + k + 8);
+  out.erase(k);
+  return http;
+}
+
+int64_t bytes_in(const std::string &p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 ? (int64_t)st.st_size : -1;
+}
+
+std::string read_small(const std::string &p) {
+  FILE *f = std::fopen(p.c_str(), "rb");
+  if (!f) return "";
+  char buf[8192];
+  size_t n = std::fread(buf, 1, sizeof buf, f);
+  std::fclose(f);
+  return std::string(buf, n);
+}
+
+bool is_hex(const std::string &s, size_t len) {
+  return s.size() == len && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+struct RemoteFile {
+  int64_t size = 0;
+  std::string sha, tag, commit;
+};
+
+// Reads the size and identity of a file from the headers of a HEAD request and its redirects.
+RemoteFile parse_headers(const std::string &headers, bool hf) {
+  RemoteFile r;
+  int64_t linked = 0;
+  size_t at = 0;
+  while (at < headers.size()) {
+    size_t e = headers.find('\n', at);
+    if (e == std::string::npos) e = headers.size();
+    std::string line = trim(headers.substr(at, e - at));
+    at = e + 1;
+    if (line.compare(0, 5, "HTTP/") == 0) {
+      r.size = 0, r.tag.clear();
+      continue;
+    }
+    size_t c = line.find(':');
+    if (c == std::string::npos) continue;
+    std::string k = lower(line.substr(0, c)), v = trim(line.substr(c + 1));
+    if (k == "content-length") r.size = std::atoll(v.c_str());
+    else if (k == "etag") r.tag = v;
+    else if (k == "last-modified" && r.tag.empty()) r.tag = v;
+    else if (hf && k == "x-linked-size") linked = std::atoll(v.c_str());
+    else if (hf && k == "x-repo-commit") r.commit = lower(v);
+    else if (hf && k == "x-linked-etag") {
+      v = lower(v);
+      if (v.size() > 1 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+      if (is_hex(v, 64)) r.sha = v;
+    }
+  }
+  if (linked > 0) r.size = linked;
+  if (r.size < 0) r.size = 0;
+  if (!r.sha.empty()) r.tag = r.sha;
+  if (!is_hex(r.commit, 40)) r.commit.clear();
+  return r;
+}
+
+bool from_hf(const std::string &url) {
+  std::string l = lower(url.substr(0, 32));
+  return l.rfind("https://huggingface.co/", 0) == 0 || l.rfind("https://hf.co/", 0) == 0 ||
+         l.rfind("https://www.huggingface.co/", 0) == 0;
+}
+
+// Asks for the same revision of a Hugging Face file on every attempt.
+std::string pin_commit(const std::string &url, const std::string &commit) {
+  size_t k = url.find("/resolve/");
+  if (commit.empty() || k == std::string::npos) return url;
+  size_t e = url.find('/', k + 9);
+  if (e == std::string::npos) return url;
+  return url.substr(0, k + 9) + commit + url.substr(e);
+}
+
+// Why a downloaded file is unusable, or "".
+std::string bad_format(const std::string &p, const std::string &ext, int64_t size) {
+  std::string head = read_small(p);
+  auto byte = [&](size_t i) { return i < head.size() ? (unsigned char)head[i] : 0; };
+  if (ext == ".zip" || ext == ".tgz") {
+    bool zip = head.compare(0, 4, std::string("PK\3\4", 4)) == 0, gz = byte(0) == 0x1f && byte(1) == 0x8b;
+    return zip || gz ? "" : "The downloaded file is not a valid archive.";
+  }
+  if (ext == ".safetensors") {
+    uint64_t n = 0;
+    for (int i = 0; i < 8; i++) n |= (uint64_t)byte(i) << (8 * i);
+    return n > 1 && n < (uint64_t)size && byte(8) == '{' ? "" : "The downloaded file is not a valid safetensors file.";
+  }
+  if (head.compare(0, 4, "GGUF") != 0) return "The downloaded file is not a GGUF model.";
+  return "";
+}
+
+// Whether a GGUF file ends before its tensors do.
+bool gguf_cut_short(const std::string &p, int64_t size) {
+  gguf_init_params ip{true, nullptr};
+  gguf_context *g = gguf_init_from_file(p.c_str(), ip);
+  if (!g) return false;
+  uint64_t end = 0;
+  for (int64_t i = 0; i < gguf_get_n_tensors(g); i++)
+    end = std::max<uint64_t>(end, gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i) + gguf_get_tensor_size(g, i));
+  gguf_free(g);
+  return end > (uint64_t)size;
+}
+
+}  // namespace
+
+int fetch_url(const std::string &url, int seconds, std::string &out) {
+  std::string curl = find_exe("curl");
+  if (curl.empty()) {
+    out = "curl is not installed.";
+    return -1;
+  }
+  int rc = 0;
+  for (int i = 0; i < 3; i++) {
+    out.clear();
+    rc = run({curl, "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "10", "--max-time",
+              std::to_string(seconds), "-w", kStatus, "--", url},
+             out);
+    int http = take_status(out);
+    if (rc == 0 || !transient(rc, http) || http == 429 || (rc == 28 && i > 0)) break;
+    if (i < 2) std::this_thread::sleep_for(std::chrono::milliseconds(500 << i));
+  }
+  return rc;
+}
+
 std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
   std::vector<RepoFile> files;
   std::string curl = find_exe("curl"), out;
@@ -193,7 +343,7 @@ std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
     return files;
   }
   std::string url = "https://huggingface.co/api/models/" + repo + "/tree/main?recursive=true";
-  if (run({curl, "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "30", "--", url}, out)) {
+  if (fetch_url(url, 30, out)) {
     error = "Could not list " + repo + ": " + trim(out);
     return files;
   }
@@ -250,11 +400,19 @@ void Download::start(const std::string &url, const std::string &dest) {
   dest_ = dest;
   error_.clear();
   total_ = 0;
+  retry_ = 0;
+  checking_ = false;
   cancelled_ = false;
   done_ = false;
   active_ = true;
   thread_ = std::thread([this, url] {
     run(url);
+    if (bytes_in(dest_ + ".part") <= 0) {
+      std::remove((dest_ + ".part").c_str());
+      std::remove((dest_ + ".part.info").c_str());
+    }
+    retry_ = 0;
+    checking_ = false;
     done_ = true;
   });
 }
@@ -266,46 +424,161 @@ void Download::cancel() {
   if (p > 0) kill(p, SIGTERM);
 }
 
+int Download::exec(const std::vector<std::string> &args, std::string &out) {
+  out.clear();
+  if (cancelled_) return -1;
+  return ::run(args, out, &pid_, nullptr, &cancelled_);
+}
+
+bool Download::wait(int seconds) {
+  for (int i = 0; i < seconds * 10 && !cancelled_; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  return !cancelled_;
+}
+
+std::string Download::sha256(const std::string &path) {
+  std::string sum = find_exe("sha256sum"), out;
+  if (!sum.empty() && exec({sum, path}, out) == 0) {
+    // sha256sum puts a backslash first when the file name needs escaping.
+    std::string h = lower(out.substr(out.compare(0, 1, "\\") == 0 ? 1 : 0, 64));
+    if (is_hex(h, 64)) return h;
+  }
+  if (cancelled_) return "";
+  return file_sha256(path, &cancelled_);
+}
+
 void Download::run(std::string url) {
+  const char *stopped = "Download cancelled. Starting it again resumes where it stopped.";
   std::string curl = find_exe("curl");
   if (curl.empty()) {
     error_ = "curl is not installed.";
     return;
   }
   std::vector<std::string> common = {curl, "-q", "-fL", "--proto", "=https", "--proto-redir", "=https",
-                                     "--connect-timeout", "20"};
-  std::string headers;
+                                     "--connect-timeout", "20", "-w", kStatus};
+  std::string part = dest_ + ".part", info = part + ".info", out;
+  auto fail = [&](const std::string &why) {
+    if (cancelled_) {
+      error_ = bytes_in(part) > 0 ? stopped : "Download cancelled.";
+      return;
+    }
+    error_ = why;
+    if (bytes_in(part) > 0) error_ += "\nStarting the download again resumes where it stopped.";
+  };
+  auto curl_error = [&](int rc) {
+    size_t k = out.find("curl: ");
+    std::string why = k == std::string::npos ? trim(out) : trim(out.substr(k, out.find('\n', k) - k));
+    return "Download failed: " + (why.empty() ? "curl exit " + std::to_string(rc) : why);
+  };
+  auto backoff = [&](int n) {
+    retry_ = n;
+    bool ok = wait(std::min(30, 1 << std::min(n - 1, 5)));
+    retry_ = 0;
+    return ok;
+  };
+  const int tries = 6;
+
+  RemoteFile r;
   std::vector<std::string> head = common;
-  head.insert(head.end(), {"-sI", "--max-time", "30", "--", url});
-  if (::run(head, headers, &pid_) == 0) {
-    std::string h = lower(headers);
-    size_t k = h.rfind("content-length:");
-    if (k != std::string::npos) total_ = std::atoll(h.c_str() + k + 15);
+  head.insert(head.end(), {"-sSI", "--max-time", "30", "--", url});
+  for (int n = 1;; n++) {
+    int rc = exec(head, out), http = take_status(out);
+    if (cancelled_) return fail("");
+    if (rc == 0) {
+      r = parse_headers(out, from_hf(url));
+      break;
+    }
+    if (rc == 22 && (http == 401 || http == 404 || http == 410)) return fail(curl_error(rc));
+    if (!transient(rc, http)) break;  // some servers refuse HEAD requests
+    if (n >= tries) return fail(curl_error(rc));
+    if (!backoff(n)) return fail("");
   }
-  if (cancelled_) {
-    error_ = "Download cancelled.";
-    return;
+  total_ = r.size;
+  std::string from = pin_commit(url, r.commit);
+
+  // Resume only a partial copy of this same file.
+  std::string id = url + "\n" + std::to_string(r.size) + "\n" + r.tag + "\n";
+  int64_t have = std::max<int64_t>(0, bytes_in(part));
+  if (have > 0) {
+    std::string was = read_small(info);
+    bool same = was == id || (was.empty() && !r.sha.empty());
+    if (!same || (r.size > 0 && have > r.size)) std::remove(part.c_str()), have = 0;
   }
-  std::string part = dest_ + ".part", out;
+  if (FILE *f = std::fopen(info.c_str(), "wb")) {
+    std::fwrite(id.data(), 1, id.size(), f);
+    std::fclose(f);
+  }
+  bool resumed = have > 0;
+
+  if (r.size > have) {
+    struct statvfs v;
+    std::string dir = fs::path(dest_).parent_path().string();
+    if (statvfs(dir.empty() ? "." : dir.c_str(), &v) == 0 && (int64_t)v.f_bavail * (int64_t)v.f_frsize < r.size - have) {
+      error_ = "Not enough disk space for " + base_name(dest_) + ". It needs " + human_size((double)(r.size - have)) + " free.";
+      return;
+    }
+  }
+
   std::vector<std::string> get = common;
-  get.insert(get.end(), {"-sS", "--retry", "3", "-C", "-", "-o", part, "--", url});
-  int rc = ::run(get, out, &pid_);
-  if (cancelled_) {
-    error_ = "Download cancelled. Starting it again resumes where it stopped.";
-    return;
-  }
-  if (rc != 0) {
-    error_ = "Download failed: " + (trim(out).empty() ? "curl exit " + std::to_string(rc) : trim(out));
-    return;
-  }
+  get.insert(get.end(), {"-sS", "--speed-limit", "1000", "--speed-time", "60", "-C", "-", "-o", part, "--", from});
   std::string ext = lower(fs::path(dest_).extension().string());
-  bool other = ext == ".zip" || ext == ".safetensors" || ext == ".tgz";
-  if (!other && !is_gguf(part)) {
+  bool restarted = false;
+  for (;;) {
+    for (int n = 0;;) {
+      int64_t before = std::max<int64_t>(0, bytes_in(part));
+      if (r.size > 0 && before == r.size) break;
+      int rc = exec(get, out), http = take_status(out);
+      if (cancelled_) return fail("");
+      int64_t after = std::max<int64_t>(0, bytes_in(part));
+      if (rc == 0 && (r.size == 0 || after == r.size)) break;
+      if (rc == 0 && after > r.size) {
+        std::remove(part.c_str());
+        if (restarted) {
+          std::remove(info.c_str());
+          error_ = "The downloaded file has the wrong size, so it was removed.";
+          return;
+        }
+        restarted = true, resumed = false;
+        continue;
+      }
+      if (before > 0 && (rc == 33 || rc == 36 || http == 416)) {
+        // The server cannot continue this file, so start over.
+        std::remove(part.c_str());
+        resumed = false;
+        continue;
+      }
+      if (rc == 23) return fail("Could not write " + base_name(dest_) + ". The disk may be full.");
+      if (rc != 0 && !transient(rc, http)) return fail(curl_error(rc));
+      n = after - before >= (1 << 20) ? 1 : n + 1;
+      if (n >= tries) return fail(rc == 0 ? "Download failed: the file arrived incomplete." : curl_error(rc));
+      if (!backoff(n)) return fail("");
+    }
+
+    checking_ = true;
+    int64_t size = bytes_in(part);
+    std::string bad = size <= 0 ? "The downloaded file is empty." : bad_format(part, ext, size);
+    bool mismatch = false;
+    if (bad.empty() && !r.sha.empty()) {
+      std::string h = sha256(part);
+      if (cancelled_) return fail("");
+      if (h != r.sha) bad = "The downloaded file did not match its checksum, so it was removed.", mismatch = true;
+    } else if (bad.empty() && ext == ".gguf" && gguf_cut_short(part, size)) {
+      bad = "The downloaded model is incomplete, so it was removed.";
+    }
+    checking_ = false;
+    if (bad.empty()) break;
     std::remove(part.c_str());
-    error_ = "The downloaded file is not a GGUF model.";
+    if ((resumed || mismatch) && !restarted) {
+      // The copy may have been damaged on the way, so fetch it once more from the start.
+      restarted = true, resumed = false;
+      continue;
+    }
+    std::remove(info.c_str());
+    error_ = bad;
     return;
   }
+  if (cancelled_) return fail("");
   if (std::rename(part.c_str(), dest_.c_str()) != 0) error_ = "Could not save " + dest_;
+  else std::remove(info.c_str());
 }
 
 std::string Download::finish(std::string &error) {
@@ -317,11 +590,12 @@ std::string Download::finish(std::string &error) {
 }
 
 std::string Download::progress() const {
-  struct stat st;
-  double got = stat((dest_ + ".part").c_str(), &st) == 0 ? (double)st.st_size : 0;
+  double got = (double)std::max<int64_t>(0, bytes_in(dest_ + ".part"));
   double total = (double)total_;
-  char buf[160];
-  if (total > 0)
+  char buf[200];
+  if (checking_) std::snprintf(buf, sizeof buf, "checking %s  Esc cancels", base_name(dest_).c_str());
+  else if (retry_) std::snprintf(buf, sizeof buf, "connection trouble, retrying %s  (%.0f MB saved)  Esc cancels", base_name(dest_).c_str(), got / 1e6);
+  else if (total > 0)
     std::snprintf(buf, sizeof buf, "downloading %s  %d%%  (%.0f / %.0f MB)  Esc cancels", base_name(dest_).c_str(),
                   (int)std::min(100.0, got * 100 / total), got / 1e6, total / 1e6);
   else

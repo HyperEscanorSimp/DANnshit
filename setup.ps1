@@ -17,13 +17,85 @@ function Run($exe, [string[]]$a) {
   & $exe @a | Out-Host
   if ($LASTEXITCODE -ne 0) { Fail "$exe failed with exit code $LASTEXITCODE." }
 }
-function Fetch($url, $file, $sha) {
-  Run curl.exe @('-fL', '--retry', '3', '-C', '-', '-o', "$file.part", $url)
-  if ($sha -and (Get-FileHash "$file.part" -Algorithm SHA256).Hash -ne $sha) {
-    Remove-Item "$file.part"
-    Fail "The download from $url is damaged. Run setup again."
+function SizeOf($p) { if (Test-Path -LiteralPath $p) { (Get-Item -LiteralPath $p).Length } else { 0 } }
+function Header($lines, $name) {
+  $v = ''
+  foreach ($l in $lines) {
+    if ($l -match "^${name}:\s*(.+?)\s*$") { $v = $Matches[1].Trim('"') }
   }
-  Move-Item -Force "$file.part" $file
+  return $v
+}
+# Downloads a file, resuming after interruptions, and checks it before keeping it.
+function Fetch($url, $file, $sha, [switch]$Model) {
+  $part = "$file.part"
+  $tries = 0
+  while ($true) {
+    $headers = @(& curl.exe -sLI --connect-timeout 20 --max-time 30 $url)
+    $code = $LASTEXITCODE
+    $status = 0
+    foreach ($l in $headers) { if ($l -match '^HTTP/\S+\s+(\d+)') { $status = [int]$Matches[1] } }
+    if ($code -eq 0 -and $status -lt 400) { break }
+    if ($status -in 401, 404, 410) { Fail "Could not download $url (HTTP $status)." }
+    if ($status -ge 400 -and $status -lt 500 -and $status -notin 408, 429) { $headers = @(); break }
+    $tries++
+    if ($tries -ge 6) { Fail "Could not reach $url. Check the network connection and run setup again." }
+    Start-Sleep -Seconds ($tries * 2)
+  }
+  $total = [long]0
+  $len = Header $headers 'content-length'
+  if ($len -match '^\d+$') { $total = [long]$len }
+  if ($url -match '^https://(huggingface\.co|hf\.co)/') {
+    $len = Header $headers 'x-linked-size'
+    if ($len -match '^\d+$') { $total = [long]$len }
+    $tag = Header $headers 'x-linked-etag'
+    if (-not $sha -and $tag -match '^[0-9a-fA-F]{64}$') { $sha = $tag }
+  }
+  $id = "$url $total $sha"
+  if ((SizeOf $part) -gt 0) {
+    $info = "$part.info"
+    if ((Test-Path -LiteralPath $info) -and ([IO.File]::ReadAllText($info).Trim() -ne $id)) { Remove-Item -LiteralPath $part }
+    elseif ($total -gt 0 -and (SizeOf $part) -gt $total) { Remove-Item -LiteralPath $part }
+  }
+  WriteText "$part.info" $id
+  for ($round = 1; ; $round++) {
+    $tries = 0
+    while ($total -eq 0 -or (SizeOf $part) -lt $total) {
+      $before = SizeOf $part
+      & curl.exe -fL --connect-timeout 20 --speed-limit 1000 --speed-time 60 -C - -o $part $url | Out-Host
+      $code = $LASTEXITCODE
+      $after = SizeOf $part
+      if ($code -eq 0 -and ($total -eq 0 -or $after -ge $total)) { break }
+      if ($code -in 33, 36 -and $before -gt 0) { Remove-Item -LiteralPath $part; continue }
+      if ($code -eq 23) { Fail "Could not write $part. The disk may be full." }
+      if ($after -gt $before + 1MB) { $tries = 0 }
+      $tries++
+      if ($tries -ge 6) { Fail "The download from $url failed. Run setup again to resume it." }
+      Write-Host "The download was interrupted. Resuming in $($tries * 2) seconds..."
+      Start-Sleep -Seconds ($tries * 2)
+    }
+    $bad = ''
+    if ($total -gt 0 -and (SizeOf $part) -ne $total) { $bad = 'it has the wrong size' }
+    elseif ($Model) {
+      $s = [IO.File]::OpenRead($part)
+      $b = New-Object byte[] 4
+      $n = $s.Read($b, 0, 4)
+      $s.Close()
+      if ($n -ne 4 -or [Text.Encoding]::ASCII.GetString($b) -ne 'GGUF') { $bad = 'it is not a GGUF model' }
+    }
+    if (-not $bad -and $sha) {
+      Write-Host 'Checking the download...'
+      if ((Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash -ne $sha) { $bad = 'it did not match its checksum' }
+    }
+    if (-not $bad) { break }
+    Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue
+    if ($round -ge 2) {
+      Remove-Item -LiteralPath "$part.info" -ErrorAction SilentlyContinue
+      Fail "The download from $url was damaged: $bad."
+    }
+    Write-Host "The download was damaged ($bad). Downloading it again..."
+  }
+  Move-Item -Force -LiteralPath $part $file
+  Remove-Item -LiteralPath "$part.info" -ErrorAction SilentlyContinue
 }
 # DAN sees paths on the home drive as /Users/... and other drives as /D:/...
 function DanPath($p) {
@@ -133,7 +205,7 @@ if (-not $SkipModel) {
   elseif ($have -and -not $custom) { Write-Host "Using existing model $($have.FullName)" }
   else {
     Write-Host "Downloading $ModelUrl..."
-    Fetch $ModelUrl $file ''
+    Fetch $ModelUrl $file '' -Model
   }
 }
 

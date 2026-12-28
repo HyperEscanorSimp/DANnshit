@@ -24,6 +24,76 @@ Environment:
 EOF
 }
 
+# Downloads a model, resuming after interruptions, and checks it before keeping it.
+fetch_model() {
+  url=$1 dest=$2 part=$2.part
+  hdr() { printf '%s\n' "$headers" | tr -d '\r' | awk -v k="$1:" 'tolower($1) == k { v = $2 } END { gsub(/"/, "", v); print v }'; }
+  size_of() { if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi; }
+  tries=0
+  while ! headers=$(curl -fsSLI --connect-timeout 20 --max-time 30 "$url" 2>&1); do
+    case $headers in
+      *"error: 401"*|*"error: 404"*|*"error: 410"*) die "Could not download $url: $(printf '%s\n' "$headers" | grep '^curl:' || true)" ;;
+      *"error: 408"*|*"error: 429"*) ;;
+      *"error: 4"*) headers=; break ;;
+    esac
+    tries=$((tries + 1))
+    [ "$tries" -lt 6 ] || die "Could not reach $url. Check the network connection and run setup again."
+    sleep $((tries * 2))
+  done
+  total=$(hdr content-length)
+  sha=
+  case $url in
+    https://huggingface.co/*|https://hf.co/*)
+      linked=$(hdr x-linked-size)
+      [ -z "$linked" ] || total=$linked
+      sha=$(hdr x-linked-etag | tr 'A-F' 'a-f')
+      case $sha in *[!0-9a-f]*) sha= ;; esac
+      [ "${#sha}" -eq 64 ] || sha=
+      ;;
+  esac
+  total=${total:-0}
+  id="$url $total $sha"
+  if [ -f "$part" ]; then
+    if [ -f "$part.info" ] && [ "$(cat "$part.info")" != "$id" ]; then rm -f "$part"; fi
+    if [ "$total" -gt 0 ] && [ "$(size_of "$part")" -gt "$total" ]; then rm -f "$part"; fi
+  fi
+  printf '%s\n' "$id" > "$part.info"
+  round=0
+  while :; do
+    tries=0
+    while [ "$total" -eq 0 ] || [ "$(size_of "$part")" -lt "$total" ]; do
+      before=$(size_of "$part")
+      rc=0
+      curl -fL --connect-timeout 20 --speed-limit 1000 --speed-time 60 -C - -o "$part" "$url" || rc=$?
+      after=$(size_of "$part")
+      if [ "$rc" -eq 0 ] && { [ "$total" -eq 0 ] || [ "$after" -ge "$total" ]; }; then break; fi
+      case $rc in
+        33|36) if [ "$before" -gt 0 ]; then rm -f "$part"; continue; fi ;;
+        23) die "Could not write $part. The disk may be full." ;;
+      esac
+      [ "$after" -le $((before + 1048576)) ] || tries=0
+      tries=$((tries + 1))
+      [ "$tries" -lt 6 ] || die "The download failed. Run setup again to resume it."
+      echo "The download was interrupted. Resuming in $((tries * 2)) seconds..."
+      sleep $((tries * 2))
+    done
+    bad=
+    [ "$total" -eq 0 ] || [ "$(size_of "$part")" -eq "$total" ] || bad="it has the wrong size"
+    [ "$(head -c 4 "$part" 2>/dev/null)" = GGUF ] || bad="it is not a GGUF model"
+    if [ -z "$bad" ] && [ -n "$sha" ] && command -v sha256sum >/dev/null 2>&1; then
+      echo "Checking the download..."
+      [ "$(sha256sum < "$part" | cut -c1-64)" = "$sha" ] || bad="it did not match its checksum"
+    fi
+    [ -n "$bad" ] || break
+    rm -f "$part"
+    round=$((round + 1))
+    if [ "$round" -ge 2 ]; then rm -f "$part.info"; die "The download from $url was damaged: $bad."; fi
+    echo "The download was damaged ($bad). Downloading it again..."
+  done
+  mv "$part" "$dest"
+  rm -f "$part.info"
+}
+
 if [ "$(id -u)" -eq 0 ]; then
   die "Do not run setup.sh as root or with sudo. Run ./setup.sh as your normal user; it will ask for sudo only when packages are needed."
 fi
@@ -184,8 +254,7 @@ if [ "${SKIP_MODEL:-0}" != 1 ]; then
     echo "Using existing model $installed"
   else
     echo "Downloading $MODEL_URL..."
-    curl -fL --retry 3 -C - -o "$MODEL_FILE.part" "$MODEL_URL"
-    mv "$MODEL_FILE.part" "$MODEL_FILE"
+    fetch_model "$MODEL_URL" "$MODEL_FILE"
   fi
 fi
 
