@@ -412,6 +412,19 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 1);
 }
 
+static void test_theme() {
+  CHECK(theme_request("make it Mario themed") == "Mario");
+  CHECK(theme_request("Can you change the theme to a haunted house?") == "haunted house");
+  CHECK(theme_request("give DAN an ocean theme") == "ocean");
+  CHECK(theme_request("make it casual style").empty() && theme_request("make it shorter").empty());
+  CHECK(theme_request("revert the theme") == "\x01revert" && theme_request("reset the theme") == "\x01" "default");
+  Theme m = known_theme("Mario");
+  CHECK(m.on() && m.font == "pixel" && theme_text(parse_theme(theme_text(m))) == theme_text(m));
+  CHECK(!parse_theme("").on() && !parse_theme("junk").on());
+  Theme r = read_theme_reply("name: Pirate\nbackground: #101010\ntext: #111111\nfont: serif\nshape: weird\npattern: waves", guess_theme("pirate"));
+  CHECK(r.name == "Pirate" && r.font == "serif" && r.pattern == "waves" && r.shape != "weird" && r.fg != 0x111111);
+}
+
 static void test_brave() {
   CHECK(scrub_cards("card 4111 1111 1111 1111 ok") == "card [hidden] ok");
   CHECK(scrub_cards("order 12345") == "order 12345");
@@ -925,6 +938,7 @@ int main() {
   test_custom();
   test_persona();
   test_brave();
+  test_theme();
   test_addons();
   test_model_requests();
   test_style();

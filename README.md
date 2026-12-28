@@ -338,6 +338,9 @@ With GPU acceleration on, chat, vision and voice models use the GPU, and DAN off
 - `/foreground font <name>` changes the font to an installed family, such as `Liberation Mono`, or a font file.
 - `/font size <n>` sets the text size from 12 to 48 (default 26).
 - `/style reset` restores the default look.
+- `/theme <idea>` or a plain request such as "make it Mario themed" restyles DAN with new colors, font, shapes, a background pattern and decorations. Common themes are built in, and the chat model designs the rest.
+- `/revert` restores the previous look. It works at any time, and the **Revert look** button next to Maximize does the same.
+- `/revert default` restores the default look.
 
 Colors can be names (`orange`), hex codes (`#FF8800`) or RGB values (`255,136,0` or `rgb(255,136,0)`). These settings are saved. The Settings drawer also has a **Style** section.
 

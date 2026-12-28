@@ -34,6 +34,7 @@
 #include <X11/keysym.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 
 #include <algorithm>
 #include <chrono>
@@ -96,6 +97,7 @@ struct Face {
   std::unordered_map<uint32_t, Glyph> cache;
 
   bool fixed = true;
+  int effect = 0;  // 1 pixelated, 2 heavier
 
   bool open(FT_Library lib, const std::string &path, int px, bool custom = false) {
     FT_Face f = nullptr;
@@ -130,7 +132,11 @@ struct Face {
     auto it = cache.find(cp);
     if (it != cache.end()) return it->second;
     Glyph g;
-    if (!FT_Load_Char(face, cp, FT_LOAD_RENDER)) {
+    if (effect == 2 && !FT_Load_Char(face, cp, FT_LOAD_DEFAULT) && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+      FT_Outline_Embolden(&face->glyph->outline, (FT_Pos)(face->size->metrics.y_ppem * 3));
+      FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL);
+    } else if (FT_Load_Char(face, cp, FT_LOAD_RENDER)) return cache.emplace(cp, std::move(g)).first->second;
+    {
       FT_GlyphSlot s = face->glyph;
       g.w = s->bitmap.width;
       g.h = s->bitmap.rows;
@@ -159,6 +165,19 @@ struct Face {
           int gw = (int)(s->advance.x >> 6);
           g.left = std::clamp(g.left + (adv - gw) / 2, 0, adv - g.w);
         }
+      }
+      if (effect == 1 && g.w) {
+        int b = std::max(2, (int)face->size->metrics.y_ppem / 12);
+        for (int y = 0; y < g.h; y += b)
+          for (int x = 0; x < g.w; x += b) {
+            int sum = 0, n = 0;
+            for (int j = y; j < std::min(g.h, y + b); j++)
+              for (int i = x; i < std::min(g.w, x + b); i++) sum += g.a[j * g.w + i], n++;
+            int m = sum / n;
+            uint8_t v = m > 110 ? 255 : m > 45 ? 140 : 0;
+            for (int j = y; j < std::min(g.h, y + b); j++)
+              for (int i = x; i < std::min(g.w, x + b); i++) g.a[j * g.w + i] = v;
+          }
       }
     }
     return cache.emplace(cp, std::move(g)).first->second;
@@ -195,9 +214,23 @@ struct Canvas {
     int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(w, x + rw), y1 = std::min(h, y + rh);
     for (int j = y0; j < y1; j++) std::fill(px + j * w + x0, px + j * w + std::max(x0, x1), c);
   }
+  int shape = 0;  // 0 rounded, 1 square, 2 pill, 3 bevel, 4 pixel
   // Fills a rectangle with anti-aliased rounded corners.
   void round_rect(int x, int y, int rw, int rh, int rad, uint32_t c) {
+    if (shape == 1) return rect(x, y, rw, rh, c);
+    if (shape == 2 && rad > 0) rad = std::min(std::min(rw, rh) / 2, std::max(rad * 2, 12));
     rad = std::max(0, std::min(rad, std::min(rw, rh) / 2));
+    if (shape >= 3 && rad > 0) {
+      int step = std::max(2, rad / 3);
+      rect(x, y + rad, rw, rh - 2 * rad, c);
+      for (int j = 0; j < rad; j++) {
+        int in = rad - j;
+        if (shape == 4) in = (in + step - 1) / step * step;
+        rect(x + in, y + j, rw - 2 * in, 1, c);
+        rect(x + in, y + rh - 1 - j, rw - 2 * in, 1, c);
+      }
+      return;
+    }
     rect(x, y + rad, rw, rh - 2 * rad, c);
     rect(x + rad, y, rw - 2 * rad, rad, c);
     rect(x + rad, y + rh - rad, rw - 2 * rad, rad, c);
@@ -241,6 +274,28 @@ struct Canvas {
         uint32_t &d = dst[gx + i];
         d = d ? mix(d, c, a) : scale(c, a + (a >> 7));
       }
+    }
+  }
+  void disc(int cx, int cy, int r, uint32_t c) {
+    for (int j = -r; j <= r; j++) {
+      int hw = (int)std::sqrt((float)(r * r - j * j));
+      rect(cx - hw, cy + j, 2 * hw + 1, 1, c);
+    }
+  }
+  void tri(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t c) {
+    int top = std::max(0, std::min({y0, y1, y2})), bot = std::min(h - 1, std::max({y0, y1, y2}));
+    int xs[3] = {x0, x1, x2}, ys[3] = {y0, y1, y2};
+    for (int y = top; y <= bot; y++) {
+      float lo = 1e9f, hi = -1e9f;
+      for (int e = 0; e < 3; e++) {
+        int a = e, b = (e + 1) % 3;
+        if ((ys[a] <= y && ys[b] >= y) || (ys[b] <= y && ys[a] >= y)) {
+          float t = ys[a] == ys[b] ? 0 : (float)(y - ys[a]) / (ys[b] - ys[a]);
+          float xx = xs[a] + t * (xs[b] - xs[a]);
+          lo = std::min(lo, xx), hi = std::max(hi, xx);
+        }
+      }
+      if (hi >= lo) rect((int)lo, y, (int)(hi - lo) + 1, 1, c);
     }
   }
   int text(Face &f, const std::string &s, int x, int base, uint32_t c, int maxx = 1 << 30) {
@@ -5648,11 +5703,30 @@ struct App {
 
   // Applies the saved colors and font.
   void apply_style() {
-    set_palette(saved_color("fg", 0x30FF60), saved_color("bg", 0));
+    theme = parse_theme(store.cfg.get("theme"));
+    backdrop.clear();
+    set_palette(saved_color("fg", theme.on() ? theme.fg : 0x30FF60), saved_color("bg", theme.on() ? theme.bg : 0));
+    cv.shape = 0;
+    int effect = 0;
+    if (theme.on()) {
+      auto readable = [](uint32_t c) {
+        auto lum = [](uint32_t v) { return (int)(((v >> 16) & 255) * 3 + ((v >> 8) & 255) * 6 + (v & 255)) / 10; };
+        for (int i = 0; i < 6 && std::abs(lum(c) - lum(kBg)) < 110; i++) c = Canvas::mix(c, kGreen, 90);
+        return c;
+      };
+      kNotice = readable(theme.accent2), kEdge = theme.accent, kDim = readable(theme.accent), kSel = fade(theme.accent, 110);
+      kUser = Canvas::mix(kGreen, theme.accent2, 50);
+      kTool = readable(kTool), kTab = readable(kTab);
+      const std::string &sh = theme.shape;
+      cv.shape = sh == "square" || sh == "double" ? 1 : sh == "pill" ? 2 : sh == "bevel" ? 3 : sh == "pixel" ? 4 : 0;
+      effect = theme.font == "pixel" ? 1 : theme.font == "heavy" ? 2 : 0;
+    }
     int n = std::atoi(store.cfg.get("font_size").c_str());
     font_size = n >= 12 && n <= 48 ? n : 26;
     std::string want = store.cfg.get("font"), family, path = want.empty() ? "" : find_named_font(want, family);
+    if (want.empty() && theme.on()) path = want = theme_font(theme.font);
     if (path.empty()) path = find_font();
+    if (big.effect != effect) big.effect = small.effect = effect, font_now.clear();
     if (path != font_now) {
       bool custom = !want.empty();
       if (!big.open(ft, path, big_px, custom) || !small.open(ft, path, small_px, custom)) {
@@ -5677,6 +5751,7 @@ struct App {
   }
 
   void set_style(const std::string &k, const std::string &v, const std::string &done) {
+    remember_look();
     if (v.empty()) store.cfg.extra.erase(k);
     else store.cfg.extra[k] = v;
     store.save_config();
@@ -5694,15 +5769,11 @@ struct App {
     std::string sub = lower(arg.substr(0, sp)), val = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
     auto &x = store.cfg.extra;
     if (cmd == "/style" || cmd == "/theme") {
-      if (sub == "reset") {
-        for (const char *k : {"fg", "bg", "font", "font_size"}) x.erase(k);
-        store.save_config();
-        apply_style();
-        return notice("Style reset to the default look.");
-      }
-      return notice("Foreground " + color_hex(kGreen) + ", background " + color_hex(kBg) + ", font " +
-                    store.cfg.get("font", "default") + ", size " + std::to_string(font_size) +
-                    ".\n/foreground color <value>, /background color <value>, /foreground font <name>, /font size <n>, /style reset");
+      if (sub == "reset" || sub == "default") return revert_look("default");
+      if (!arg.empty()) return start_theme(arg);
+      return notice((theme.on() ? "Theme " + theme.name + ". " : std::string()) + "Foreground " + color_hex(kGreen) + ", background " + color_hex(kBg) + ", font " +
+                    store.cfg.get("font", theme.on() ? theme.font : "default") + ", size " + std::to_string(font_size) +
+                    ".\n/theme <idea>, /foreground color <value>, /background color <value>, /foreground font <name>, /font size <n>, /revert, /style reset");
     }
     if (cmd == "/font") {
       if (sub == "reset" || (sub == "size" && lower(val) == "reset")) return set_style("font_size", "", "Font size reset to 26.");
@@ -5716,6 +5787,7 @@ struct App {
     bool fg = cmd == "/foreground";
     std::string key = fg ? "fg" : "bg", what = fg ? "Foreground" : "Background";
     if (sub == "reset") {
+      remember_look();
       x.erase(key);
       if (fg) x.erase("font");
       store.save_config();
@@ -5751,6 +5823,290 @@ struct App {
       return set_style("font", keep, "Font set to " + family + ".");
     }
     notice(fg ? "Usage: /foreground color <value> or /foreground font <name>" : "Usage: /background color <value> or /background run on|off");
+  }
+
+  // ---------- Themes ----------
+
+  Theme theme;
+  std::vector<uint32_t> backdrop;
+  bool theming = false;
+  std::string theme_want;
+  int rev_bx = 0, rev_bw = 0;
+
+  static constexpr const char *kLookKeys[] = {"fg", "bg", "font", "font_size", "theme"};
+
+  std::string look_now() {
+    std::string o;
+    for (const char *k : kLookKeys) o += store.cfg.get(k) + "\t";
+    return o;
+  }
+
+  std::vector<std::string> looks() {
+    std::vector<std::string> v;
+    std::ifstream f(store.config_dir + "/looks");
+    std::string l;
+    while (std::getline(f, l))
+      if (!l.empty()) v.push_back(l);
+    return v;
+  }
+
+  void save_looks(const std::vector<std::string> &v) {
+    std::string p = store.config_dir + "/looks";
+    std::ofstream f(p + ".tmp", std::ios::trunc);
+    for (auto &l : v) f << l << "\n";
+    f.close();
+    std::rename((p + ".tmp").c_str(), p.c_str());
+  }
+
+  void remember_look() {
+    auto v = looks();
+    std::string now = look_now();
+    if (!v.empty() && v.back() == now) return;
+    v.push_back(now);
+    if (v.size() > 10) v.erase(v.begin());
+    save_looks(v);
+  }
+
+  void put_look(const std::string &look) {
+    size_t at = 0;
+    for (const char *k : kLookKeys) {
+      size_t e = look.find('\t', at);
+      std::string v = e == std::string::npos ? "" : look.substr(at, e - at);
+      if (e != std::string::npos) at = e + 1;
+      else at = look.size();
+      if (v.empty()) store.cfg.extra.erase(k);
+      else store.cfg.extra[k] = v;
+    }
+    store.save_config();
+    apply_style();
+  }
+
+  bool styled() {
+    for (const char *k : kLookKeys)
+      if (!store.cfg.get(k).empty()) return true;
+    return false;
+  }
+
+  void revert_look(const std::string &arg) {
+    std::string a = lower(arg);
+    if (a == "default" || a == "reset" || a == "all") {
+      if (!styled()) return notice("DAN already has its default look.");
+      remember_look();
+      put_look("");
+      return notice("Back to the default look. /revert brings back the previous one.");
+    }
+    if (!a.empty()) return notice("Usage: /revert restores the previous look. /revert default restores the default look.");
+    auto v = looks();
+    std::string now = look_now(), prev;
+    bool found = false;
+    while (!v.empty() && !found) {
+      prev = v.back();
+      v.pop_back();
+      found = prev != now;
+    }
+    save_looks(v);
+    if (!found) {
+      if (!styled()) return notice("There is no earlier look to go back to.");
+      prev.clear();
+    }
+    put_look(prev);
+    notice(styled() ? "Restored the previous look" + (theme.on() ? " (" + theme.name + ")." : ".") : "Restored the default look.");
+  }
+
+  void use_theme(Theme t) {
+    fix_theme(t);
+    remember_look();
+    auto &x = store.cfg.extra;
+    x.erase("fg"), x.erase("bg"), x.erase("font");
+    x["theme"] = theme_text(t);
+    store.save_config();
+    apply_style();
+    notice("Restyled DAN as " + theme.name + ": " + theme.font + " font, " + theme.shape + " shapes, " + theme.pattern + " background" +
+           (theme.decor == "none" ? "" : ", " + theme.decor + " decoration") + ".\n/revert goes back to the previous look. /revert default restores the default.");
+  }
+
+  void start_theme(const std::string &what) {
+    std::string w = trim(what);
+    if (w.empty()) return notice("Usage: /theme <idea>, such as /theme Mario. /revert goes back, /revert default restores the default look.");
+    Theme k = known_theme(w);
+    if (k.on() || llm->state() != LlmState::Ready) return use_theme(k.on() ? k : guess_theme(w));
+    begin_chat(false, false);
+    theming = true;
+    theme_want = w.substr(0, 100);
+    stopped = false;
+    llm->generate(theme_prompt(), {{Role::User, "Design a theme for: " + theme_want, 0, ""}}, false, 400);
+    msgs.push_back({Role::Assistant, "", 0, ""});
+    active = (int)msgs.size() - 1;
+    dirty = follow = true;
+  }
+
+  void theme_done(const std::string &raw) {
+    theming = false;
+    if (stopped) return notice("Stopped designing the theme.");
+    Theme base = guess_theme(theme_want);
+    use_theme(read_theme_reply(visible_text(raw, false), base));
+  }
+
+  static uint32_t hash3(uint32_t a) {
+    a ^= a >> 16, a *= 0x7feb352d, a ^= a >> 15, a *= 0x846ca68b, a ^= a >> 16;
+    return a;
+  }
+
+  void build_backdrop() {
+    backdrop.assign((size_t)W * view_h, kBg);
+    uint32_t *keep = cv.px;
+    int kh = cv.h;
+    cv.px = backdrop.data(), cv.h = view_h;
+    const std::string &p = theme.pattern, &d = theme.decor;
+    uint32_t a = theme.accent, b = theme.accent2;
+    uint32_t soft = fade(a, 46), soft2 = fade(b, 40), line = fade(a, 34);
+    int vh = view_h;
+    if (p == "grid") {
+      int s = u(40);
+      for (int x = 0; x < W; x += s) cv.rect(x, 0, 1, vh, line);
+      for (int y = 0; y < vh; y += s) cv.rect(0, y, W, 1, line);
+    } else if (p == "stripes") {
+      int s = u(60);
+      for (int y = 0; y < vh; y++)
+        for (int x = -((y) % s); x < W; x += s) cv.rect(x, y, s / 3, 1, fade(a, 26));
+    } else if (p == "checker") {
+      int s = u(48);
+      for (int y = 0; y < vh; y += s)
+        for (int x = (y / s) % 2 * s; x < W; x += 2 * s) cv.rect(x, y, s, s, fade(a, 22));
+    } else if (p == "bricks") {
+      int bw = u(64), bh = u(28);
+      for (int y = 0, r = 0; y < vh; y += bh, r++) {
+        cv.rect(0, y, W, u(2), line);
+        for (int x = r % 2 * bw / 2; x < W; x += bw) cv.rect(x, y, u(2), bh, line);
+      }
+    } else if (p == "scanlines") {
+      for (int y = 0; y < vh; y += std::max(3, u(4))) cv.rect(0, y, W, 1, fade(a, 22));
+    } else if (p == "dots") {
+      int s = u(36);
+      for (int y = s / 2, r = 0; y < vh; y += s, r++)
+        for (int x = (r % 2) * s / 2; x < W; x += s) cv.disc(x, y, std::max(2, u(3)), soft);
+    } else if (p == "waves") {
+      for (int k = 0; k < vh / u(70) + 1; k++)
+        for (int x = 0; x < W; x++) cv.rect(x, k * u(70) + (int)(std::sin(x * 0.02f + k) * u(12)), 1, u(3), k % 2 ? soft : soft2);
+    } else if (p == "stars") {
+      for (int i = 0; i < W * vh / 2500; i++) {
+        uint32_t h = hash3(i + 17);
+        int x = h % W, y = (h >> 12) % vh, r = (h >> 24) % 7 == 0 ? u(2) : 1;
+        cv.rect(x, y, r, r, fade(i % 3 ? b : a, 60 + (h >> 20) % 90));
+      }
+    } else if (p == "clouds") {
+      for (int i = 0; i < 7; i++) {
+        uint32_t h = hash3(i * 31 + 5);
+        int x = h % W, y = u(60) + (h >> 10) % std::max(1, vh / 2), r = u(18 + (h >> 20) % 14);
+        uint32_t c = fade(0xFFFFFF, 60);
+        cv.disc(x, y, r, c), cv.disc(x + r, y + r / 4, r * 3 / 4, c), cv.disc(x - r, y + r / 4, r * 3 / 4, c);
+        cv.rect(x - r, y, 2 * r, r, c);
+      }
+    } else if (p == "hearts") {
+      for (int i = 0; i < W * vh / 18000; i++) {
+        uint32_t h = hash3(i + 99);
+        int x = h % W, y = (h >> 11) % vh, r = u(6 + (h >> 22) % 6);
+        uint32_t c = i % 2 ? soft : soft2;
+        cv.disc(x - r, y, r, c), cv.disc(x + r, y, r, c), cv.tri(x - 2 * r, y + r / 3, x + 2 * r, y + r / 3, x, y + 2 * r + r / 2, c);
+      }
+    } else if (p == "flames") {
+      for (int x = 0; x < W; x += u(30)) {
+        uint32_t h = hash3(x + 3);
+        int fh = u(80 + h % 160);
+        cv.tri(x - u(20), vh, x + u(40), vh, x + u(10), vh - fh, fade(a, 70));
+        cv.tri(x - u(6), vh, x + u(26), vh, x + u(10), vh - fh / 2, fade(b, 80));
+      }
+    }
+    // Keep the text column calm.
+    int x0 = std::max(0, text_x - big.adv), x1 = std::min(W, text_x + (cols + 1) * big.adv);
+    for (int y = 0; y < vh; y++)
+      for (int x = x0; x < x1; x++) {
+        uint32_t &c = backdrop[(size_t)y * W + x];
+        if (c != kBg) c = fade(c, 110);
+      }
+    uint32_t da = fade(a, 150), db = fade(b, 150);
+    if (d == "frame") {
+      int t = u(4);
+      cv.rect(0, 0, t, vh, da), cv.rect(W - t, 0, t, vh, da), cv.rect(0, vh - t, W, t, da);
+      cv.rect(t + u(3), 0, 1, vh - t - u(3), db), cv.rect(W - t - u(4), 0, 1, vh - t - u(3), db);
+    } else if (d == "corners") {
+      int n = u(36), t = u(4), o = u(8);
+      for (int sx = 0; sx < 2; sx++) {
+        int x = sx ? W - o - n : o, y = vh - o - t;
+        cv.rect(x, y, n, t, da), cv.rect(sx ? W - o - t : o, vh - o - n, t, n, da);
+        cv.disc(sx ? W - o - u(14) : o + u(14), vh - o - u(14), u(4), db);
+      }
+    } else if (d == "ground" || d == "blocks") {
+      int s = u(24);
+      for (int x = 0; x < W; x += s) {
+        cv.rect(x, vh - s, s - 1, s, fade(0xA0522D, 200));
+        cv.rect(x, vh - s, s - 1, u(6), fade(0x4CAF50, 220));
+      }
+      if (d == "blocks")
+        for (int i = 0; i < 4; i++) {
+          int x = i % 2 ? W - u(30) - s : u(6), y = u(120) + i * (vh / 5);
+          cv.rect(x, y, s, s, i % 2 ? db : da);
+          cv.rect(x + u(3), y + u(3), u(3), u(3), kBg), cv.rect(x + s - u(6), y + s - u(6), u(3), u(3), kBg);
+          cv.text(small, "?", x + (s - small.adv) / 2, y + (s - small.height) / 2 + small.asc, kBg);
+        }
+    } else if (d == "hills") {
+      for (int i = -1; i * u(220) < W + u(220); i++) cv.disc(i * u(220) + u(60), vh + u(40), u(130), fade(i % 2 ? a : b, 70));
+    } else if (d == "mountains") {
+      for (int i = -1; i * u(180) < W + u(180); i++) {
+        int x = i * u(180), hgt = u(110 + hash3(i + 7) % 90);
+        cv.tri(x - u(60), vh, x + u(240), vh, x + u(90), vh - hgt, fade(i % 2 ? a : b, 60));
+      }
+    } else if (d == "city") {
+      for (int x = 0, i = 0; x < W; i++) {
+        uint32_t h = hash3(i + 41);
+        int bw = u(40 + h % 50), bh = u(40 + (h >> 8) % 120);
+        cv.rect(x, vh - bh, bw - u(4), bh, fade(a, 40));
+        for (int wy = vh - bh + u(8); wy < vh - u(8); wy += u(14))
+          for (int wx = x + u(6); wx < x + bw - u(12); wx += u(12))
+            if (hash3(wx * 7 + wy) % 3 == 0) cv.rect(wx, wy, u(5), u(6), fade(b, 110));
+        x += bw;
+      }
+    } else if (d == "bunting") {
+      int s = u(28), y = bar_h() + u(2);
+      cv.rect(0, y, W, 1, db);
+      for (int x = 0, i = 0; x < W; x += s, i++) cv.tri(x, y, x + s - u(4), y, x + s / 2 - u(2), y + u(16), i % 2 ? da : db);
+    } else if (d == "vines") {
+      for (int sx = 0; sx < 2; sx++)
+        for (int y = 0; y < vh; y++) {
+          int x = (sx ? W - u(14) : u(14)) + (int)(std::sin(y * 0.03f) * u(6));
+          cv.rect(x, y, u(2), 1, da);
+          if (y % u(40) == 0) cv.disc(x + (y / u(40) % 2 ? u(6) : -u(4)), y, u(5), db);
+        }
+    }
+    cv.px = keep, cv.h = kh;
+  }
+
+  void draw_theme() {
+    if (backdrop.size() != (size_t)W * view_h) build_backdrop();
+    std::memcpy(cv.px, backdrop.data(), backdrop.size() * 4);
+    const std::string &p = theme.pattern;
+    if (p == "rain") return draw_rain();
+    int n = std::max(12, W * view_h / 22000);
+    int x0 = text_x - big.adv, x1 = text_x + (cols + 1) * big.adv;
+    for (int i = 0; i < n; i++) {
+      uint32_t h = hash3(i * 13 + 1);
+      float sp = 0.4f + (h >> 20) % 100 / 100.0f;
+      int x = h % W, y = (int)((h >> 9) % view_h + time_s * u(30) * sp) % view_h;
+      uint32_t base = i % 2 ? theme.accent : theme.accent2;
+      auto col = [&](int xx, int k) { return fade(base, xx >= x0 && xx < x1 ? k / 3 : k); };
+      if (p == "snow") cv.disc(x + (int)(std::sin(time_s + i) * u(10)), y, std::max(2, u(2 + i % 3)), col(x, 150));
+      else if (p == "bubbles") {
+        int by = view_h - y, r = u(4 + i % 8);
+        cv.disc(x, by, r, col(x, 90)), cv.disc(x, by, r - std::max(1, u(2)), kBg);
+      } else if (p == "leaves") {
+        int lx = x + (int)(std::sin(time_s * 1.3f + i) * u(20));
+        cv.tri(lx, y, lx + u(10), y + u(5), lx, y + u(10), col(lx, 130));
+      } else if (p == "confetti") cv.rect(x, y, u(6), u(3 + i % 4), col(x, 150));
+      else if (p == "sparkles") {
+        int sy = (h >> 9) % view_h, r = (int)(u(6) * (0.5f + 0.5f * std::sin(time_s * 2 + i)));
+        cv.rect(x - r, sy, 2 * r + 1, 1, col(x, 170)), cv.rect(x, sy - r, 1, 2 * r + 1, col(x, 170));
+      } else break;
+    }
   }
 
   void resize(int w, int h) {
@@ -5791,6 +6147,7 @@ struct App {
     cv.px = (uint32_t *)data;
 
     view_h = H - u(92);
+    backdrop.clear();
     int new_cols = std::clamp((W - u(80)) / big.adv, 8, 100);
     if (new_cols != cols) {
       cols = new_cols;
@@ -5877,6 +6234,8 @@ struct App {
         case LlmEvent::Piece:
           if (task_gen) {
             task_msgs.back().text += e.text;
+          } else if (active >= 0 && theming) {
+            msgs[active].text += e.text;
           } else if (active >= 0) {
             Message &m = msgs[active];
             if (m.text.empty()) {
@@ -5891,6 +6250,14 @@ struct App {
         case LlmEvent::Done:
           if (task_gen) {
             task_done(e.text);
+          } else if (active >= 0 && theming) {
+            std::string raw = msgs[active].text;
+            clear_sel();
+            msgs.erase(msgs.begin() + active);
+            active = -1;
+            dirty = true;
+            if (pausing) pausing = false, stopped = true;
+            theme_done(raw);
           } else if (active >= 0 && pausing && !stopped) {
             clear_sel();
             msgs.erase(msgs.begin() + active);
@@ -6193,7 +6560,10 @@ struct App {
       int base = y + (lh - big.height) / 2 + big.asc;
       size_t k = 0;
       for (; k < l.cps.size() && l.ends[k] <= m.shown; k++)
-        if (l.cps[k] != ' ') cv.glyph(big, l.cps[k], text_x + (int)k * big.adv, base, col);
+        if (l.cps[k] != ' ') {
+          if (theme.shadow) cv.glyph(big, l.cps[k], text_x + (int)k * big.adv + u(2), base + u(2), Canvas::mix(kBg, 0, 150));
+          cv.glyph(big, l.cps[k], text_x + (int)k * big.adv, base, col);
+        }
       if (li == tip && role == Role::Assistant && (l.msg == active || m.shown < m.view.size()) &&
           (int)(time_s * 3) % 2 == 0) {
         int c0 = std::max(base - big.asc, top), c1 = std::min(base, view_h);
@@ -6216,7 +6586,8 @@ struct App {
     if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
-    if (active >= 0) {
+    if (active >= 0 && theming) status = "designing a " + theme_want + " theme...  (Esc to stop)";
+    else if (active >= 0) {
       std::string p = action_progress(msgs[active].text);
       if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
     }
@@ -6253,7 +6624,15 @@ struct App {
     max_bw = icon + u(8) + 14 * small.adv + u(16);
     max_bx = W - u(14) - max_bw;
     max_by = view_h + u(3);
-    cv.text(small, status, u(18), view_h + u(22), kDim, max_bx - u(10));
+    rev_bw = 0;
+    if (styled()) {
+      rev_bw = 11 * small.adv + u(16);
+      rev_bx = max_bx - u(8) - rev_bw;
+      cv.round_rect(rev_bx, max_by, rev_bw, max_bh, u(8), kDim);
+      cv.round_rect(rev_bx + 1, max_by + 1, rev_bw - 2, max_bh - 2, u(8) - 1, kBox);
+      cv.text(small, "Revert look", rev_bx + u(8), max_by + (max_bh - small.height) / 2 + small.asc, kGreen);
+    }
+    cv.text(small, status, u(18), view_h + u(22), kDim, (rev_bw ? rev_bx : max_bx) - u(10));
     cv.round_rect(max_bx, max_by, max_bw, max_bh, u(8), kDim);
     cv.round_rect(max_bx + 1, max_by + 1, max_bw - 2, max_bh - 2, u(8) - 1, kBox);
     int ix = max_bx + u(8), iy = max_by + (max_bh - icon) / 2;
@@ -6272,7 +6651,13 @@ struct App {
 
     int bx = u(14), by = view_h + u(32), bw = W - 2 * bx, bh = u(46);
     int rad = u(16), edge = std::max(1, u(2)), pad = u(18);
-    cv.round_rect(bx, by, bw, bh, rad, kGreen);
+    uint32_t rim = theme.on() ? theme.accent : kGreen;
+    if (theme.on() && theme.shape == "double") {
+      cv.rect(bx - u(4), by - u(4), bw + u(8), bh + u(8), theme.accent2);
+      cv.rect(bx - u(3), by - u(3), bw + u(6), bh + u(6), kBg);
+    }
+    if (theme.on() && theme.shape == "pixel") cv.round_rect(bx + u(4), by + u(4), bw, bh, rad, Canvas::mix(kBg, 0, 140));
+    cv.round_rect(bx, by, bw, bh, rad, rim);
     cv.round_rect(bx + edge, by + edge, bw - 2 * edge, bh - 2 * edge, rad - edge, kBox);
     int base = by + (bh - small.height) / 2 + small.asc;
     int x = cv.text(small, "> ", bx + pad, base, kGreen);
@@ -6899,11 +7284,13 @@ struct App {
           run("Sign-in history", "/remote history");
         }
         if (more("Style")) {
+          fill("New theme", "/theme ");
+          stay("Revert look", "/revert");
+          stay("Default look", "/revert default");
           fill("Foreground color", "/foreground color ");
           fill("Background color", "/background color ");
           fill("Font", "/foreground font ");
           fill("Font size", "/font size ");
-          sure("Reset style", "/style reset");
           for (size_t i = 0; i < drawer_fonts.size() && i < 8; i++)
             stay(drawer_fonts[i], "/foreground font " + drawer_fonts[i], store.cfg.get("font") == drawer_fonts[i]);
         }
@@ -6920,6 +7307,7 @@ struct App {
 
   // A folder hanging from the top edge: side and bottom borders with rounded bottom corners.
   void folder(int x, int w, int h, int r, uint32_t edge, uint32_t fill) {
+    if (cv.shape == 2) r = std::min(std::min(w, h) / 2, std::max(r * 2, 12));
     cv.round_rect(x, -r - 2, w, h + r + 2, r, edge);
     cv.round_rect(x + 1, -r - 2, w - 2, h + r + 1, r - 1, fill);
   }
@@ -7106,7 +7494,8 @@ struct App {
   void draw() {
     if (kBg) std::fill(cv.px, cv.px + (size_t)W * H, kBg);
     else std::memset(cv.px, 0, (size_t)W * H * 4);
-    draw_rain();
+    if (theme.on()) draw_theme();
+    else draw_rain();
     draw_chat();
     draw_persona();
     draw_preview();
@@ -7561,6 +7950,8 @@ struct App {
           "/foreground font <name>  change the font\n"
           "/font size <n>     change the text size (12-48, default 26)\n"
           "/style [reset]     show or reset colors and font\n"
+          "/theme <idea>      restyle DAN creatively, such as /theme Mario\n"
+          "/revert [default]  go back to the previous or default look\n"
           "/background run on|off  keep tasks running after the window is closed\n"
           "/notify on|off     desktop notifications when tasks finish\n"
           "/gpu on|off        optional GPU acceleration\n"
@@ -7998,7 +8389,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -8011,6 +8402,7 @@ struct App {
         {"/foreground", {"color", "font", "reset"}},
         {"/background", {"color", "reset", "run"}},
         {"/font", {"reset", "size"}},
+        {"/revert", {"default"}},
         {"/style", {"reset"}},
         {"/workflow", {"add", "delete", "edit", "list", "new", "run", "show", "stop"}},
         {"/skill", {"auto", "delete", "edit", "list", "new", "none", "off", "on", "open", "show", "use", "when"}},
@@ -8073,6 +8465,11 @@ struct App {
   void submit(bool priority = false) {
     std::string line = trim(input);
     if (line.empty()) return;
+    if (lower(line.substr(0, line.find(' '))) == "/revert") {
+      input.clear();
+      cursor = 0;
+      return revert_look(line.size() > 7 ? trim(line.substr(7)) : "");
+    }
     if (lower(line.substr(0, 5)) == "/now " && !trim(line.substr(5)).empty()) {
       line = trim(line.substr(5));
       priority = true;
@@ -8150,6 +8547,10 @@ struct App {
     for (auto &m : msgs) m.shown = m.view.size();
     if (command(line)) return;
 
+    std::string th = flow_step || !attachment.empty() ? "" : theme_request(line);
+    if (th == "\x01revert") return revert_look("");
+    if (th == "\x01" "default") return revert_look("default");
+    if (!th.empty()) return start_theme(th);
     std::string f = find_query(line);
     if (!f.empty()) return find_command(f);
     std::string lv = lower(line);
@@ -8480,6 +8881,11 @@ struct App {
         switch (e.type) {
           case KeyPress: key(e.xkey); break;
           case ButtonPress:
+            if (e.xbutton.button == Button1 && rev_bw && e.xbutton.x >= rev_bx && e.xbutton.x < rev_bx + rev_bw && e.xbutton.y >= max_by &&
+                e.xbutton.y < max_by + max_bh) {
+              revert_look("");
+              break;
+            }
             if (e.xbutton.button == Button1 && on_max_button(e.xbutton.x, e.xbutton.y)) {
               toggle_maximize();
               break;
