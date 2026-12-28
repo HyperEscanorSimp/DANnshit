@@ -9,6 +9,7 @@
 #include "custom.h"
 #include "persona.h"
 #include "brave.h"
+#include "editor.h"
 #include "train.h"
 #include "llm.h"
 #include "models.h"
@@ -618,6 +619,7 @@ struct App {
   bool bg_on() const { return store.cfg.get("background") == "on"; }
 
   void close_window() {
+    if (!bg_on() && keep_unsaved()) return;
     if (!bg_on() || !claim_instance(store.data_dir)) {
       running = false;
       return;
@@ -3230,6 +3232,7 @@ struct App {
     for (std::string line; std::getline(in, line);) {
       std::string p = uri_path(line);
       if (p.empty()) continue;
+      if (editing) return open_code(p);
       if (busy() || task_id) {
         Waiting w;
         w.input = "/upload " + p;
@@ -4274,8 +4277,10 @@ struct App {
     picker = std::thread([this, z, title, filter] {
       std::string out;
       const char *home = std::getenv("HOME");
-      int rc = capture({z, "--file-selection", "--title=" + title, "--file-filter=" + filter, "--file-filter=All files | *",
-                        std::string("--filename=") + (home ? home : "/") + "/"}, out);
+      std::vector<std::string> args = {z, "--file-selection", "--title=" + title};
+      if (!filter.empty()) args.push_back("--file-filter=" + filter), args.push_back("--file-filter=All files | *");
+      args.push_back(std::string("--filename=") + (home ? home : "/") + "/");
+      int rc = capture(args, out);
       out = rc == 0 ? trim(out) : "";
       size_t nl = out.find_last_of('\n');
       picked = nl == std::string::npos ? out : out.substr(nl + 1);
@@ -6234,7 +6239,7 @@ struct App {
         case LlmEvent::Piece:
           if (task_gen) {
             task_msgs.back().text += e.text;
-          } else if (active >= 0 && theming) {
+          } else if (active >= 0 && (theming || coding)) {
             msgs[active].text += e.text;
           } else if (active >= 0) {
             Message &m = msgs[active];
@@ -6250,6 +6255,14 @@ struct App {
         case LlmEvent::Done:
           if (task_gen) {
             task_done(e.text);
+          } else if (active >= 0 && coding) {
+            std::string raw = msgs[active].text;
+            clear_sel();
+            msgs.erase(msgs.begin() + active);
+            active = -1;
+            dirty = true;
+            if (pausing) pausing = false, stopped = true;
+            code_done(raw, e.text);
           } else if (active >= 0 && theming) {
             std::string raw = msgs[active].text;
             clear_sel();
@@ -6365,7 +6378,7 @@ struct App {
     if (!up.empty()) quiet_notice(up);
     if (installed) restart_at = time_s + 2;
     if (restart_at >= 0 && time_s >= restart_at && !task_id && !busy() && waiting.empty() && urgent.empty() &&
-        input.empty() && !dl.active() && !picking && !listing) {
+        input.empty() && !dl.active() && !picking && !listing && !ed.modified()) {
       restart = true;
       running = false;
       return;
@@ -6586,7 +6599,8 @@ struct App {
     if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
-    if (active >= 0 && theming) status = "designing a " + theme_want + " theme...  (Esc to stop)";
+    if (active >= 0 && coding) status = "writing a code suggestion...  (Esc to stop)";
+    else if (active >= 0 && theming) status = "designing a " + theme_want + " theme...  (Esc to stop)";
     else if (active >= 0) {
       std::string p = action_progress(msgs[active].text);
       if (!p.empty()) status = p + eta_text() + "  (Esc to stop)";
@@ -6663,9 +6677,9 @@ struct App {
     int x = cv.text(small, "> ", bx + pad, base, kGreen);
     int avail = (bx + bw - pad - x) / small.adv;
     if (input.empty()) {
-      cv.text(small, building ? "Type a workflow step and press Enter. Empty Enter saves." : task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
+      cv.text(small, editing ? (ed.path.empty() ? "Type /code <path> to open a file" : "Ask AI to change the selected code...  (Ctrl+L switches focus)") : building ? "Type a workflow step and press Enter. Empty Enter saves." : task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
               base, kHint, bx + bw - pad);
-      if ((int)(time_s * 2) % 2 == 0) cv.rect(x, base - small.asc, 2, small.height, kGreen);
+      if ((int)(time_s * 2) % 2 == 0 && !(editing && ed_focus)) cv.rect(x, base - small.asc, 2, small.height, kGreen);
       return;
     }
     std::vector<uint32_t> cps;
@@ -6681,7 +6695,7 @@ struct App {
     int start = std::max(0, ci - avail + 1);
     for (int i = start; i < (int)cps.size() && i - start < avail; i++)
       cv.glyph(small, cps[i], x + (i - start) * small.adv, base, kGreen);
-    if ((int)(time_s * 2) % 2 == 0) cv.rect(x + (ci - start) * small.adv, base - small.asc, 2, small.height, kGreen);
+    if ((int)(time_s * 2) % 2 == 0 && !(editing && ed_focus)) cv.rect(x + (ci - start) * small.adv, base - small.asc, 2, small.height, kGreen);
   }
 
   void draw_confirm() {
@@ -7029,6 +7043,7 @@ struct App {
         fill("Make music", "/music ");
         if (!last_audio.empty()) run("Replay last audio", "/sound play");
         run("Upload a file", "/upload");
+        run("Code editor", "/code");
         if (!attachment.empty()) run("Remove attachment", "/upload cancel");
         fill("Web search", "/web ");
         if (more("Brave")) {
@@ -7423,6 +7438,425 @@ struct App {
     }
   }
 
+  // ---------- Code editor ----------
+
+  Editor ed;
+  bool editing = false, ed_focus = true, ed_drag = false, coding = false, ed_discard = false;
+  int ed_top = 0, ed_left = 0;
+  std::string ed_note;
+  std::vector<Btn> ed_btns;
+  // The model's suggested replacement for ed.text[sug_a, sug_b).
+  bool suggesting = false;
+  size_t sug_a = 0, sug_b = 0;
+  std::string sug, sug_old;
+  int sug_top = 0;
+
+  void show_editor(bool on) {
+    editing = on;
+    ed_focus = on && !ed.path.empty();
+    ed_drag = false;
+    close_drawer();
+  }
+
+  void open_code(const std::string &given) {
+    if (coding) return show_editor(true), void(ed_note = "Wait for the suggestion, or press Esc to stop it.");
+    std::string g = trim(given);
+    if (g.size() > 1 && (g[0] == '"' || g[0] == '\'') && g.back() == g[0]) g = g.substr(1, g.size() - 2);
+    std::string p = expand_path(g);
+    if (!p.empty() && p[0] != '/') p = expand_path("~/") + p;
+    if (ed.modified() && !ed_discard) {
+      ed_discard = true;
+      show_editor(true);
+      ed_note = "Unsaved changes. Save first, or open again to discard them.";
+      return;
+    }
+    ed_discard = false;
+    std::string err;
+    if (!ed.open(p, err)) {
+      if (editing) ed_note = err;
+      else notice(err);
+      return;
+    }
+    suggesting = quit_asked = ed_force = false;
+    ed_top = ed_left = 0;
+    ed_note = file_exists(ed.path) ? "" : "New file. Save to create it.";
+    show_editor(true);
+  }
+
+  void pick_code() {
+    if (find_program("zenity").empty()) {
+      show_editor(true);
+      ed_focus = false;
+      edit_in_input("/code ");
+      ed_note = "Type the file's path and press Enter.";
+      return;
+    }
+    pick_file("Open a file", "", "/code ", [this](const std::string &f) { open_code(f); });
+  }
+
+  bool ed_force = false;
+  void save_code() {
+    Editor disk;
+    std::string err;
+    if (!ed_force && !ed.path.empty() && file_exists(ed.path) && disk.open(ed.path, err) && disk.text != ed.saved && disk.text != ed.text) {
+      ed_force = true;
+      ed_note = "The file changed on disk. Save again to overwrite it.";
+      return;
+    }
+    std::string e = ed.save();
+    ed_discard = quit_asked = ed_force = false;
+    ed_note = e.empty() ? "Saved " + base_name(ed.path) + "." : e;
+  }
+
+  bool ask_code(const std::string &ask) {
+    auto no = [&](const char *m) { ed_note = m; return false; };
+    if (ed.path.empty()) return no("Open a file first.");
+    if (suggesting) return no("Accept or reject the suggestion first.");
+    if (busy() || task_id) return no("Wait for DAN to finish first.");
+    if (llm->state() != LlmState::Ready) return no("Load a model first.");
+    size_t a = ed.from(), b = ed.to();
+    if (a == b) a = ed.line_start(a), b = ed.line_end(b);
+    if (trim(ed.text.substr(a, b - a)).empty()) return no("Select the code you want help with.");
+    size_t room = (size_t)std::max(600, store.cfg.context);
+    if (b - a > room) return no("That section is too long. Select a smaller part.");
+    sug_a = a, sug_b = b, sug_old = ed.text.substr(a, b - a);
+    size_t ctx = std::min<size_t>(800, room / 4);
+    size_t ca = a > ctx ? a - ctx : 0, cb = std::min(ed.text.size(), b + ctx);
+    while (ca < a && ((unsigned char)ed.text[ca] & 0xC0) == 0x80) ca++;
+    while (cb > b && cb < ed.text.size() && ((unsigned char)ed.text[cb] & 0xC0) == 0x80) cb--;
+    std::string before = ed.text.substr(ca, a - ca), after = ed.text.substr(b, cb - b);
+    begin_chat(false, false);
+    coding = true;
+    stopped = false;
+    ed_note.clear();
+    llm->generate("You are a careful coding assistant. Rewrite the given section of code as asked. Keep its indentation and style. "
+                  "Output only the rewritten section in one fenced code block, with no explanation.",
+                  {{Role::User, code_prompt(base_name(ed.path), before, sug_old, after, ask.substr(0, 1000)), 0, ""}}, false,
+                  std::min(store.cfg.context / 2, std::max(512, (int)sug_old.size() / 2 + 256) + (store.cfg.think ? 512 : 0)));
+    msgs.push_back({Role::Assistant, "", 0, ""});
+    active = (int)msgs.size() - 1;
+    ed_focus = true;
+    dirty = true;
+    return true;
+  }
+
+  void send_code() {
+    if (ask_code(trim(input))) input.clear(), cursor = 0;
+  }
+
+  void code_done(const std::string &raw, const std::string &err) {
+    coding = false;
+    if (stopped) return void(ed_note = "Stopped.");
+    if (!err.empty()) return void(ed_note = err);
+    if (llm->truncated()) return void(ed_note = "The suggestion was cut off. Select a smaller part.");
+    std::string r = code_reply(visible_text(raw, false), sug_old);
+    if (r.empty()) return void(ed_note = "DAN gave no suggestion. Try asking again.");
+    if (r == sug_old) return void(ed_note = "DAN suggested no changes.");
+    sug = r;
+    suggesting = true;
+    sug_top = 0;
+    ed_note = "Review the suggestion. Ctrl+Enter accepts, Esc rejects.";
+  }
+
+  void settle_code(bool yes) {
+    if (!suggesting) return;
+    suggesting = false;
+    if (yes && ed.text.compare(sug_a, sug_b - sug_a, sug_old) == 0) {
+      ed.replace(sug_a, sug_b, sug);
+      ed.anchor = sug_a;
+      ed_note = "Applied the change. Ctrl+S saves, Ctrl+Z undoes.";
+      ed_follow();
+    } else ed_note = yes ? "The code changed, so the suggestion was dropped." : "Rejected the suggestion.";
+    ed_focus = true;
+  }
+
+  bool quit_asked = false;
+  bool keep_unsaved() {
+    if (!ed.modified() || quit_asked) return false;
+    quit_asked = true;
+    show_editor(true);
+    ed_note = "Unsaved changes. Save, or quit again to discard them.";
+    return true;
+  }
+
+  void code_command(const std::string &arg) {
+    std::string a = lower(arg);
+    if (a.empty()) return show_editor(true);
+    if (a == "close" || a == "off") return show_editor(false);
+    if (a == "open") return pick_code();
+    if (a == "save") return show_editor(true), save_code();
+    if (a == "accept" || a == "reject") return show_editor(true), settle_code(a == "accept");
+    if (a.rfind("ask ", 0) == 0) return show_editor(true), void(ask_code(trim(arg.substr(4))));
+    open_code(arg);
+  }
+
+  int ed_y0() const { return bar_h() + u(40); }
+  int ed_row() const { return small.height + u(4); }
+  int ed_rows() const { return std::max(1, (view_h - ed_y0() - u(6)) / ed_row()); }
+  int ed_x0() const { return u(14) + (int)(std::to_string(ed.lines()).size() + 2) * small.adv; }
+  int ed_cols() const { return std::max(8, (W - ed_x0() - u(12)) / small.adv); }
+
+  void ed_follow() {
+    int l = ed.line_of(ed.cur), c = ed.col_of(ed.cur);
+    if (l < ed_top) ed_top = l;
+    if (l >= ed_top + ed_rows()) ed_top = l - ed_rows() + 1;
+    if (c < ed_left) ed_left = c;
+    if (c >= ed_left + ed_cols()) ed_left = c - ed_cols() + 1;
+  }
+
+  size_t ed_hit(int x, int y) const {
+    int l = std::clamp(ed_top + (y - ed_y0()) / ed_row(), 0, ed.lines() - 1);
+    int c = ed_left + std::max(0, (x - ed_x0() + small.adv / 2) / small.adv);
+    return ed.at_col(ed.line_at(l), c);
+  }
+
+  void ed_button(const std::string &label, const std::string &cmd, int &x, int y, bool strong = false) {
+    Btn b;
+    b.label = label, b.cmd = cmd, b.h = u(26), b.w = glyphs(label) * small.adv + u(16), b.y = y;
+    x -= b.w;
+    b.x = x;
+    x -= u(6);
+    bool hot = b.hit(hover_x, hover_y);
+    cv.round_rect(b.x, b.y, b.w, b.h, u(6), strong || hot ? kGreen : kEdge);
+    if (!strong) cv.round_rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, u(6) - 1, kBox);
+    cv.text(small, label, b.x + u(8), b.y + (b.h - small.height) / 2 + small.asc, strong ? kBg : kGreen);
+    ed_btns.push_back(b);
+  }
+
+  // Draws one line of code with light keyword, string and comment coloring.
+  void code_line(const std::string &s, size_t a, size_t e, int x0, int y, int left, int width, uint32_t base_col) {
+    static const char *kw[] = {"if", "else", "for", "while", "return", "def", "class", "function", "const", "let", "var", "import",
+                               "from", "int", "void", "bool", "auto", "struct", "public", "private", "static", "new", "true", "false",
+                               "None", "null", "try", "except", "catch", "in", "and", "or", "not", "fn", "func", "switch", "case", "break"};
+    int base = y + (ed_row() - small.height) / 2 + small.asc, c = 0;
+    uint32_t col = base_col;
+    char quote = 0;
+    bool comment = false;
+    for (size_t i = a; i < e;) {
+      size_t at = i;
+      uint32_t cp = next_cp(s, i);
+      if (cp == '\t') {
+        c = (c / 4 + 1) * 4;
+        continue;
+      }
+      if (!comment && !quote) {
+        char ch = s[at];
+        if ((ch == '/' && at + 1 < e && s[at + 1] == '/') || (ch == '#' && (at == a || s[at - 1] == ' ' || s[at - 1] == '\t'))) comment = true;
+        else if (ch == '"' || ch == '\'' || ch == '`') quote = ch, col = kNotice;
+        else if (std::isalpha((unsigned char)ch) && (at == a || !(std::isalnum((unsigned char)s[at - 1]) || s[at - 1] == '_'))) {
+          size_t k = at;
+          while (k < e && (std::isalnum((unsigned char)s[k]) || s[k] == '_')) k++;
+          std::string w = s.substr(at, k - at);
+          col = base_col;
+          for (const char *x : kw)
+            if (w == x) col = kTool;
+        } else if (std::isdigit((unsigned char)ch) && (at == a || !std::isalnum((unsigned char)s[at - 1]))) col = kUser;
+        else if (!(std::isalnum((unsigned char)ch) || ch == '_')) col = base_col;
+      } else if (quote && s[at] == quote && s[at - 1] != '\\') {
+        quote = 0;
+        if (c >= left && c < left + width) cv.glyph(small, cp, x0 + (c - left) * small.adv, base, kNotice);
+        col = base_col, c++;
+        continue;
+      }
+      if (c >= left + width) break;
+      if (c >= left && cp != ' ') cv.glyph(small, cp, x0 + (c - left) * small.adv, base, comment ? kDim : col);
+      c++;
+    }
+  }
+
+  void draw_editor() {
+    cv.rect(0, bar_h(), W, view_h - bar_h(), kBg);
+    ed_btns.clear();
+    int ty = bar_h() + u(6), x = W - u(12);
+    ed_button("Close", "close", x, ty);
+    if (suggesting) {
+      ed_button("Reject", "reject", x, ty);
+      ed_button("Accept", "accept", x, ty, true);
+    } else if (coding) {
+      ed_button("Stop", "stop", x, ty);
+    } else {
+      if (!ed.path.empty()) {
+        ed_button("Ask AI", "ask", x, ty, ed.selected());
+        ed_button("Save", "save", x, ty);
+      }
+      ed_button("Open", "open", x, ty);
+    }
+    std::string title = ed.path.empty() ? "Code editor" : base_name(ed.path) + (ed.modified() ? " *" : "");
+    int tb = ty + (u(26) - small.height) / 2 + small.asc;
+    int tx = cv.text(small, title, u(14), tb, kGreen, x);
+    if (!ed_note.empty()) cv.text(small, "  " + ed_note, tx, tb, kNotice, x);
+    cv.rect(0, ed_y0() - u(4), W, 1, kSep);
+    int y0 = ed_y0(), rh = ed_row(), rows = ed_rows(), x0 = ed_x0(), width = ed_cols();
+    if (ed.path.empty()) {
+      cv.text(small, "Open a file to edit it, or type /code <path> below.", u(14), y0 + small.asc + u(8), kDim, W - u(12));
+      return;
+    }
+    if (suggesting) {
+      std::vector<std::pair<char, std::string>> v;
+      auto add = [&](char k, const std::string &t) {
+        std::istringstream in(t);
+        for (std::string l; std::getline(in, l);) v.push_back({k, l});
+      };
+      int la = ed.line_of(sug_a), lb = ed.line_of(sug_b);
+      size_t pre = ed.line_at(std::max(0, la - 3)), post = ed.line_at(lb + 4);
+      if (lb + 4 >= ed.lines()) post = ed.text.size();
+      size_t rest = sug_b < post && ed.text[sug_b] == '\n' ? sug_b + 1 : sug_b;
+      add(' ', ed.text.substr(pre, sug_a - pre));
+      add('-', sug_old), add('+', sug);
+      add(' ', ed.text.substr(rest, post - rest));
+      sug_top = std::clamp(sug_top, 0, std::max(0, (int)v.size() - rows));
+      uint32_t del = Canvas::mix(kBg, 0xE04040, 50), ins = Canvas::mix(kBg, 0x30C060, 50);
+      for (int i = 0; i < rows && sug_top + i < (int)v.size(); i++) {
+        auto &l = v[sug_top + i];
+        int y = y0 + i * rh;
+        if (l.first != ' ') {
+          cv.rect(0, y, W, rh, l.first == '-' ? del : ins);
+          cv.glyph(small, l.first, u(14), y + (rh - small.height) / 2 + small.asc, kGreen);
+        }
+        code_line(l.second, 0, l.second.size(), u(14) + 3 * small.adv, y, 0, (W - u(40)) / small.adv, kGreen);
+      }
+      return;
+    }
+    int total = ed.lines();
+    ed_top = std::clamp(ed_top, 0, std::max(0, total - 1));
+    size_t at = ed.line_at(ed_top), sa = ed.from(), sb = ed.to();
+    for (int i = 0; i < rows && ed_top + i < total; i++) {
+      size_t e = ed.line_end(at);
+      int y = y0 + i * rh;
+      std::string num = std::to_string(ed_top + i + 1);
+      cv.text(small, num, x0 - (int)(num.size() + 1) * small.adv, y + (rh - small.height) / 2 + small.asc, kDim);
+      if (sa < sb && sa <= e && sb > at) {
+        int c0 = std::max(0, ed.col_of(std::max(sa, at)) - ed_left), c1 = std::min(width, ed.col_of(std::min(sb, e)) - ed_left + (sb > e ? 1 : 0));
+        if (c1 > c0) cv.rect(x0 + c0 * small.adv, y, (c1 - c0) * small.adv, rh, kSel);
+      }
+      code_line(ed.text, at, e, x0, y, ed_left, width, kGreen);
+      if (ed_focus && ed.cur >= at && ed.cur <= e && (int)(time_s * 2) % 2 == 0) {
+        int c = ed.col_of(ed.cur) - ed_left;
+        if (c >= 0 && c <= width) cv.rect(x0 + c * small.adv, y + u(2), 2, rh - u(4), kGreen);
+      }
+      at = e + 1;
+    }
+  }
+
+  void ed_action(const std::string &c) {
+    if (c == "close") show_editor(false);
+    else if (c == "open") pick_code();
+    else if (c == "save") save_code();
+    else if (c == "accept") settle_code(true);
+    else if (c == "reject") settle_code(false);
+    else if (c == "stop") stop_reply();
+    else if (c == "ask") {
+      if (!trim(input).empty() && trim(input)[0] != '/') send_code();
+      else ed_focus = false, ed_note = "Type what you want changed below and press Enter.";
+    }
+  }
+
+  bool ed_click(int x, int y, unsigned button, unsigned state) {
+    if (y >= view_h) {
+      if (button == Button1) ed_focus = false;
+      return true;
+    }
+    if (button == Button4 || button == Button5) {
+      int d = button == Button4 ? -3 : 3;
+      if (suggesting) sug_top = std::max(0, sug_top + d);
+      else ed_top = std::clamp(ed_top + d, 0, std::max(0, ed.lines() - 1));
+      return true;
+    }
+    if (button != Button1) return true;
+    for (auto &b : ed_btns)
+      if (b.hit(x, y)) {
+        std::string c = b.cmd;
+        ed_action(c);
+        return true;
+      }
+    if (y < ed_y0() || ed.path.empty() || suggesting) return true;
+    ed_focus = true;
+    ed.move(ed_hit(x, y), state & ShiftMask);
+    ed_drag = true;
+    return true;
+  }
+
+  // Handles a key for the editor. Returns false to let the input box have it.
+  bool ed_key(KeySym ks, unsigned state, const std::string &typed) {
+    bool ctrl = state & ControlMask, shift = state & ShiftMask;
+    if (ks == XK_Escape && drawer < 0) {
+      if (coding) stop_reply();
+      else if (suggesting) settle_code(false);
+      else if (ed.selected()) ed.move(ed.cur, false);
+      else if (!ed_focus) ed_focus = true;
+      else return false;
+      return true;
+    }
+    if (ctrl && ks == XK_s) return save_code(), true;
+    if (ctrl && (ks == XK_l || ks == XK_k)) return ed_focus = !ed_focus, true;
+    if (ctrl && ks == XK_o) return pick_code(), true;
+    if (suggesting && ctrl && (ks == XK_Return || ks == XK_KP_Enter)) return settle_code(true), true;
+    if (!ed_focus) {
+      if ((ks == XK_Return || ks == XK_KP_Enter) && !trim(input).empty() && trim(input)[0] != '/') {
+        send_code();
+        return true;
+      }
+      if (ks == XK_Return || ks == XK_KP_Enter) {
+        std::string c = lower(trim(input).substr(0, trim(input).find(' ')));
+        if (c == "/code" || c == "/edit") {
+          std::string line = trim(input);
+          input.clear(), cursor = 0;
+          code_command(line.size() > 5 ? trim(line.substr(5)) : "");
+          return true;
+        }
+        if (!c.empty() && c != "/revert" && c != "/theme" && c != "/quit" && c != "/exit") show_editor(false);
+      }
+      if (!ctrl && (ks == XK_Up || ks == XK_Down || ks == XK_Page_Up || ks == XK_Page_Down)) return true;
+      return false;
+    }
+    if (ctrl && ks == XK_q) return false;
+    if (drawer >= 0) return false;
+    if (ed.path.empty()) return ed_focus = false, false;
+    if (suggesting || coding) {
+      if (suggesting && (ks == XK_Up || ks == XK_Down)) sug_top = std::max(0, sug_top + (ks == XK_Up ? -1 : 1));
+      if (suggesting && (ks == XK_Page_Up || ks == XK_Page_Down)) sug_top = std::max(0, sug_top + (ks == XK_Page_Up ? -ed_rows() : ed_rows()));
+      if (coding && ctrl && ks == XK_c) stop_reply();
+      return true;
+    }
+    if (ks == XK_Shift_L || ks == XK_Shift_R || ks == XK_Control_L || ks == XK_Control_R || ks == XK_Alt_L || ks == XK_Alt_R) return true;
+    ed_discard = quit_asked = false;
+    if (ctrl) {
+      switch (ks) {
+        case XK_a: ed.anchor = 0, ed.cur = ed.text.size(); return true;
+        case XK_c: if (ed.selected()) copy_text(ed.selection()); return true;
+        case XK_x: if (ed.selected()) copy_text(ed.selection()), ed.insert(""); break;
+        case XK_v: XConvertSelection(dpy, clipboard, utf8, paste_prop, win, CurrentTime); return true;
+        case XK_z: case XK_Z: shift ? ed.step_fwd() : ed.step_back(); break;
+        case XK_y: ed.step_fwd(); break;
+        case XK_Home: ed.move(0, shift); break;
+        case XK_End: ed.move(ed.text.size(), shift); break;
+        case XK_Return: case XK_KP_Enter: ed_action("ask"); return true;
+        default: return true;
+      }
+      ed_follow();
+      return true;
+    }
+    switch (ks) {
+      case XK_Left: ed.move(ed.selected() && !shift ? ed.from() : prev_cp(ed.text, ed.cur), shift); break;
+      case XK_Right: ed.move(ed.selected() && !shift ? ed.to() : fwd_cp(ed.text, ed.cur), shift); break;
+      case XK_Up: ed.vertical(-1, shift); break;
+      case XK_Down: ed.vertical(1, shift); break;
+      case XK_Page_Up: ed.vertical(-ed_rows(), shift); break;
+      case XK_Page_Down: ed.vertical(ed_rows(), shift); break;
+      case XK_Home: ed.move(ed.line_start(ed.cur), shift); break;
+      case XK_End: ed.move(ed.line_end(ed.cur), shift); break;
+      case XK_BackSpace: ed.backspace(); break;
+      case XK_Delete: ed.erase_next(); break;
+      case XK_Return: case XK_KP_Enter: ed.newline(); break;
+      case XK_Tab: ed.indent(); break;
+      default:
+        if (typed.empty() || (unsigned char)typed[0] < 32 || typed[0] == 127) return true;
+        ed.insert(typed);
+    }
+    ed_follow();
+    return true;
+  }
+
   void run_button(const std::string &cmd) {
     std::string keep = input;
     size_t kc = cursor;
@@ -7468,10 +7902,11 @@ struct App {
       armed.clear();
       if (c.kind == Btn::Fill) {
         close_drawer();
+        editing = false;
         edit_in_input(c.cmd);
         return true;
       }
-      if (c.kind != Btn::Stay) close_drawer();
+      if (c.kind != Btn::Stay) close_drawer(), editing = false;
       run_button(c.cmd);
       return true;
     }
@@ -7494,10 +7929,13 @@ struct App {
   void draw() {
     if (kBg) std::fill(cv.px, cv.px + (size_t)W * H, kBg);
     else std::memset(cv.px, 0, (size_t)W * H * 4);
-    if (theme.on()) draw_theme();
-    else draw_rain();
-    draw_chat();
-    draw_persona();
+    if (editing) draw_editor();
+    else {
+      if (theme.on()) draw_theme();
+      else draw_rain();
+      draw_chat();
+      draw_persona();
+    }
     draw_preview();
     draw_drawers();
     draw_input();
@@ -7950,6 +8388,7 @@ struct App {
           "/foreground font <name>  change the font\n"
           "/font size <n>     change the text size (12-48, default 26)\n"
           "/style [reset]     show or reset colors and font\n"
+          "/code [path]       open the code editor\n"
           "/theme <idea>      restyle DAN creatively, such as /theme Mario\n"
           "/revert [default]  go back to the previous or default look\n"
           "/background run on|off  keep tasks running after the window is closed\n"
@@ -8017,6 +8456,8 @@ struct App {
       }
     } else if (cmd == "/profile") {
       profile_command(arg);
+    } else if (cmd == "/code" || cmd == "/edit") {
+      code_command(arg);
     } else if (cmd == "/brave") {
       brave_command(arg);
     } else if (cmd == "/persona" || cmd == "/character") {
@@ -8388,7 +8829,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -8423,6 +8864,7 @@ struct App {
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
+        {"/code", {"accept", "ask", "close", "open", "reject", "save"}},
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
@@ -8469,6 +8911,11 @@ struct App {
       input.clear();
       cursor = 0;
       return revert_look(line.size() > 7 ? trim(line.substr(7)) : "");
+    }
+    if (!confirming && (lower(line) == "/quit" || lower(line) == "/exit") && keep_unsaved()) {
+      input.clear();
+      cursor = 0;
+      return;
     }
     if (lower(line.substr(0, 5)) == "/now " && !trim(line.substr(5)).empty()) {
       line = trim(line.substr(5));
@@ -8547,6 +8994,8 @@ struct App {
     for (auto &m : msgs) m.shown = m.view.size();
     if (command(line)) return;
 
+    std::string cf = flow_step || !attachment.empty() ? "" : code_request(line);
+    if (!cf.empty()) return code_command(cf == "." ? "" : cf);
     std::string th = flow_step || !attachment.empty() ? "" : theme_request(line);
     if (th == "\x01revert") return revert_look("");
     if (th == "\x01" "default") return revert_look("default");
@@ -8648,6 +9097,7 @@ struct App {
       }
       return;
     }
+    if (editing && ed_key(ks, e.state, n > 0 ? std::string(buf, n) : "")) return;
     if (ctrl) {
       switch (ks) {
         case XK_v: XConvertSelection(dpy, clipboard, utf8, paste_prop, win, CurrentTime); return;
@@ -8684,7 +9134,7 @@ struct App {
         case XK_o:
           if (!busy() && !task_id) choose_model();
           return;
-        case XK_q: running = false; return;
+        case XK_q: if (!keep_unsaved()) running = false; return;
         case XK_Return:
         case XK_KP_Enter: {
           std::string line = trim(input);
@@ -8770,7 +9220,13 @@ struct App {
       if (fmt == 8) {
         std::string t((char *)data, n);
         if (drop) dropped(t);
-        else insert(t);
+        else if (editing && ed_focus && !ed.path.empty() && !suggesting && !coding) {
+          std::string c;
+          for (char ch : t)
+            if (ch != '\r' && (ch == '\n' || ch == '\t' || ((unsigned char)ch >= 32 && ch != 127))) c += ch;
+          ed.insert(c);
+          ed_follow();
+        } else insert(t);
       }
       XFree(data);
     }
@@ -8910,6 +9366,7 @@ struct App {
               break;
             }
             if (drawer_click(e.xbutton.x, e.xbutton.y, e.xbutton.button)) break;
+            if (editing && ed_click(e.xbutton.x, e.xbutton.y, e.xbutton.button, e.xbutton.state)) break;
             if (e.xbutton.button == Button4) scroll_by(-lh * 3.0f);
             if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);
             if (e.xbutton.button == Button1) {
@@ -8932,6 +9389,11 @@ struct App {
           case LeaveNotify: hover_x = hover_y = -1; break;
           case MotionNotify:
             hover_x = e.xmotion.x, hover_y = e.xmotion.y;
+            if (editing && ed_drag) {
+              if (e.xmotion.y < ed_y0()) ed_top = std::max(0, ed_top - 1);
+              else if (e.xmotion.y >= view_h) ed_top = std::min(ed.lines() - 1, ed_top + 1);
+              ed.move(ed_hit(e.xmotion.x, std::clamp(e.xmotion.y, ed_y0(), view_h - 1)), true);
+            }
             if (selecting) {
               // Hold the text still while the user drags over it.
               if (follow) follow = false, resume_follow = true;
@@ -8943,6 +9405,10 @@ struct App {
             }
             break;
           case ButtonRelease:
+            if (e.xbutton.button == Button1 && ed_drag) {
+              ed_drag = false;
+              if (ed.selected()) set_primary(ed.selection());
+            }
             if (e.xbutton.button == Button1 && selecting) {
               selecting = false;
               if (resume_follow) follow = true, resume_follow = false;

@@ -257,6 +257,12 @@ The extension connects only to DAN on this computer (`127.0.0.1:47821`). Pairing
 
 Ask "what is on this page?" or "click Sign in on this page", or use `/brave read`, `/brave click <element>`, `/brave type <element> <text>`, `/brave select <element> <option>`, `/brave enter <element>`, `/brave scroll up|down`, `/brave back` and `/brave reload`. Every action on a page asks for your confirmation. Password and payment fields are never read or filled, and card numbers in page text are hidden. Page content is treated as untrusted.
 
+## Code editor
+
+Choose Code editor in the Actions drawer, type `/code <path>`, or say "open the code editor" to open a small text editor. Open picks a file, and you can drop a file onto the editor. Edit with the usual keys: Shift with the arrow keys or a mouse drag selects, and Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Z and Ctrl+S copy, cut, paste, undo and save.
+
+To get help, select a section, click Ask AI or press Ctrl+L, type what you want in the input box and press Enter. With nothing selected, DAN uses the current line. DAN shows its suggested change, and Accept or Ctrl+Enter applies it while Reject or Esc discards it. Changes reach the file only when you save. `/code close` returns to the chat.
+
 ## Uploads
 
 `/upload` opens a file chooser, and `/upload <path>` attaches a file directly. You can also drop a file onto the window or say "upload ~/notes.txt". Your next message is answered using that file, and pressing Enter on an empty input asks for a summary. Documents can be text, Markdown, HTML, PDF, Word (.docx), OpenDocument, PowerPoint, Excel or EPUB. Images need a vision model. Uploaded content is untrusted, so actions while it is part of the conversation always need your confirmation.

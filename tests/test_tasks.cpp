@@ -19,6 +19,7 @@
 #include "custom.h"
 #include "persona.h"
 #include "brave.h"
+#include "editor.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -410,6 +411,45 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 0);
   s.cpus = 16;
   CHECK(suggest_image(s) == 1);
+}
+
+static void test_editor() {
+  char dir[] = "/tmp/dan-editor-XXXXXX";
+  CHECK(mkdtemp(dir) != nullptr);
+  std::string f = std::string(dir) + "/a.py";
+  std::ofstream(f, std::ios::binary) << "def f():\r\n    return 1\r\n";
+  Editor e;
+  std::string err;
+  CHECK(e.open(f, err) && e.crlf && e.text == "def f():\n    return 1\n" && e.lines() == 3);
+  e.move(e.line_end(0), false);
+  e.newline();
+  e.insert("x = 2");
+  CHECK(e.modified() && e.text == "def f():\n    x = 2\n    return 1\n");
+  CHECK(e.step_back() && e.step_fwd());
+  e.move(e.line_at(1), false);
+  e.move(e.text.size(), true);
+  e.indent();
+  CHECK(e.text == "def f():\n        x = 2\n        return 1\n");
+  CHECK(e.step_back());
+  CHECK(e.save().empty() && !e.modified());
+  std::stringstream o;
+  o << std::ifstream(f, std::ios::binary).rdbuf();
+  CHECK(o.str() == "def f():\r\n    x = 2\r\n    return 1\r\n");
+  e.text = "\tab";
+  CHECK(e.col_of(1) == 4 && e.at_col(0, 5) == 2);
+  std::ofstream(f + "b", std::ios::binary) << std::string("a\0b", 3);
+  CHECK(!e.open(f + "b", err) && !e.open(dir, err));
+  CHECK(e.open(f + "new", err) && e.text.empty());
+  std::filesystem::remove_all(dir);
+  CHECK(code_reply("Sure:\n```py\nreturn 2\n```\n", "    return 1\n") == "    return 2\n");
+  CHECK(code_reply("```\nif x:\n    y()\n```", "  z()") == "  if x:\n      y()");
+  CHECK(code_reply("```\n  a()\n```", "\n  b()") == "\n  a()");
+  CHECK(code_reply("```\n\n```", "a").empty());
+  CHECK(code_prompt("a.py", "", "x = 1", "", "fix it").find("x = 1") != std::string::npos);
+  CHECK(code_request("Open the code editor") == ".");
+  CHECK(code_request("edit the code in ~/app.py") == "~/app.py");
+  CHECK(code_request("open main.c in the code editor") == "main.c");
+  CHECK(code_request("what is a code editor").empty());
 }
 
 static void test_theme() {
@@ -939,6 +979,7 @@ int main() {
   test_persona();
   test_brave();
   test_theme();
+  test_editor();
   test_addons();
   test_model_requests();
   test_style();
