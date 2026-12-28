@@ -2709,13 +2709,83 @@ struct App {
 
   // ---------- GPU acceleration ----------
 
-  // A GPU build uses the GPU unless the user turned it off.
-  bool gpu_on() const { return !gpu_backend().empty() && store.cfg.get("gpu", "on") != "off"; }
+  // "auto" uses the GPU when it is faster than the CPU.
+  std::string gpu_mode() const { return store.cfg.get("gpu", "auto"); }
+  std::string gpu_cache() const { return store.data_dir + "/gpu-bench"; }
+  std::string gpu_guard() const { return store.data_dir + "/gpu-running"; }
+
+  bool gpu_on() const {
+    if (gpu_backend().empty()) return false;
+    std::string g = gpu_mode();
+    return g == "auto" ? gpu_layers() != 0 : g != "off";
+  }
 
   void apply_gpu() {
-    std::string g = store.cfg.get("gpu", "on");
-    set_gpu_layers(!gpu_on() ? 0 : g == "on" ? -1 : std::max(0, std::atoi(g.c_str())));
+    std::string g = gpu_mode();
+    set_gpu_auto(g == "auto" && !gpu_backend().empty() ? gpu_cache() : "");
+    set_gpu_layers(gpu_backend().empty() || g == "off" || g == "auto" ? 0 : g == "on" ? -1 : std::max(0, std::atoi(g.c_str())));
   }
+
+  // Whether this CPU-only copy of DAN should gain GPU support.
+  bool wants_gpu_build() const {
+    return gpu_backend().empty() && gpu_mode() == "auto" && !file_exists(store.data_dir + "/gpu-build") && gpu_present();
+  }
+
+  void start_gpu() {
+    if (gpu_backend().empty()) {
+      if (wants_gpu_build() && !updater.install().repo.empty()) {
+        std::ofstream(store.data_dir + "/gpu-build");
+        if (updater.rebuild("vulkan").empty())
+          notice("Found a GPU. DAN is adding GPU support in the background and will restart when it is ready. /gpu off turns GPU use off.");
+      }
+      return;
+    }
+    if (file_exists(gpu_guard())) {
+      std::remove(gpu_guard().c_str());
+      if (gpu_mode() == "auto" && !model_path.empty()) {
+        set_gpu_auto(gpu_cache());
+        gpu_failed(real_path(model_path));
+        notice("DAN stopped unexpectedly while using the GPU, so this model now runs on the CPU. /gpu auto tries the GPU again.");
+      }
+    }
+    apply_gpu();
+  }
+
+  void gpu_loaded() {
+    std::string note = llm->take_gpu_note();
+    auto_clip_set = false;
+    if (!note.empty()) {
+      if (llm->on_gpu() && gpu_mode() == "auto" && store.cfg.get("gpu_media").empty() &&
+          ((!image_engine(store.data_dir).empty() && image_gpu_engine(store.data_dir).empty()) ||
+           (!audio_engine(store.data_dir).empty() && audio_engine(store.data_dir, true).empty()))) {
+        store.cfg.extra["gpu_media"] = "told";
+        store.save_config();
+        note += " /gpu media adds GPU engines for images, video and audio.";
+      }
+      notice(note);
+    }
+  }
+
+  void gpu_check() {
+    // A driver crash during a reply leaves this marker behind.
+    bool running = gpu_auto() && llm->on_gpu() && llm->state() == LlmState::Busy;
+    if (running != guarded) {
+      guarded = running;
+      if (running) std::ofstream(gpu_guard()) << "1\n";
+      else std::remove(gpu_guard().c_str());
+    }
+    if (llm->take_gpu_failure()) {
+      std::remove(gpu_guard().c_str());
+      gpu_reload = true;
+    }
+    if (gpu_reload && llm->state() == LlmState::Ready && active < 0 && !task_id) {
+      gpu_reload = false;
+      if (gpu_mode() != "auto") store.cfg.extra["gpu"] = "off", store.save_config();
+      eye.unload(), ear.unload();
+      if (!model_path.empty()) use_model(model_path);
+    }
+  }
+  bool gpu_reload = false, guarded = false;
 
   void reload_for_gpu() {
     apply_gpu();
@@ -2753,17 +2823,15 @@ struct App {
   }
 
   void build_gpu(const std::string &kind) {
-    if (kind == "vulkan" && !file_exists("/usr/include/vulkan/vulkan.h"))
-      return notice("Building GPU support needs the Vulkan development files. Install them with:\nsudo apt install libvulkan-dev\nThen run /gpu on again.");
-    if (kind == "cuda" && find_program("nvcc").empty()) return notice("CUDA needs nvcc from the NVIDIA CUDA toolkit. /gpu on uses Vulkan instead.");
+    if (kind == "cuda" && find_program("nvcc").empty()) return notice("CUDA needs nvcc from the NVIDIA CUDA toolkit. /gpu auto uses Vulkan instead.");
     ask_prompt(kind == "off" ? "Remove GPU support?" : "Build GPU support into DAN?",
                kind == "off" ? "Rebuild DAN without the GPU backend."
                              : "Rebuild DAN with the " + kind + " backend. This can take several minutes and makes the app larger. DAN restarts when it is done.",
                "[Y] Rebuild", [this, kind] {
       std::string e = updater.rebuild(kind);
       if (!e.empty()) return notice(e);
-      if (kind == "off") store.cfg.extra.erase("gpu");
-      else store.cfg.extra["gpu"] = "on";
+      store.cfg.extra["gpu"] = kind == "off" ? "off" : "auto";
+      std::ofstream(store.data_dir + "/gpu-build");
       store.save_config();
       notice("Rebuilding DAN in the background...");
     });
@@ -2772,8 +2840,22 @@ struct App {
   void gpu_command(const std::string &arg) {
     std::string a = lower(arg), b = gpu_backend();
     if (!a.empty() && (busy() || llm->state() == LlmState::Loading)) return notice("Wait for DAN to finish before changing GPU acceleration.");
-    if (a == "cuda" || a == "vulkan") return b == a ? gpu_command("on") : build_gpu(a);
+    if (a == "cuda" || a == "vulkan") return b == a ? gpu_command("auto") : build_gpu(a);
     if (a == "remove") return b.empty() ? notice("This copy of DAN has no GPU support.") : build_gpu("off");
+    if (a == "media") {
+      if (!gpu_on()) return notice("GPU acceleration is not in use.");
+      bool img = (!image_models(store.data_dir).empty() || !video_models(store.data_dir).empty()) && image_gpu_engine(store.data_dir).empty();
+      bool snd = !audio_models(store.data_dir).empty() && audio_engine(store.data_dir, true).empty();
+      return img || snd ? offer_gpu_image() : notice("There are no GPU media engines to add.");
+    }
+    if (a == "auto") {
+      store.cfg.extra["gpu"] = "auto";
+      store.save_config();
+      std::remove(gpu_cache().c_str());
+      if (b.empty()) return build_gpu("vulkan");
+      reload_for_gpu();
+      return notice("GPU use is automatic. DAN compares the GPU with the CPU and uses whichever is faster.");
+    }
     if (a == "on" || (!a.empty() && a.size() <= 3 && a.find_first_not_of("0123456789") == std::string::npos && std::atoi(a.c_str()) > 0)) {
       if (b.empty()) return build_gpu("vulkan");
       std::string d = gpu_device();
@@ -2787,14 +2869,17 @@ struct App {
     if (a == "off") {
       store.cfg.extra["gpu"] = "off";
       store.save_config();
+      std::remove(gpu_guard().c_str());
       if (!b.empty()) reload_for_gpu();
-      return notice("GPU acceleration is off. DAN runs on the CPU.");
+      return notice("GPU acceleration is off. DAN runs on the CPU. /gpu auto turns automatic GPU use back on.");
     }
-    if (!a.empty()) return notice("Usage: /gpu on|off|<layers>|cuda|vulkan|remove");
-    if (b.empty()) return notice("GPU acceleration is not built into this copy of DAN. /gpu on builds it with Vulkan.");
-    std::string d = gpu_device();
-    notice("GPU backend: " + b + ". Device: " + (d.empty() ? "none found" : d) + ". Acceleration is " + (gpu_on() && !d.empty() ? "on" : "off") +
-           ".\n/gpu on|off, /gpu <layers>, /gpu remove.");
+    if (!a.empty()) return notice("Usage: /gpu auto|on|off|<layers>|media|cuda|vulkan|remove");
+    if (b.empty())
+      return notice(gpu_present() ? "GPU support is not built into this copy of DAN. /gpu auto adds it."
+                                  : "No GPU with a Vulkan driver was found, so DAN runs on the CPU.");
+    std::string m = gpu_mode(), d = gpu_device();
+    notice("GPU mode: " + m + " (" + b + "). Device: " + (d.empty() ? "none found" : d) + ". Now running on the " + (llm->on_gpu() ? "GPU" : "CPU") +
+           ".\n/gpu auto uses the GPU when it is faster, /gpu on always uses it, /gpu off turns it off.");
   }
 
   // ---------- Skills ----------
@@ -3498,7 +3583,7 @@ struct App {
   }
 
   void draw_image(const std::string &subject) {
-    std::string engine = image_engine(store.data_dir), model = image_model();
+    std::string engine = image_engine(store.data_dir), model = image_model(), cpu_engine = engine;
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
     if (engine.empty() || model.empty()) return offer_image("Drawing images needs the image generation add-on.");
     std::string dir = store.data_dir + "/images";
@@ -3512,6 +3597,7 @@ struct App {
     std::string what = subject.substr(0, 600);
     run_job("drawing an image...  (Esc to stop)", [=] {
       image_err = generate_image(engine, model, what, out, threads, &job_pid);
+      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, threads, &job_pid);
     }, [=] {
       if (job_cancel) {
         std::remove(out.c_str());
@@ -3738,7 +3824,7 @@ struct App {
   }
 
   void make_video(const std::string &subject) {
-    std::string engine = image_engine(store.data_dir), model = video_model();
+    std::string engine = image_engine(store.data_dir), model = video_model(), cpu_engine = engine;
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
     if (engine.empty() || model.empty()) return offer_video("Making videos needs the video generation add-on.");
     std::string bad = video_problem(model);
@@ -3760,6 +3846,7 @@ struct App {
     gen_begin("making a video", "eta_video", 50.0f * 4 / cpus * scale);
     run_job("making a video...", [=] {
       media_err = generate_video(engine, data, model, what, out, threads, &job_pid, gen, clip);
+      if (!media_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) media_err = generate_video(cpu_engine, data, model, what, out, threads, &job_pid, gen, clip);
     }, [=] {
       gen_end(!job_cancel && media_err.empty());
       if (job_cancel) {
@@ -4190,7 +4277,7 @@ struct App {
   void draw_persona_picture() {
     Persona &p = who();
     if (p.empty()) return notice("Give the character a name or description first.");
-    std::string engine = image_engine(store.data_dir), model = image_model();
+    std::string engine = image_engine(store.data_dir), model = image_model(), cpu_engine = engine;
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
     if (engine.empty() || model.empty()) return notice("Generating a picture needs the image generation add-on.");
     std::string out = store.data_dir + "/chats/portrait-" + random_hex(3) + ".png", what = persona_portrait(p);
@@ -4199,6 +4286,7 @@ struct App {
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
       image_err = generate_image(engine, model, what, out, threads, &job_pid);
+      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, threads, &job_pid);
     }, [=] {
       if (job_cancel || !image_err.empty()) {
         std::remove(out.c_str());
@@ -4562,7 +4650,7 @@ struct App {
   }
 
   void make_audio(const std::string &subject, bool music) {
-    std::string engine = audio_engine(store.data_dir), model = audio_model(music);
+    std::string engine = audio_engine(store.data_dir), model = audio_model(music), cpu_engine = engine;
     bool gpu = gpu_on() && !audio_engine(store.data_dir, true).empty();
     if (gpu) engine = audio_engine(store.data_dir, true);
     if (engine.empty() || model.empty()) return offer_audio("Making audio needs the audio generation add-on.", music);
@@ -4585,6 +4673,7 @@ struct App {
     gen_begin(music ? "making music" : "making a sound", music ? "eta_music" : "eta_sound", (4.0f + secs) * 4 / cpus);
     run_job("making audio...", [=] {
       media_err = generate_audio(engine, model, what, secs, out, threads, gpu, &job_pid);
+      if (!media_err.empty() && gpu && !cpu_engine.empty() && !job_cancel) media_err = generate_audio(cpu_engine, model, what, secs, out, threads, false, &job_pid);
     }, [=] {
       gen_end(!job_cancel && media_err.empty());
       if (job_cancel) {
@@ -6319,7 +6408,7 @@ struct App {
     for (auto &e : llm->poll()) {
       switch (e.kind) {
         case LlmEvent::Loaded:
-          model_desc = base_name(model_path) + (gpu_layers() && !gpu_device().empty() ? " (GPU)" : "");
+          model_desc = base_name(model_path) + (llm->on_gpu() ? " (GPU)" : "");
           format_used = e.text;
           if (save_model) {
             store.cfg.model = model_path;
@@ -6330,6 +6419,7 @@ struct App {
           if (format_used != "model")
             notice("Using the " + format_used + " prompt format. Change it with /template <name>.");
           prev_model.clear();
+          gpu_loaded();
           warm_chat();
           break;
         case LlmEvent::Failed:
@@ -6487,6 +6577,7 @@ struct App {
       running = false;
       return;
     }
+    gpu_check();
     drain_queue();
     time_t now = time(nullptr);
     if (now != task_check) {
@@ -6695,7 +6786,7 @@ struct App {
     std::string status;
     switch (llm->state()) {
       case LlmState::Empty: status = "no model"; break;
-      case LlmState::Loading: status = "loading model..."; break;
+      case LlmState::Loading: status = gpu_benching() ? "comparing the GPU with the CPU..." : "loading model..."; break;
       case LlmState::Ready: status = model_desc; break;
       case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
@@ -7374,8 +7465,10 @@ struct App {
         break;
       case 5:
         toggle("PC actions", store.cfg.tools, "/tools");
-        if (gpu_backend().empty()) run("Enable GPU acceleration", "/gpu on");
-        else toggle("GPU acceleration", gpu_on(), "/gpu");
+        if (gpu_backend().empty()) {
+          static const bool card = gpu_present();
+          if (card) run("Enable GPU acceleration", "/gpu auto");
+        } else stay("GPU acceleration", gpu_mode() == "off" ? "/gpu auto" : "/gpu off", gpu_mode() != "off");
         fill("Personality", "/personality " + (store.plain_chat() ? who().desc : store.personality));
         fill("DAN profile", "/profile " + store.profile);
         fill("Your profile", "/profile user " + store.user_profile);
@@ -8571,7 +8664,7 @@ struct App {
           "/revert [default]  go back to the previous or default look\n"
           "/background run on|off  keep tasks running after the window is closed\n"
           "/notify on|off     desktop notifications when tasks finish\n"
-          "/gpu on|off        optional GPU acceleration\n"
+          "/gpu auto|on|off   GPU acceleration (automatic by default)\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
           "/sound <text>      make a sound effect (/sound download adds it)\n"
@@ -8817,7 +8910,7 @@ struct App {
       std::string a = lower(arg);
       if (a.empty()) {
         fix_menu_entry();
-        std::string err = updater.start();
+        std::string err = updater.start(wants_gpu_build());
         notice(err.empty() ? "Updating from " + updater.install().branch + " in the background..." : err);
       } else if (a == "rollback") {
         std::string err = updater.rollback();
@@ -9009,7 +9102,7 @@ struct App {
         {"/style", {"reset"}},
         {"/workflow", {"add", "delete", "edit", "list", "new", "run", "show", "stop"}},
         {"/skill", {"auto", "delete", "edit", "list", "new", "none", "off", "on", "open", "show", "use", "when"}},
-        {"/gpu", {"cuda", "off", "on", "remove", "vulkan"}},
+        {"/gpu", {"auto", "cuda", "media", "off", "on", "remove", "vulkan"}},
         {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
         {"/upgrade", {"audio", "chat", "image", "model", "video", "vision", "voice"}},
@@ -9486,7 +9579,7 @@ struct App {
     }
     if (msgs.empty())
       notice("Everything runs locally on this machine. Type a message below, use the menus at the top, or /help.");
-    apply_gpu();
+    start_gpu();
     if (model_path.empty()) prompt_for_model();
     else use_model(model_path);
     if (remote.mode != "off") {
@@ -9698,6 +9791,14 @@ static std::string find_model(const Store &st) {
   return list.empty() ? "" : list[0];
 }
 
+// Being asked to quit is not a GPU crash.
+static char guard_path[4096];
+static void on_quit_signal(int sig) {
+  if (guard_path[0]) unlink(guard_path);
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
 int main(int argc, char **argv) {
   std::setlocale(LC_CTYPE, "");
   if (getuid() == 0 || geteuid() == 0) {
@@ -9708,6 +9809,7 @@ int main(int argc, char **argv) {
   if (argc > 1) {
     arg = argv[1];
     if (arg == "--train") return train_main(argc, argv);
+    if (arg == "--gpu-bench") return gpu_bench_main(argc, argv);
     if (arg == "--version" && argc == 2) {
       std::printf("matrixchat 2\n");
       return 0;
@@ -9736,9 +9838,14 @@ int main(int argc, char **argv) {
       }
       app.save_model = true;
     }
+    if (!gpu_backend().empty()) {
+      std::snprintf(guard_path, sizeof guard_path, "%s", app.gpu_guard().c_str());
+      for (int sig : {SIGTERM, SIGINT, SIGHUP}) signal(sig, on_quit_signal);
+    }
     Llm llm(app.store.cfg);
     app.llm = &llm;
     rc = app.run();
+    std::remove(app.gpu_guard().c_str());
     if (app.restart) again = app.updater.exe(), hidden_again = app.hidden;
   }
   if (!again.empty()) {

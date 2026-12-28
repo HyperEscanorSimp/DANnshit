@@ -22,6 +22,7 @@ Llm::Llm(const Config &cfg) : cfg_(cfg) {
 
 Llm::~Llm() {
   cancel_ = true;
+  stop_gpu_bench();
   {
     std::lock_guard<std::mutex> l(mu_);
     quit_ = true;
@@ -185,11 +186,26 @@ void Llm::do_load(const std::string &path, const std::string &format) {
     state_ = LlmState::Empty;
     emit(LlmEvent::Failed, why);
   };
+  on_gpu_ = false;
+  loaded_path_ = path;
+  std::string note = choose_gpu(path, cfg_.threads);
+  auto to_cpu = [&](llama_model_params &p) {
+    p.n_gpu_layers = 0;
+    p.devices = gpu_devices(0);
+    gpu_failed(path);
+    note = "The GPU could not load this model, so DAN switched to the CPU.";
+  };
   llama_model_params mp = llama_model_default_params();
   mp.n_gpu_layers = gpu_layers_for(path);
-  model_ = llama_model_load_from_file(path.c_str(), mp);
+  if (!mp.n_gpu_layers && gpu_auto()) set_gpu_layers(0);
+  mp.devices = gpu_devices(mp.n_gpu_layers);
+  try {
+    model_ = llama_model_load_from_file(path.c_str(), mp);
+  } catch (...) {
+    model_ = nullptr;
+  }
   if (!model_ && mp.n_gpu_layers) {
-    mp.n_gpu_layers = 0;
+    to_cpu(mp);
     model_ = llama_model_load_from_file(path.c_str(), mp);
   }
   if (!model_) return fail("Could not load model: " + path);
@@ -206,10 +222,14 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   cp.abort_callback = [](void *d) { return static_cast<Llm *>(d)->cancel_.load(); };
   cp.abort_callback_data = this;
   cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
-  ctx_ = llama_init_from_model(model_, cp);
+  try {
+    ctx_ = llama_init_from_model(model_, cp);
+  } catch (...) {
+    ctx_ = nullptr;
+  }
   if (!ctx_ && mp.n_gpu_layers) {
     llama_model_free(model_);
-    mp.n_gpu_layers = 0;
+    to_cpu(mp);
     cp.offload_kqv = cp.op_offload = false;
     model_ = llama_model_load_from_file(path.c_str(), mp);
     if (!model_) return fail("Could not load model: " + path);
@@ -241,8 +261,20 @@ void Llm::do_load(const std::string &path, const std::string &format) {
     fmt = src.empty() && tool_src.empty() ? guess_format(path.substr(path.find_last_of('/') + 1)) : "";
   chat_.reset(new ChatTemplate(src, tool_src, tok_text(llama_vocab_bos(vocab)), tok_text(llama_vocab_eos(vocab)), fmt));
 
+  on_gpu_ = mp.n_gpu_layers > 0;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    gpu_note_ = note;
+  }
   state_ = LlmState::Ready;
   emit(LlmEvent::Loaded, chat_->format());
+}
+
+std::string Llm::take_gpu_note() {
+  std::lock_guard<std::mutex> l(mu_);
+  std::string n;
+  n.swap(gpu_note_);
+  return n;
 }
 
 bool Llm::decode(const int32_t *toks, int n, int pos) {
@@ -257,7 +289,11 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
     }
     llama_batch_ext_set_output_logits(batch_, cnt - 1, true);
     double t0 = now_s();
-    if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) return false;
+    try {
+      if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) return false;
+    } catch (...) {
+      return false;
+    }
     cached_.insert(cached_.end(), toks + off, toks + off + cnt);
     double dt = now_s() - t0;
     if (cnt >= 32 && dt > 0) prompt_rate_ = prompt_rate_ > 0 ? prompt_rate_ * 0.7 + cnt / dt * 0.3 : cnt / dt;
@@ -481,6 +517,18 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   llama_sampler_reset(smpl_);
 
   auto fail = [&] {
+    if (on_gpu_ && !cancel_) {
+      gpu_failed(loaded_path_);
+      gpu_failure_ = true;
+      if (!warming_) {
+        llama_memory_clear(mem, true);
+        cached_.clear();
+        prompt_left_ = 0;
+        state_ = LlmState::Ready;
+        emit(LlmEvent::Done, "The GPU failed, so DAN is switching to the CPU. Try again in a moment.");
+        return;
+      }
+    }
     llama_memory_clear(mem, true);
     cached_.clear();
     prompt_left_ = 0;

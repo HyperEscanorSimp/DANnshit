@@ -27,7 +27,7 @@ class Updater {
   void init(const std::string &data_dir, const std::string &exe);
   void check();
   // Starts an update in the background. Returns "" or why it cannot start.
-  std::string start();
+  std::string start(bool add_gpu = false);
   // Rebuilds the installed version with another GPU backend. Returns "" or why it cannot start.
   std::string rebuild(const std::string &gpu);
   // Puts the previous version back. Returns "" or an error.
@@ -56,4 +56,5 @@ class Updater {
   std::mutex mu_;
   std::string stage_, message_;
   bool installed_ = false;
+  bool add_gpu_ = false;
 };

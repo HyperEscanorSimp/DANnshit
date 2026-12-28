@@ -333,9 +333,11 @@ A skill only adds instructions to the reply. PC actions still go through the usu
 
 ## GPU acceleration
 
-DAN runs on the CPU by default. `/gpu on` or **Enable GPU acceleration** in the Settings drawer rebuilds DAN with Vulkan GPU support after you confirm. Install the Vulkan development files first with `sudo apt install libvulkan-dev`, or run `GPU=vulkan ./setup.sh`. `/gpu cuda` uses NVIDIA CUDA if the CUDA toolkit is installed.
+DAN uses the GPU automatically when one is available and faster than the CPU. If `./setup.sh` finds an NVIDIA, AMD or Intel GPU with a Vulkan driver, it builds DAN with Vulkan support. An existing CPU-only copy adds GPU support once in the background. If that build fails, DAN stays on the CPU.
 
-With GPU acceleration on, chat, vision and voice models use the GPU, and DAN offers GPU builds of the image and audio engines. `/gpu <layers>` limits how many layers go on the GPU, `/gpu off` returns to the CPU, and `/gpu remove` rebuilds DAN without GPU support. Later updates keep the GPU build.
+The first time each chat model loads, including after `/upgrade`, DAN briefly compares the GPU with the CPU and uses the GPU only when it is clearly faster. It remembers the result. If the GPU fails to load or run a model, DAN switches that model to the CPU.
+
+`/gpu` shows the current mode. `/gpu off` or the **GPU acceleration** switch in the Settings drawer turns it off, and `/gpu auto` turns automatic use back on and measures again. `/gpu on` always uses the GPU, and `/gpu <layers>` limits how many layers go on it. `/gpu media` offers GPU builds of the image and audio engines. `/gpu cuda` uses NVIDIA CUDA if the CUDA toolkit is installed, and `/gpu remove` rebuilds DAN without GPU support. Run `GPU=off ./setup.sh` to install without GPU support.
 
 ## Style
 

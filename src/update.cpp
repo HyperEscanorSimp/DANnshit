@@ -286,7 +286,7 @@ string Updater::rebuild(const string &gpu) {
   return "";
 }
 
-string Updater::start() {
+string Updater::start(bool add_gpu) {
   if (in_.repo.empty()) return "This copy of DAN was not installed from a git branch. Run ./setup.sh from the repository.";
   if (state_ == UpdateState::Building) return "An update is already in progress.";
   if (state_ == UpdateState::Ready) return "The update is ready and will restart the app when it is idle.";
@@ -298,6 +298,7 @@ string Updater::start() {
     poll(ignored);
   }
   if (thread_.joinable()) thread_.join();
+  add_gpu_ = add_gpu;
   stage("checking for updates...");
   state_ = UpdateState::Building;
   thread_ = std::thread([this] { do_update(); });
@@ -316,7 +317,9 @@ string Updater::verify_repo() {
 }
 
 void Updater::do_update(const string &gpu) {
-  auto fail = [&](const string &why) { finish("Update failed: " + why + " The current version is still installed.", false); };
+  auto fail = [&](const string &why) {
+    finish((gpu.empty() ? "Update failed: " : "Rebuild failed: ") + why + " The current version is still installed.", false);
+  };
   string err = verify_repo();
   if (!err.empty()) return fail(err);
   string head, out;
@@ -365,9 +368,25 @@ void Updater::do_update(const string &gpu) {
   int jobs = std::max(1, (int)std::thread::hardware_concurrency() - 1);
   std::vector<string> conf = {"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"};
   if (!gpu.empty()) conf.push_back("-DMATRIXCHAT_GPU=" + gpu);
-  if (run(conf, out, 600, true) != 0 ||
-      run({"cmake", "--build", "build", "--target", "matrixchat", "-j", std::to_string(jobs)}, out, 3600, true) != 0)
-    return undo("the build failed. Details are in " + log_ + ".");
+  auto build = [&](const std::vector<string> &c) {
+    return run(c, out, 600, true) == 0 &&
+           run({"cmake", "--build", "build", "--target", "matrixchat", "-j", std::to_string(jobs)}, out, 3600, true) == 0;
+  };
+  bool ok = false;
+  if (gpu.empty() && add_gpu_ && old_gpu == "off") {
+    std::ofstream(data_dir_ + "/gpu-build");
+    stage("building update with GPU support...");
+    std::vector<string> g = conf;
+    g.push_back("-DMATRIXCHAT_GPU=vulkan");
+    ok = build(g) && run({built, "--version"}, out, 20, true) == 0 && out.find("matrixchat") != string::npos;
+    if (!ok) {
+      string o;
+      spawn({"cmake", "-S", ".", "-B", "build", "-DMATRIXCHAT_GPU=off"}, in_.repo, o, 600, nullptr, nullptr);
+      conf.push_back("-DMATRIXCHAT_GPU=off");
+      stage("building update...");
+    }
+  }
+  if (!ok && !build(conf)) return undo("the build failed. Details are in " + log_ + ".");
   if (run({built, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
     return undo("the new version did not start. Details are in " + log_ + ".");
 

@@ -19,7 +19,7 @@ Usage: ./setup.sh [--uninstall [--purge]]
 Environment:
   MODEL_URL=URL        Download a different .gguf model.
   SKIP_MODEL=1         Do not download a model.
-  GPU=vulkan|cuda|off  Build with optional GPU support (default off).
+  GPU=auto|vulkan|cuda|off  GPU support (default auto: Vulkan when a GPU is found).
   LLAMA_TAG=TAG        llama.cpp version to fetch (default v1.2.0).
 EOF
 }
@@ -106,7 +106,7 @@ if have apt-get && have dpkg-query; then
     pkg_installed "$pkg" || missing="$missing $pkg"
   done
   if [ "${GPU:-}" = vulkan ]; then
-    for pkg in libvulkan-dev; do
+    for pkg in libvulkan1 python3; do
       pkg_installed "$pkg" || missing="$missing $pkg"
     done
   fi
@@ -196,16 +196,63 @@ if [ -z "${CXX:-}" ] && [ ! -f build/CMakeCache.txt ] && command -v g++ >/dev/nu
   fi
 fi
 
-case "${GPU:-}" in
-  ''|off|vulkan|cuda) ;;
-  *) die "GPU must be off, vulkan or cuda." ;;
+case "${GPU:-auto}" in
+  auto|off|vulkan|cuda) ;;
+  *) die "GPU must be auto, off, vulkan or cuda." ;;
 esac
-if ! cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${GPU:+-DMATRIXCHAT_GPU=$GPU}; then
-  echo "Configure failed. You need a C/C++ compiler, libx11-dev and libfreetype-dev" >&2
-  echo "(Debian/Ubuntu/Mint: sudo apt install build-essential cmake libx11-dev libfreetype-dev)." >&2
-  exit 1
+
+# Whether an NVIDIA, AMD or Intel GPU has a Vulkan driver.
+has_gpu() {
+  card=
+  for v in /sys/class/drm/renderD*/device/vendor; do
+    [ -r "$v" ] || continue
+    case "$(cat "$v")" in 0x10de|0x1002|0x8086) card=1 ;; esac
+  done
+  [ -n "$card" ] || [ -e /dev/nvidia0 ] || return 1
+  icd=
+  for f in /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json /usr/local/share/vulkan/icd.d/*.json; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in lvp*) ;; *) icd=1 ;; esac
+  done
+  [ -n "$icd" ] || return 1
+  have python3 || return 1
+  for lib in /usr/lib/*/libvulkan.so.1 /usr/lib64/libvulkan.so.1 /usr/lib/libvulkan.so.1 /lib/*/libvulkan.so.1; do
+    [ -e "$lib" ] && return 0
+  done
+  return 1
+}
+
+GPU_BUILD=${GPU:-auto}
+AUTO_GPU=
+if [ "$GPU_BUILD" = auto ]; then
+  GPU_BUILD=off
+  if grep -qs '^x\.gpu=off$' "$CONFIG_DIR/config"; then
+    :
+  elif grep -qs '^MATRIXCHAT_GPU:STRING=cuda$' build/CMakeCache.txt; then
+    GPU_BUILD=cuda
+  elif has_gpu; then
+    GPU_BUILD=vulkan
+    AUTO_GPU=1
+    echo "Found a GPU. Building DAN with GPU support..."
+  fi
 fi
-cmake --build build --target matrixchat -j "$(nproc 2>/dev/null || echo 2)"
+
+build_dan() {
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMATRIXCHAT_GPU="$1" &&
+    cmake --build build --target matrixchat -j "$(nproc 2>/dev/null || echo 2)"
+}
+if ! build_dan "$GPU_BUILD"; then
+  if [ -n "$AUTO_GPU" ]; then
+    echo "Could not build GPU support. Building DAN for the CPU instead..."
+    build_dan off || die "The build failed."
+  else
+    echo "Build failed. You need a C/C++ compiler, libx11-dev and libfreetype-dev" >&2
+    echo "(Debian/Ubuntu/Mint: sudo apt install build-essential cmake libx11-dev libfreetype-dev)." >&2
+    exit 1
+  fi
+fi
+# DAN does not need to try adding GPU support on its own after this.
+: > "$DATA_DIR/gpu-build"
 
 [ -x build/matrixchat ] || die "Build did not produce build/matrixchat."
 

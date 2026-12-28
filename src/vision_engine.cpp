@@ -87,9 +87,11 @@ bool VisionEngine::load_now(const std::string &model, const std::string &mmproj,
     mtmd_helper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = gpu_layers_for(model);
+    mp.devices = gpu_devices(mp.n_gpu_layers);
     v.model = llama_model_load_from_file(model.c_str(), mp);
     if (!v.model && mp.n_gpu_layers) {
       mp.n_gpu_layers = 0;
+      mp.devices = gpu_devices(0);
       v.model = llama_model_load_from_file(model.c_str(), mp);
     }
     if (!v.model) return fail("Could not load the model " + model);
@@ -106,6 +108,7 @@ bool VisionEngine::load_now(const std::string &model, const std::string &mmproj,
     if (!v.ctx && mp.n_gpu_layers) {
       llama_model_free(v.model);
       mp.n_gpu_layers = 0;
+      mp.devices = gpu_devices(0);
       cp.offload_kqv = cp.op_offload = false;
       v.model = llama_model_load_from_file(model.c_str(), mp);
       if (!v.model) return fail("Could not load the model " + model);

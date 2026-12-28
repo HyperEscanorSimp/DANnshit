@@ -37,6 +37,12 @@ class Llm {
   int eta() const { return eta_; }
   // True if the last reply stopped at its token limit.
   bool truncated() const { return truncated_; }
+  // Whether the loaded model runs on the GPU.
+  bool on_gpu() const { return on_gpu_; }
+  // A message about the GPU chosen while loading, or "".
+  std::string take_gpu_note();
+  // True once after inference failed on the GPU.
+  bool take_gpu_failure() { return gpu_failure_.exchange(false); }
 
  private:
   void run();
@@ -59,7 +65,8 @@ class Llm {
   std::atomic<bool> cancel_{false};
   std::atomic<LlmState> state_{LlmState::Empty};
   std::atomic<int> eta_{-1};
-  std::atomic<bool> truncated_{false};
+  std::atomic<bool> truncated_{false}, on_gpu_{false}, gpu_failure_{false};
+  std::string gpu_note_, loaded_path_;
   int pending_budget_ = 0;
   int pending_chat_tools_ = 0;
   double prompt_rate_ = 0, gen_rate_ = 0;  // tokens per second
