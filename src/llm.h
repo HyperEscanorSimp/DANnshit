@@ -10,6 +10,9 @@
 #include <thread>
 #include <vector>
 
+// Drops file pages of a loaded model that the faster weight layout no longer needs.
+void release_mapped_pages(const std::string &path);
+
 enum class LlmState { Empty, Loading, Ready, Busy };
 
 struct LlmEvent {

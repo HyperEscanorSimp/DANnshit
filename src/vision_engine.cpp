@@ -1,6 +1,7 @@
 #include "vision_engine.h"
 
 #include "gpu.h"
+#include "llm.h"
 #include "specs.h"
 
 #include "chat.h"
@@ -332,7 +333,12 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     unload();
     return false;
   }
-  return run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, think ? 768 : 160, answer, error);
+  bool ok = run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, think ? 768 : 160, answer, error);
+  if (impl_->model) {
+    release_mapped_pages(impl_->model_path);
+    release_mapped_pages(impl_->proj_path);
+  }
+  return ok;
 }
 
 bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj, const std::string &file, const std::string &prompt,
@@ -347,7 +353,12 @@ bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj,
       return false;
     }
     img = shrink(img, 1024);
-    return run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, limit, answer, error);
+    bool ok = run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, limit, answer, error);
+    if (impl_->model) {
+      release_mapped_pages(impl_->model_path);
+      release_mapped_pages(impl_->proj_path);
+    }
+    return ok;
   }
   if (!load(model, mmproj, threads, error)) return false;
   if (!mtmd_support_audio(impl_->mctx)) {

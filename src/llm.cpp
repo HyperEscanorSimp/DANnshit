@@ -35,8 +35,6 @@
 #include <psapi.h>
 #endif
 
-static void release_mapped_pages(const std::string &path);
-
 Llm::Llm(const Config &cfg) : cfg_(cfg) {
   llama_log_set(
       [](ggml_log_level level, const char *text, void *d) {
@@ -234,7 +232,7 @@ static std::string piece_of(const llama_vocab *v, llama_token tok, bool special)
 
 // Weights that were copied into a faster layout no longer need their file pages.
 // Dropping those pages lowers resident memory. The pages still in use are read back on the next decode.
-static void release_mapped_pages(const std::string &path) {
+void release_mapped_pages(const std::string &path) {
   char resolved[4096];
   const char *want = realpath(path.c_str(), resolved) ? resolved : path.c_str();
 #ifdef __linux__
