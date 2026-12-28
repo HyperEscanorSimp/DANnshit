@@ -1038,6 +1038,9 @@ string run_captured(char *const *argv, const string &dir) {
   close(fd[0]);
   kill(-pid, SIGKILL);
   reap(pid, &st);
+#ifdef _WIN32
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+#endif
   out = cap(trim(out));
   string status;
   if (timeout) status = "[timed out after 20 seconds]";

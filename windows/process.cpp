@@ -151,7 +151,7 @@ int dan_spawn(char *const argv[], const char *dir, int out, int flags) {
   std::wstring exe, cmd;
   if (args[0] == "/bin/sh" && args.size() == 3 && args[1] == "-c") {
     exe = wide(env_var("SystemRoot")) + L"\\System32\\cmd.exe";
-    cmd = quote(exe) + L" /d /s /c \"" + wide(args[2]) + L"\"";
+    cmd = quote(exe) + L" /d /s /c \"chcp 65001>nul & " + wide(args[2]) + L"\"";
   } else {
     exe = find_exe(args[0]);
     if (exe.empty()) return errno = ENOENT, -1;

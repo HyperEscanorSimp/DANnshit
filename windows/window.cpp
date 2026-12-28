@@ -232,6 +232,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CLOSE: client(atom("WM_PROTOCOLS"), (long)atom("WM_DELETE_WINDOW")); return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_SYSCOMMAND:
+      if ((wp & 0xFFF0) == SC_KEYMENU && lp != ' ') return 0;
+      break;
     case WM_PAINT: {
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(h, &ps);
@@ -259,6 +262,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN: {
       unsigned m = mods();
       if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
+      if (wp == VK_INSERT && (m & ShiftMask)) return key(XK_v, ControlMask), 0;
       if (KeySym s = special(wp, lp)) {
         key(s, m);
         return 0;
@@ -384,8 +388,14 @@ Window create(int x, int y, int w, int h, bool popup, unsigned long bg) {
   DWORD ex = popup ? WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT : WS_EX_ACCEPTFILES;
   RECT r{0, 0, w, h};
   AdjustWindowRectEx(&r, style, FALSE, ex);
-  wn.h = CreateWindowExW(ex, L"DANWindow", L"DAN", style, popup ? x : CW_USEDEFAULT, popup ? y : CW_USEDEFAULT,
-                         r.right - r.left, r.bottom - r.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  int ww = r.right - r.left, wh = r.bottom - r.top;
+  if (!popup) {
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    x = wa.left + std::max<int>(0, (wa.right - wa.left - ww) / 2);
+    y = wa.top + std::max<int>(0, (wa.bottom - wa.top - wh) / 2);
+  }
+  wn.h = CreateWindowExW(ex, L"DANWindow", L"DAN", style, x, y, ww, wh, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!wn.h) return wins.erase(id), 0;
   SetWindowLongPtrW(wn.h, GWLP_USERDATA, (LONG_PTR)id);
   if (popup) {

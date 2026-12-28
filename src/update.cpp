@@ -359,7 +359,7 @@ void Updater::do_update(const string &gpu) {
   {
     std::ifstream cache(in_.repo + "/build/CMakeCache.txt");
     for (string l; std::getline(cache, l);)
-      if (l.rfind("MATRIXCHAT_GPU:", 0) == 0 && l.find('=') != string::npos) old_gpu = l.substr(l.find('=') + 1);
+      if (l.rfind("MATRIXCHAT_GPU:", 0) == 0 && l.find('=') != string::npos) old_gpu = trim(l.substr(l.find('=') + 1));
   }
   string previous = exe_ + ".previous";
   string backup = exe_ + ".backup";

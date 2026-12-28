@@ -193,6 +193,7 @@ int FT_New_Face(FT_Library, const char *path, long, FT_Face *out) {
   f->rec.size = &f->size;
   f->rec.fixed = f->info.mono;
   *out = &f->rec;
+  FT_Set_Pixel_Sizes(&f->rec, 0, 16);
   return 0;
 }
 
