@@ -346,7 +346,17 @@ void Store::set_plain(bool on) {
   save_chats();
 }
 
+Store::~Store() { close_history(); }
+
+void Store::close_history() {
+  if (!hist) return;
+  std::fclose(hist);
+  hist = nullptr;
+  hist_chat = 0;
+}
+
 int Store::new_chat() {
+  close_history();
   int id = 1;
   for (bool used = true; used;) {
     used = false;
@@ -364,6 +374,7 @@ int Store::new_chat() {
 bool Store::open_chat(int id) {
   for (auto &c : chats)
     if (c.id == id) {
+      if (chat != id) close_history();
       chat = id;
       save_chats();
       return true;
@@ -374,6 +385,7 @@ bool Store::open_chat(int id) {
 bool Store::delete_chat(int id) {
   for (size_t i = 0; i < chats.size(); i++) {
     if (chats[i].id != id) continue;
+    if (chat == id) close_history();
     if (chats.size() == 1) {
       write_file(chat_path(id), "");
       chats[i].title.clear();
@@ -398,14 +410,27 @@ std::string Store::current_title() const {
 
 void Store::append_history(const Message &m) {
   if (m.role == Role::Notice || quiet) return;
-  std::ofstream f(chat_path(chat), std::ios::app);
-  f << (m.role == Role::User ? 'U' : m.role == Role::Tool ? 'T' : 'A') << '\t' << escape(m.text) << '\n';
+  if (!hist || hist_chat != chat) {
+    close_history();
+    hist = std::fopen(chat_path(chat).c_str(), "ab");
+    hist_chat = chat;
+  }
+  if (hist) {
+    std::string line;
+    line += m.role == Role::User ? 'U' : m.role == Role::Tool ? 'T' : 'A';
+    line += '\t';
+    line += escape(m.text);
+    line += '\n';
+    std::fwrite(line.data(), 1, line.size(), hist);
+    std::fflush(hist);
+  }
   if (m.role == Role::User)
     for (auto &c : chats)
       if (c.id == chat && c.title.empty()) c.title = chat_title(m.text);
 }
 
 void Store::clear_history() {
+  close_history();
   write_file(chat_path(chat), "");
   for (auto &c : chats)
     if (c.id == chat) c.title.clear();

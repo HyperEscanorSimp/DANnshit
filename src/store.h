@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <vector>
@@ -54,6 +55,7 @@ struct Store {
   std::vector<std::string> memory;
 
   void init();
+  ~Store();
   void save_config();
   void set_personality(const std::string &p);
   void set_profile(const std::string &p);
@@ -62,6 +64,9 @@ struct Store {
   void append_history(const Message &m);
   bool quiet = false;  // skip saving history
   void clear_history();
+  void close_history();
+  std::FILE *hist = nullptr;
+  int hist_chat = 0;
   std::vector<ChatInfo> chats;
   int chat = 1;  // the chat in use
   std::string chat_path(int id) const;
