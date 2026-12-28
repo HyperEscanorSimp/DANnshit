@@ -182,13 +182,13 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
   bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
   std::string sys = tools && !native_tools ? with_tools(system, chat_tools) : system;
 
-  auto build = [&](bool structured) {
+  auto build = [&](bool structured, const std::vector<const Message *> &use) {
     json msgs = json::array();
     bool fold_system = !t->caps.supports_system_role;
     if (!fold_system) msgs.push_back(message(*t, "system", sys));
     std::string last_call, last_id;
     int n = 0;
-    for (const Message *m : turns) {
+    for (const Message *m : use) {
       if (m->role == Role::User) {
         msgs.push_back(message(*t, "user", fold_system ? sys + "\n\n" + m->text : m->text));
         fold_system = false;
@@ -259,15 +259,70 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     return out;
   };
 
+  // A new turn can keep the rendered start when the earlier turns have not changed.
+  // The last user turn and anything after it are rendered again, because some templates
+  // rewrite that assistant reply once a later user turn arrives.
+  if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
+      impl_->chat_flags == chat_tools && turns.size() > impl_->roles.size()) {
+    bool prefix = true;
+    for (size_t i = 0; i < impl_->roles.size() && prefix; i++)
+      prefix = impl_->roles[i] == turns[i]->role && impl_->texts[i] == turns[i]->text;
+    size_t keep = impl_->roles.size();
+    while (keep > 0 && impl_->roles[keep - 1] != Role::User) keep--;
+    bool plain = prefix && keep > 0;
+    for (size_t i = keep ? keep - 1 : 0; i < turns.size() && plain; i++) {
+      ToolCall call;
+      if (turns[i]->role == Role::Tool || (turns[i]->role == Role::Assistant && parse_tool_call(turns[i]->text, call)))
+        plain = false;
+    }
+    if (plain) {
+      keep--;
+      auto shown = [](const Message *m) {
+        if (m->role != Role::Assistant) return m->text;
+        size_t end = m->text.find("</think>");
+        return end == std::string::npos ? m->text : trim(m->text.substr(end + 8));
+      };
+      auto find_back = [](const std::vector<PromptPart> &parts, size_t from, const std::string &text) {
+        while (from > 0) {
+          from--;
+          if (parts[from].input && parts[from].text == text) return from;
+        }
+        return parts.size();
+      };
+      try {
+        std::vector<const Message *> suffix(turns.begin() + (long)keep, turns.end());
+        auto tail = build(native_tools, suffix);
+        size_t cached_at = impl_->parts.size(), tail_at = tail.size();
+        bool found = true;
+        for (size_t i = impl_->roles.size(); i-- > keep && found;) {
+          cached_at = find_back(impl_->parts, cached_at, i < impl_->roles.size() && impl_->roles[i] == Role::Assistant
+                                                            ? shown(turns[i])
+                                                            : impl_->texts[i]);
+          if (cached_at == impl_->parts.size()) found = false;
+        }
+        for (size_t i = turns.size(); i-- > keep && found;) {
+          tail_at = find_back(tail, tail_at, shown(turns[i]));
+          if (tail_at == tail.size()) found = false;
+        }
+        if (found) {
+          std::vector<PromptPart> out(impl_->parts.begin(), impl_->parts.begin() + (long)cached_at + 1);
+          out.insert(out.end(), tail.begin() + (long)tail_at + 1, tail.end());
+          return remember(std::move(out));
+        }
+      } catch (const std::exception &) {
+      }
+    }
+  }
+
   try {
-    return remember(build(native_tools));
+    return remember(build(native_tools, turns));
   } catch (const std::exception &e) {
     std::fprintf(stderr, "matrixchat: chat template error: %s\n", e.what());
   }
   if (native_tools) {
     sys = with_tools(system, chat_tools);
     try {
-      return remember(build(false));
+      return remember(build(false, turns));
     } catch (const std::exception &) {
     }
   }

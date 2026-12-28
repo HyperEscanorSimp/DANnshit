@@ -1004,6 +1004,12 @@ int main() {
   CHECK(join(own.render("S", {&bye}, false, false)) == "[system]S[user]Bye");
   ChatTemplate fresh("{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}", "", "", "");
   CHECK(join(fresh.render("S", {&bye}, false, false)) == join(own.render("S", {&bye}, false, false)));
+  ChatTemplate chatml("", "", "<s>", "</s>", "chatml");
+  Message reply{Role::Assistant, "Hello", 0, ""};
+  chatml.render("S", {&u}, false, false);
+  std::vector<const Message *> grown{&u, &reply, &bye};
+  ChatTemplate chatml_fresh("", "", "<s>", "</s>", "chatml");
+  CHECK(join(chatml.render("S", grown, false, false)) == join(chatml_fresh.render("S", grown, false, false)));
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_todo();
