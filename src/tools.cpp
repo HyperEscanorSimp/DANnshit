@@ -370,7 +370,11 @@ bool is_file(const string &p) {
   return fs::is_regular_file(p, ec);
 }
 
+#ifdef _WIN32
+bool executable(const string &p) { return access(p.c_str(), X_OK) == 0; }
+#else
 bool executable(const string &p) { return is_file(p) && access(p.c_str(), X_OK) == 0; }
+#endif
 
 string which(const string &name) {
   if (name.empty()) return "";
@@ -402,7 +406,11 @@ bool escalates(const string &cmd) {
     size_t b = i;
     while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
     string w = s.substr(b, i - b);
+#ifdef _WIN32
+    for (const char *bad : {"sudo", "su", "doas", "pkexec", "run0", "gksu", "kdesu", "runas", "gsudo"})
+#else
     for (const char *bad : {"sudo", "su", "doas", "pkexec", "run0", "gksu", "kdesu"})
+#endif
       if (w == bad) return true;
   }
   return false;
@@ -470,6 +478,9 @@ vector<string> parse_exec(const string &raw) {
 }
 
 bool find_app(const string &want, string &label, vector<string> &argv) {
+#ifdef _WIN32
+  return dan_find_app(want, label, argv);
+#endif
   string w = lower(want);
   if (w.size() > 8 && w.compare(w.size() - 8, 8, ".desktop") == 0) w.resize(w.size() - 8);
   string h = home();
@@ -768,6 +779,9 @@ Action plan_action(const ToolCall &call) {
     vector<string> argv;
     if (!find_app(x, label, argv)) {
       string bin = which(x);
+#ifdef _WIN32
+      if (bin.rfind("/dev/dan/", 0) == 0) bin.clear();
+#endif
       if (bin.empty()) return fail("No application named " + x);
       argv = {bin}, label = x;
     }
@@ -778,7 +792,11 @@ Action plan_action(const ToolCall &call) {
     if (escalates(x)) return fail("Privilege escalation is not allowed");
     act.a = x;
     act.argv = {"/bin/sh", "-c", x};
+#ifdef _WIN32
+    act.summary = "Run in " + home() + " with cmd /c: " + x;
+#else
     act.summary = "Run in " + home() + " with /bin/sh -c: " + x;
+#endif
   } else if (t == "set_volume") {
     string l = lower(x);
     int n = percent(l);
@@ -912,6 +930,10 @@ void reap(pid_t pid, int *st) {
 }
 
 string run_detached(char *const *argv, const string &dir, const string &what) {
+#ifdef _WIN32
+  if (dan_spawn(argv, dir.c_str(), -1, DAN_DETACH) < 0) return "Error launching " + what + ": " + strerror(errno);
+  return "Launched " + what;
+#endif
   int fd[2];
   if (pipe2(fd, O_CLOEXEC) != 0) return string("Error: ") + strerror(errno);
   pid_t pid = fork();
@@ -947,7 +969,11 @@ string run_detached(char *const *argv, const string &dir, const string &what) {
 string run_captured(char *const *argv, const string &dir) {
   int fd[2];
   if (pipe2(fd, O_CLOEXEC) != 0) return string("Error: ") + strerror(errno);
+#ifdef _WIN32
+  pid_t pid = dan_spawn(argv, dir.c_str(), fd[1]);
+#else
   pid_t pid = fork();
+#endif
   if (pid < 0) {
     close(fd[0]), close(fd[1]);
     return string("Error: ") + strerror(errno);

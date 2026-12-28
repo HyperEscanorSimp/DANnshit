@@ -93,7 +93,11 @@ string canonical_path(const string &path) {
     }
     cur = next;
   }
+#ifdef _WIN32
+  return dan_true_case(cur);
+#else
   return cur;
+#endif
 }
 
 // The location of the directory entry itself, without following a final symlink.
@@ -103,7 +107,11 @@ static string entry_path(const string &path) {
   if (name.empty() || name == "." || name == "..") return canonical_path(path);
   string parent = canonical_path(p.parent_path().string());
   if (parent.empty()) return "";
+#ifdef _WIN32
+  return dan_true_case(parent == "/" ? "/" + name : parent + "/" + name);
+#else
   return parent == "/" ? "/" + name : parent + "/" + name;
+#endif
 }
 
 bool Permissions::touches_app(const string &p) const {

@@ -124,7 +124,11 @@ int run(const std::vector<std::string> &args, std::string &out, std::atomic<int>
   std::vector<char *> argv;
   for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
   argv.push_back(nullptr);
+#ifdef _WIN32
+  pid_t pid = dan_spawn(argv.data(), nullptr, fd[1]);
+#else
   pid_t pid = fork();
+#endif
   if (pid < 0) {
     close(fd[0]);
     close(fd[1]);

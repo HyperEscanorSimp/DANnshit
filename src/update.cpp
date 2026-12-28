@@ -68,7 +68,11 @@ static int spawn(const std::vector<string> &args, const string &dir, string &out
   std::vector<char *> argv;
   for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
   argv.push_back(nullptr);
+#ifdef _WIN32
+  pid_t pid = dan_spawn(argv.data(), dir.c_str(), fd[1], DAN_QUIET_GIT);
+#else
   pid_t pid = fork();
+#endif
   if (pid < 0) {
     close(fd[0]);
     close(fd[1]);
@@ -342,7 +346,11 @@ void Updater::do_update(const string &gpu) {
     if (git({"merge", "--ff-only", "--quiet", target}, out) != 0) return fail("could not apply the update. " + tail_of(out, 200));
   }
 
+#ifdef _WIN32
+  string built = in_.repo + "/build/matrixchat.exe";
+#else
   string built = in_.repo + "/build/matrixchat";
+#endif
   string old_gpu = "off";
   {
     std::ifstream cache(in_.repo + "/build/CMakeCache.txt");

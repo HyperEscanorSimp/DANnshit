@@ -29,6 +29,9 @@ static string escape_markup(const string &s) {
 void notify_desktop(const string &title, const string &body) {
   string b = body.size() > 240 ? body.substr(0, 237) + "..." : body;
   while (!b.empty() && ((unsigned char)b.back() & 0xC0) == 0x80) b.pop_back();
+#ifdef _WIN32
+  return dan_notify(title, b);
+#endif
   std::vector<string> args;
   string ns = find_program("notify-send"), gd = find_program("gdbus");
   if (!ns.empty()) args = {ns, "-a", "DAN", "--", title, escape_markup(b)};

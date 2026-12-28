@@ -36,7 +36,12 @@ static std::string env(const char *k, const std::string &def) {
   return v && *v ? v : def;
 }
 
-std::string expand_path(const std::string &p) {
+std::string expand_path(const std::string &in) {
+#ifdef _WIN32
+  std::string p = dan_user_path(in);
+#else
+  const std::string &p = in;
+#endif
   if (p == "~" || p.rfind("~/", 0) == 0) return env("HOME", "") + p.substr(1);
   return p;
 }
