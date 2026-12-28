@@ -78,8 +78,8 @@ static void add_vc_runtime(const std::string &data_dir, const std::string &dir) 
   for (const char *d : dlls) fs::copy_file(from + "/" + d, dir + "/" + d, fs::copy_options::overwrite_existing, ec);
   if (fetched) fs::remove_all(tmp, ec);
 }
-#endif
 
+#endif
 std::string install_image_engine(const std::string &data_dir, const std::string &zip, bool gpu) {
   std::string sum = find_program("sha256sum"), out;
   if (sum.empty() || capture({sum, zip}, out) != 0 || out.compare(0, 64, gpu ? kImageGpuEngineSha : kImageEngineSha) != 0) {

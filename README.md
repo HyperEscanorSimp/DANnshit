@@ -47,7 +47,7 @@ To remove it:
 
 On 64-bit Windows 10 or 11, clone or download this repository and double-click `setup.cmd`. It needs no administrator rights. It downloads the build tools, llama.cpp and the default model, builds DAN, and adds a **DAN** shortcut to the Start menu and the desktop. Clone the repository with Git if you want `/update` to work.
 
-Settings live in `%APPDATA%\matrixchat`, and models and history in `%LOCALAPPDATA%\matrixchat`. DAN shows paths on your home drive without the drive letter, so `C:\Users\me` appears as `/Users/me`. To remove DAN, run `setup.cmd -Uninstall`, or `setup.cmd -Uninstall -Purge` to delete settings and models too.
+Settings live in `%APPDATA%\matrixchat`, and models and history in `%LOCALAPPDATA%\matrixchat`. DAN shows paths on your home drive without the drive letter, so `C:\Users\me` appears as `/Users/me`. To remove DAN, run `setup.cmd -Uninstall`, or `setup.cmd -Uninstall -Purge` to delete settings and models too. The Windows version runs on the CPU; GPU acceleration is not available there yet.
 
 ## Using it
 

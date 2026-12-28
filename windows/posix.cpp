@@ -187,6 +187,9 @@ static int enoent() { return errno = ENOENT, -1; }
 static struct Startup {
   Startup() {
     _set_fmode(_O_BINARY);
+    HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE), se = GetStdHandle(STD_ERROR_HANDLE);
+    if (so && so != INVALID_HANDLE_VALUE && _fileno(stdout) >= 0) _setmode(_fileno(stdout), _O_BINARY);
+    if (se && se != INVALID_HANDLE_VALUE && _fileno(stderr) >= 0) _setmode(_fileno(stderr), _O_BINARY);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     if ((!out || out == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
