@@ -53,6 +53,7 @@
 #include <cstring>
 #include <csignal>
 #include <poll.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
@@ -7213,16 +7214,99 @@ struct App {
     dirty = true;
   }
 
+  // Finished layout of the chat that was open before this one.
+  struct KeptLayout {
+    int chat = 0;
+    int cols = 0;
+    long long bytes = -1;
+    long long mtime = 0;
+    std::vector<Message> msgs;
+    Lines lines;
+    std::vector<Laid> laid;
+  } left_layout;
+  int shown_chat = 0;
+
+  KeptLayout take_layout() {
+    KeptLayout kept;
+    if (!shown_chat || job || chat_ready || laid_cols != cols || laid.size() != msgs.size()) return kept;
+    for (const Message &m : msgs)
+      if (m.role == Role::Notice) return kept;
+    kept.chat = shown_chat;
+    kept.cols = cols;
+    struct stat st {};
+    if (stat(store.chat_path(shown_chat).c_str(), &st) != 0) return KeptLayout();
+    kept.bytes = (long long)st.st_size;
+    kept.mtime = (long long)st.st_mtime;
+    kept.msgs = std::move(msgs);
+    kept.lines = std::move(lines);
+    kept.laid = std::move(laid);
+    return kept;
+  }
+
+  bool restore_layout() {
+    if (left_layout.chat != store.chat || left_layout.cols != cols || left_layout.msgs.size() != msgs.size() ||
+        left_layout.laid.size() != msgs.size())
+      return false;
+    for (size_t i = 0; i < msgs.size(); i++)
+      if (msgs[i].role != left_layout.msgs[i].role || msgs[i].text != left_layout.msgs[i].text) return false;
+    for (size_t i = 0; i < msgs.size(); i++) {
+      prepare_message(msgs[i]);
+      if (msgs[i].view != left_layout.msgs[i].view) return false;
+    }
+    lines = std::move(left_layout.lines);
+    laid = std::move(left_layout.laid);
+    for (size_t i = 0; i < msgs.size(); i++) {
+      msgs[i].stamp = laid[i].stamp;
+      msgs[i].shown = msgs[i].view.size();
+    }
+    laid_cols = cols;
+    chat_ready = 0;
+    left_layout = {};
+    return true;
+  }
+
+  bool reuse_layout() {
+    struct stat st {};
+    if (left_layout.chat != store.chat || left_layout.cols != cols || left_layout.msgs.empty()) return false;
+    if (stat(store.chat_path(store.chat).c_str(), &st) != 0) return false;
+    if (left_layout.bytes != (long long)st.st_size || left_layout.mtime != (long long)st.st_mtime) return false;
+    msgs = std::move(left_layout.msgs);
+    lines = std::move(left_layout.lines);
+    laid = std::move(left_layout.laid);
+    laid_cols = cols;
+    chat_ready = 0;
+    left_layout = {};
+    return true;
+  }
+
   void show_chat() {
+    KeptLayout leaving = take_layout();
     clear_sel();
+    chat_ctx.clear();
+    if (reuse_layout()) {
+      follow = true;
+      scroll = bottom_target();
+      shown_chat = store.chat;
+      left_layout = std::move(leaving);
+      return;
+    }
     msgs = store.load_history();
+    if (restore_layout()) {
+      relayout();
+      follow = true;
+      scroll = bottom_target();
+      shown_chat = store.chat;
+      left_layout = std::move(leaving);
+      return;
+    }
     chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
     for (size_t i = chat_ready; i < msgs.size(); i++) prepare_message(msgs[i]);
-    chat_ctx.clear();
     if (msgs.empty()) notice(store.plain_chat() ? "New chat-only conversation. PC actions and tools are off here." : "New chat. Your first message becomes its title.");
     relayout();
     follow = true;
     scroll = bottom_target();
+    shown_chat = store.chat;
+    left_layout = std::move(leaving);
   }
 
   void go_chat(int id) {
@@ -7276,6 +7360,7 @@ struct App {
       if (split && split->chat == id) split_command("cancel");
       bool here = id == store.chat;
       store.delete_chat(id);
+      if (left_layout.chat == id) left_layout = {};
       llm->drop_prompt();
       drop_persona(store.data_dir, id);
       persona_chat = 0;
@@ -9865,6 +9950,7 @@ struct App {
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);
     msgs = store.load_history();
+    shown_chat = store.chat;
     chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
     for (size_t i = chat_ready; i < msgs.size(); i++) prepare_message(msgs[i]);
     for (auto &m : msgs)
