@@ -2823,6 +2823,9 @@ struct App {
   }
 
   void build_gpu(const std::string &kind) {
+#ifdef _WIN32
+    return notice("GPU acceleration is not available in the Windows version of DAN yet.");
+#endif
     if (kind == "cuda" && find_program("nvcc").empty()) return notice("CUDA needs nvcc from the NVIDIA CUDA toolkit. /gpu auto uses Vulkan instead.");
     ask_prompt(kind == "off" ? "Remove GPU support?" : "Build GPU support into DAN?",
                kind == "off" ? "Rebuild DAN without the GPU backend."
@@ -4541,6 +4544,9 @@ struct App {
     }
     CustomAI c;
     if (sub == "data" || sub == "dataset") {
+#ifdef _WIN32
+      if (!name.empty() && dan_user_path(name)[0] == '/') name = dan_user_path(name);
+#endif
       if (!name.empty() && (name[0] == '/' || name[0] == '~' || name.rfind("./", 0) == 0)) more = rest, name = ".";
       if (!find_custom(name, c)) return;
       if (more.empty())
@@ -5190,7 +5196,12 @@ struct App {
 
   // Handles a model request. Returns false to leave it to the chat model.
   bool handle_model_request(const ModelRequest &r, bool forced = false) {
+#ifdef _WIN32
+    const std::string &kind = r.kind;
+    std::string t = dan_user_path(r.target);
+#else
     const std::string &kind = r.kind, &t = r.target;
+#endif
     if (t.empty()) {
       show_choices(kind, !r.add);
       return true;

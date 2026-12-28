@@ -405,7 +405,11 @@ bool model_request(const string &text, ModelRequest &r) {
       if (lower(tok[i]) == "model" && i > 0) kind = kind_word(lower(tok[i - 1]));
 
   for (size_t i = start; i < tok.size(); i++) {
+#ifdef _WIN32
+    const string w = dan_user_path(tok[i]);
+#else
     const string &w = tok[i];
+#endif
     string lw = lower(w);
     bool url = lw.rfind("https://", 0) == 0;
     bool path = (w[0] == '/' || w.rfind("~/", 0) == 0 || w.rfind("./", 0) == 0) && lw.find(".gguf") != string::npos;

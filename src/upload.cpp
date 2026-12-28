@@ -540,7 +540,11 @@ std::string uri_path(const std::string &uri) {
       i += 2;
     } else o += u[i];
   }
+#ifdef _WIN32
+  return dan_user_path(o);
+#else
   return o;
+#endif
 }
 
 std::string upload_request(const std::string &text) {

@@ -553,6 +553,9 @@ string custom_request(const string &text) {
         }
     }
     path = unquote(path);
+#ifdef _WIN32
+    path = dan_user_path(path);
+#endif
     if (path.empty() || (path[0] != '/' && path.rfind("~/", 0) != 0 && path.rfind("./", 0) != 0)) return "";
     return "data " + (who.empty() ? string(".") : custom_name(unquote(who))) + " " + path;
   }

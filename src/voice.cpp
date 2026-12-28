@@ -118,6 +118,7 @@ std::string record_audio(const std::string &out, const std::atomic<bool> &stop) 
   t.join();
   std::ifstream f(raw, std::ios::binary);
   pcm.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  f.close();
   std::remove(raw.c_str());
   if (early && pcm.empty()) return "Could not record from the microphone. " + trim(log);
   if (pcm.size() < (size_t)rate / 2) return "The recording was too short.";

@@ -337,10 +337,17 @@ string video_request(const string &text) {
                             "make an animation of ", "generate a clip of ", "make a clip of "});
 }
 
+#ifdef _WIN32
+const char *const kAudioEngineUrl = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-windows-x64-cpu-portable.zip";
+const char *const kAudioGpuEngineUrl = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-windows-x64-vulkan-portable.zip";
+static const char *const kAudioEngineSha = "ff5bd6f59d5ab11b765f0b1253df74da63b4edf153845d68064ddfa2decc410f";
+static const char *const kAudioGpuEngineSha = "99e8a05111441e504b9c3df7a4f8c4a3d79abc3fd2c4ea14e50d09e11718295f";
+#else
 const char *const kAudioEngineUrl = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-ubuntu-x64-cpu-portable.tar.gz";
 const char *const kAudioGpuEngineUrl = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-ubuntu-x64-vulkan-portable.tar.gz";
 static const char *const kAudioEngineSha = "a5bd44b4b24f59fd2ad04f9ae9910c53ed6212cfda90ccdf045bad4fc2ad388f";
 static const char *const kAudioGpuEngineSha = "6c01ed5f6a6a6add1d15978ed91f4e229f0f10bbaa7f4a7eb1dd98f7ad8a4564";
+#endif
 
 static string audio_dir(const string &data_dir, bool gpu) { return data_dir + "/audio/engine" + (gpu ? "-gpu" : ""); }
 
@@ -361,7 +368,11 @@ string install_audio_engine(const string &data_dir, const string &tgz, bool gpu)
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp, ec);
   out.clear();
+#ifdef _WIN32
+  int rc = tar.empty() ? -1 : capture({tar, "-xf", tgz, "-C", tmp}, out);
+#else
   int rc = tar.empty() ? -1 : capture({tar, "-xzf", tgz, "-C", tmp, "--no-same-owner"}, out);
+#endif
   fs::remove(tgz, ec);
   if (rc != 0) {
     fs::remove_all(tmp, ec);
@@ -372,7 +383,11 @@ string install_audio_engine(const string &data_dir, const string &tgz, bool gpu)
   capture({tmp + "/audiocpp_cli", "--version"}, out);
   if (out.find("audio.cpp") == string::npos) {
     fs::remove_all(tmp, ec);
+#ifdef _WIN32
+    return "The audio engine cannot run on this system.";
+#else
     return "The audio engine cannot run on this system. It needs Linux Mint 22, Ubuntu 24.04 or newer, or audiocpp_cli on your PATH.";
+#endif
   }
   fs::remove_all(d, ec);
   fs::rename(tmp, d, ec);

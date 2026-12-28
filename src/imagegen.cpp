@@ -11,6 +11,14 @@
 
 namespace fs = std::filesystem;
 
+#ifdef _WIN32
+const char *const kImageEngineUrl =
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/sd-master-400a530-bin-win-cpu-x64.zip";
+static const char *const kImageEngineSha = "3e33a8c40f7527dcf2a9e0942f44df200529badc1ba7e747c3bc023dcd7e4be0";
+const char *const kImageGpuEngineUrl =
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/sd-master-400a530-bin-win-vulkan-x64.zip";
+static const char *const kImageGpuEngineSha = "8deed846e8ca3d3aff009f64bbde37b23719b9484e8fd091382640bfecce694a";
+#else
 const char *const kImageEngineUrl =
     "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/"
     "sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64.zip";
@@ -19,6 +27,7 @@ const char *const kImageGpuEngineUrl =
     "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/"
     "sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip";
 static const char *const kImageGpuEngineSha = "62a5d3f3913ec80cda499c2d2bd52e6d2e49eff6aa021dfbb2a5aa2bb8193d61";
+#endif
 
 std::string image_gpu_engine(const std::string &data_dir) {
   std::string p = data_dir + "/image/engine-gpu/sd-cli";
@@ -32,6 +41,44 @@ std::string image_engine(const std::string &data_dir) {
   if (file_exists(p)) return p;
   return find_program("sd-cli");
 }
+
+#ifdef _WIN32
+// The Windows build of sd-cli needs the Visual C++ runtime. When Windows lacks it,
+// take the copies that ship with audio.cpp.
+static void add_vc_runtime(const std::string &data_dir, const std::string &dir) {
+  static const char *const dlls[] = {"msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+                                     "msvcp140_codecvt_ids.dll", "vcomp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+                                     "vcruntime140_threads.dll"};
+  const char *root = getenv("SystemRoot");
+  std::string sys = root ? root : "/Windows";
+  if (file_exists(sys + "/System32/msvcp140.dll") && file_exists(sys + "/System32/vcomp140.dll") &&
+      file_exists(sys + "/System32/vcruntime140_1.dll"))
+    return;
+  std::error_code ec;
+  std::string from = data_dir + "/audio/engine", tmp = dir + "/runtime", zip = dir + "/runtime.zip", out;
+  bool fetched = false;
+  if (!file_exists(from + "/vcomp140.dll")) {
+    std::string curl = find_program("curl"), sum = find_program("sha256sum"), tar = find_program("tar");
+    if (curl.empty() || sum.empty() || tar.empty()) return;
+    fetched = true;
+    from = tmp + "/libs";
+    fs::create_directories(tmp, ec);
+    bool ok = capture({curl, "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "300", "-o", zip, "--",
+                       "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-lib-windows-x64-cpu-portable.zip"},
+                      out) == 0;
+    out.clear();
+    ok = ok && capture({sum, zip}, out) == 0 && out.compare(0, 64, "c840d7ec02983597be12f9362af2d3552f7353795788d3b5504f2059496e7fe8") == 0;
+    ok = ok && capture({tar, "-xf", zip, "-C", tmp}, out) == 0;
+    fs::remove(zip, ec);
+    if (!ok) {
+      fs::remove_all(tmp, ec);
+      return;
+    }
+  }
+  for (const char *d : dlls) fs::copy_file(from + "/" + d, dir + "/" + d, fs::copy_options::overwrite_existing, ec);
+  if (fetched) fs::remove_all(tmp, ec);
+}
+#endif
 
 std::string install_image_engine(const std::string &data_dir, const std::string &zip, bool gpu) {
   std::string sum = find_program("sha256sum"), out;
@@ -51,11 +98,18 @@ std::string install_image_engine(const std::string &data_dir, const std::string 
   }
   for (const char *x : {"sd-server", "start-server.sh", "start-server.bat"}) fs::remove(tmp + "/" + x, ec);
   chmod((tmp + "/sd-cli").c_str(), 0700);
+#ifdef _WIN32
+  add_vc_runtime(data_dir, tmp);
+#endif
   out.clear();
   capture({tmp + "/sd-cli", "--help"}, out);
   if (out.find("stable-diffusion.cpp") == std::string::npos) {
     fs::remove_all(tmp, ec);
+#ifdef _WIN32
+    return "The image engine cannot run on this system. Install the Microsoft Visual C++ Redistributable and try again.";
+#else
     return "The image engine cannot run on this system. It needs Linux Mint 22, Ubuntu 24.04 or newer, or sd-cli on your PATH.";
+#endif
   }
   fs::remove_all(d, ec);
   fs::rename(tmp, d, ec);

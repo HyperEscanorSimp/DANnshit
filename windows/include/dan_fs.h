@@ -71,6 +71,29 @@ inline path absolute(const path &p) {
 }
 path weakly_canonical(const path &p, std::error_code &ec);
 
+// Throwing forms.
+inline void check(const std::error_code &ec) {
+  if (ec) throw std::system_error(ec);
+}
+#define DAN_FS1(R, F) \
+  inline R F(const path &p) { std::error_code ec; R r = F(p, ec); check(ec); return r; }
+DAN_FS1(bool, exists)
+inline bool is_directory(const path &p) { std::error_code ec; return is_directory(p, ec); }
+inline bool is_regular_file(const path &p) { std::error_code ec; return is_regular_file(p, ec); }
+inline bool is_symlink(const path &p) { std::error_code ec; return is_symlink(p, ec); }
+DAN_FS1(uintmax_t, file_size)
+DAN_FS1(bool, create_directories)
+DAN_FS1(uintmax_t, remove_all)
+DAN_FS1(path, weakly_canonical)
+#undef DAN_FS1
+inline void rename(const path &a, const path &b) { std::error_code ec; rename(a, b, ec); check(ec); }
+inline bool copy_file(const path &a, const path &b, copy_options o = copy_options::none) {
+  std::error_code ec;
+  bool r = copy_file(a, b, o, ec);
+  check(ec);
+  return r;
+}
+
 class directory_entry {
   danfs::path p_;
 

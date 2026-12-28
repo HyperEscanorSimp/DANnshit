@@ -38,7 +38,11 @@ static string refusal(const FileSearch &f, const string &d) {
   for (unsigned char c : d)
     if (c < 0x20 || c == 0x7f) return "That folder name has unsupported characters.";
   if (d == "/") return "Choose a folder that holds your files, not the whole system.";
+#ifdef _WIN32
+  for (const char *s : {"/Windows", "/Program Files", "/Program Files (x86)", "/ProgramData", "/dev"})
+#else
   for (const char *s : {"/proc", "/sys", "/dev", "/etc", "/run", "/boot", "/usr", "/bin", "/sbin", "/lib", "/var/lib"})
+#endif
     if (within(d, s)) return "DAN does not search system folders.";
   for (const string *a : {&f.config_dir, &f.data_dir})
     if (within(d, canonical_path(*a))) return "DAN does not search its own settings or data.";

@@ -57,7 +57,11 @@ const Tool kTools[] = {
      "Current path of the file, relative to the home directory unless absolute.", "destination",
      "New path of the file, relative to the home directory unless absolute."},
     {"delete_file", "Delete a file.", "path", kPath, nullptr, nullptr},
+#ifdef _WIN32
+    {"run_command", "Run a Windows Command Prompt (cmd.exe) command on the user's computer and return its output.", "command",
+#else
     {"run_command", "Run a shell command on the user's computer and return its output.", "command",
+#endif
      "The shell command to run.", nullptr, nullptr},
     {"set_volume", "Change the system audio volume.", "level",
      "A number from 0 to 100, or one of: up, down, mute, unmute.", nullptr, nullptr},
@@ -769,6 +773,13 @@ Action plan_action(const ToolCall &call) {
   const string &t = act.tool;
   auto launch = [&](const string &what, vector<string> argv, bool detach) {
     act.summary = what + ": " + cmdline(argv);
+#ifdef _WIN32
+    if (argv[0].rfind("/dev/dan/", 0) == 0) {
+      if (argv[0] == "/dev/dan/xdg-open" && argv.size() == 2) act.summary = what + ": " + cmdline({argv[1]});
+      else if (argv[0] == "/dev/dan/wpctl") act.summary = what + " (" + act.a + ")";
+      else if (argv[0] == "/dev/dan/brightnessctl") act.summary = what;
+    }
+#endif
     act.argv = std::move(argv);
     act.detach = detach;
   };

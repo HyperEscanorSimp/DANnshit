@@ -159,7 +159,6 @@ int dan_spawn(char *const argv[], const char *dir, int out, int flags) {
     bool self = lower(to_unix(exe)) == lower(self_path());
     for (size_t i = 1; i < args.size(); i++) {
       std::string a = args[i];
-      if (lower(utf8(exe)).find("tar.exe") != std::string::npos && a == "--no-same-owner") continue;
       if (!self) a = native_arg(a);
       cmd += L" " + quote(wide(a));
     }

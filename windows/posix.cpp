@@ -216,6 +216,9 @@ static struct Startup {
 
 static std::string unix_path_list() {
   std::string o = "/dev/dan";
+  // Windows' own curl and tar come first.
+  std::string sys = to_unix(wenv(L"SystemRoot") + L"\\System32");
+  if (!drive_prefix(sys)) o += ":" + sys;
   std::wstring all = wenv(L"PATH");
   for (size_t b = 0; b <= all.size();) {
     size_t e = all.find(L';', b);
@@ -264,6 +267,7 @@ std::string dan_user_path(const std::string &p) {
   std::string s = p;
   if (s.size() >= 2 && isalpha((unsigned char)s[0]) && s[1] == ':' && (s.size() == 2 || s[2] == '\\' || s[2] == '/'))
     return to_unix(wide(s));
+  if (drive_prefix(s)) return to_unix(wide(s.substr(1)));
   if (s.find("://") == std::string::npos) std::replace(s.begin(), s.end(), '\\', '/');
   return s;
 }
@@ -425,6 +429,15 @@ static int remove_path(const std::wstring &w) {
   if (a == INVALID_FILE_ATTRIBUTES) return fail();
   if (a & FILE_ATTRIBUTE_DIRECTORY) return RemoveDirectoryW(w.c_str()) ? 0 : fail();
   if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(w.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+  // Unlink the name at once even while the file is still open, as on Unix.
+  HANDLE h = CreateFileW(w.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h != INVALID_HANDLE_VALUE) {
+    FILE_DISPOSITION_INFO_EX d{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
+    BOOL ok = SetFileInformationByHandle(h, FileDispositionInfoEx, &d, sizeof d);
+    CloseHandle(h);
+    if (ok) return 0;
+  }
   return DeleteFileW(w.c_str()) ? 0 : fail();
 }
 
@@ -444,6 +457,26 @@ int dan_chdir(const char *p) {
 static int move_path(const std::wstring &a, const std::wstring &b) {
   if (MoveFileExW(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING)) return 0;
   DWORD e = GetLastError();
+  if (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION) {
+    // Replace a target that is still open for reading.
+    std::wstring full(32768, 0);
+    DWORD n = GetFullPathNameW(b.c_str(), (DWORD)full.size(), &full[0], nullptr);
+    HANDLE h = CreateFileW(a.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      bool ok = false;
+      if (n && n < full.size()) {
+        std::vector<char> buf(sizeof(FILE_RENAME_INFO) + n * sizeof(wchar_t));
+        auto *ri = (FILE_RENAME_INFO *)buf.data();
+        ri->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        ri->FileNameLength = n * sizeof(wchar_t);
+        memcpy(ri->FileName, full.data(), ri->FileNameLength);
+        ok = SetFileInformationByHandle(h, FileRenameInfoEx, ri, (DWORD)buf.size());
+      }
+      CloseHandle(h);
+      if (ok) return 0;
+    }
+  }
   // A running executable cannot be overwritten, but it can be moved aside.
   if ((e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION) && present(b) && b.size() > 4 &&
       _wcsicmp(b.c_str() + b.size() - 4, L".exe") == 0) {
@@ -521,7 +554,27 @@ static std::wstring binary_mode(const wchar_t *m) {
 }
 
 extern "C" {
-static FILE *__real__wfopen(const wchar_t *n, const wchar_t *m) { return _wfsopen(n, m, 0x40); }
+// Opens with delete sharing so files can be removed or replaced while open.
+static FILE *__real__wfopen(const wchar_t *n, const wchar_t *m) {
+  if (!m[0] || wcschr(m, L',') || wcschr(m, L't') || wcschr(m, L'x')) return _wfsopen(n, m, 0x40);
+  bool plus = wcschr(m, L'+') != nullptr;
+  DWORD want = GENERIC_READ, how = OPEN_EXISTING;
+  int fl = _O_RDONLY;
+  if (m[0] == L'w') want = GENERIC_WRITE, how = CREATE_ALWAYS, fl = _O_WRONLY;
+  else if (m[0] == L'a') want = FILE_APPEND_DATA | SYNCHRONIZE, how = OPEN_ALWAYS, fl = _O_WRONLY | _O_APPEND;
+  else if (m[0] != L'r') return _wfsopen(n, m, 0x40);
+  if (plus) {
+    want |= GENERIC_READ | (m[0] == L'a' ? 0 : GENERIC_WRITE);
+    fl = (fl & _O_APPEND) | _O_RDWR;
+  }
+  HANDLE h = CreateFileW(n, want, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, how, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return fail(), nullptr;
+  int fd = _open_osfhandle((intptr_t)h, fl | _O_BINARY | _O_NOINHERIT);
+  if (fd < 0) return CloseHandle(h), nullptr;
+  FILE *f = _wfdopen(fd, m);
+  if (!f) _close(fd);
+  return f;
+}
 
 int __wrap__wopen(const wchar_t *name, int flags, int mode) {
   if (name[0] != L'/') return _wsopen(name, flags, 0x40, mode);
@@ -773,7 +826,9 @@ file_status symlink_status(const path &p, error_code &ec) {
 }
 bool exists(const path &p, error_code &ec) {
   if (!helper_name(p.string()).empty()) return ec.clear(), true;
-  return attrs(p, ec) != INVALID_FILE_ATTRIBUTES;
+  bool r = attrs(p, ec) != INVALID_FILE_ATTRIBUTES;
+  if (!r && ec.value() == ENOENT) ec.clear();
+  return r;
 }
 bool is_directory(const path &p, error_code &ec) {
   DWORD a = attrs(p, ec);
@@ -838,7 +893,7 @@ bool create_directories(const path &p, error_code &ec) {
     if (!(a & FILE_ATTRIBUTE_DIRECTORY)) ec = error_code(ENOTDIR, generic_category());
     return false;
   }
-  for (size_t i = 3; i <= w.size(); i++) {
+  for (size_t i = w.size() > 2 && w[1] == L':' ? 3 : 1; i <= w.size(); i++) {
     if (i < w.size() && w[i] != L'\\') continue;
     wstring part = w.substr(0, i);
     if (part.empty() || part.back() == L':') continue;

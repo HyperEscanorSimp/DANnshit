@@ -291,7 +291,11 @@ string Updater::rebuild(const string &gpu) {
 }
 
 string Updater::start(bool add_gpu) {
+#ifdef _WIN32
+  if (in_.repo.empty()) return "This copy of DAN was not installed from a git branch. Clone the repository and run setup.cmd.";
+#else
   if (in_.repo.empty()) return "This copy of DAN was not installed from a git branch. Run ./setup.sh from the repository.";
+#endif
   if (state_ == UpdateState::Building) return "An update is already in progress.";
   if (state_ == UpdateState::Ready) return "The update is ready and will restart the app when it is idle.";
   if (state_ == UpdateState::Checking) {
