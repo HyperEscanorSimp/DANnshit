@@ -1000,6 +1000,10 @@ int main() {
   ChatTemplate own("{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}", "", "", "");
   CHECK(own.format() == "model");
   CHECK(join(own.render("S", {&u}, false, false)) == "[system]S[user]Hi");
+  Message bye{Role::User, "Bye", 0, ""};
+  CHECK(join(own.render("S", {&bye}, false, false)) == "[system]S[user]Bye");
+  ChatTemplate fresh("{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}", "", "", "");
+  CHECK(join(fresh.render("S", {&bye}, false, false)) == join(own.render("S", {&bye}, false, false)));
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_todo();

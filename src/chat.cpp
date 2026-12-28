@@ -98,6 +98,13 @@ struct ChatTemplate::Impl {
     if (it == chat_tools.end()) it = chat_tools.emplace(flags, json::parse(tools_json(flags))).first;
     return it->second;
   }
+  bool have = false;
+  std::string system;
+  bool tools = false, think = false;
+  int chat_flags = 0;
+  std::vector<Role> roles;
+  std::vector<std::string> texts;
+  std::vector<PromptPart> parts;
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -141,6 +148,35 @@ ChatTemplate::~ChatTemplate() = default;
 
 std::vector<PromptPart> ChatTemplate::render(const std::string &system, const std::vector<const Message *> &turns,
                                              bool tools, bool think, int chat_tools) {
+  auto remember = [&](std::vector<PromptPart> out) {
+    impl_->have = true;
+    impl_->system = system;
+    impl_->tools = tools;
+    impl_->think = think;
+    impl_->chat_flags = chat_tools;
+    impl_->roles.clear();
+    impl_->texts.clear();
+    for (const Message *m : turns) impl_->roles.push_back(m->role), impl_->texts.push_back(m->text);
+    impl_->parts = out;
+    return out;
+  };
+  // The next prompt often changes only the latest turn. Keep the rendered start when that text is its own part.
+  if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
+      impl_->chat_flags == chat_tools && !turns.empty() && impl_->roles.size() == turns.size()) {
+    bool same = true;
+    for (size_t i = 0; i + 1 < turns.size() && same; i++)
+      same = impl_->roles[i] == turns[i]->role && impl_->texts[i] == turns[i]->text;
+    if (same && impl_->roles.back() == turns.back()->role) {
+      if (impl_->texts.back() == turns.back()->text) return impl_->parts;
+      size_t last = impl_->parts.size();
+      while (last > 0 && !impl_->parts[last - 1].input) last--;
+      if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back()) {
+        impl_->parts[last - 1].text = turns.back()->text;
+        impl_->texts.back() = turns.back()->text;
+        return impl_->parts;
+      }
+    }
+  }
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
   bool python = t->src.find("List of tools: [") != std::string::npos;
   bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
@@ -224,14 +260,14 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
   };
 
   try {
-    return build(native_tools);
+    return remember(build(native_tools));
   } catch (const std::exception &e) {
     std::fprintf(stderr, "matrixchat: chat template error: %s\n", e.what());
   }
   if (native_tools) {
     sys = with_tools(system, chat_tools);
     try {
-      return build(false);
+      return remember(build(false));
     } catch (const std::exception &) {
     }
   }
@@ -255,5 +291,5 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     len = llama_chat_apply_template(name, chat.data(), chat.size(), true, &out[0], (int)out.size());
   }
   out.resize(len > 0 ? len : 0);
-  return {{out, false}};
+  return remember({{out, false}});
 }
