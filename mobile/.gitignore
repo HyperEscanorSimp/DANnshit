@@ -1,1 +1,4 @@
 /build/
+/ios/DAN.xcodeproj/xcuserdata/
+/ios/DAN.xcodeproj/project.xcworkspace/
+.DS_Store

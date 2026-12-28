@@ -31,6 +31,25 @@ Install it in either way:
 
 The build signs the app with a personal key in `~/.local/share/dan-mobile/android.keystore`. Keep that file so later builds install over the old one.
 
+## iOS
+
+You need an iPhone or iPad on iOS 16.4 or newer and a Mac with Xcode. On the Mac:
+
+```sh
+brew install cmake
+mobile/ios/build.sh
+```
+
+This builds the on-device engine and opens the project in Xcode. Then:
+
+1. Plug in the iPhone and choose it as the run destination at the top of Xcode.
+2. Select the **DAN** target, open **Signing & Capabilities**, and choose your Apple ID team. A free Apple ID works.
+3. Press Run. If the iPhone asks, turn on Developer Mode in Settings > Privacy & Security and trust your developer profile in Settings > General > VPN & Device Management.
+
+With a free Apple ID the app stops opening after 7 days until you run it from Xcode again. To keep your signing team out of the repository, pass it instead: `TEAM=XXXXXXXXXX mobile/ios/build.sh`. `mobile/ios/build.sh --simulator` builds the engine for the iOS Simulator.
+
+Without a Mac, open the address from `/remote tailscale` in Safari on the iPhone and use Share > Add to Home Screen. That gives you the desktop chat without the on-device Phone mode.
+
 ## Tests
 
 ```sh
@@ -41,4 +60,13 @@ mobile/build/host/dan_engine_test path/to/model.gguf
 # With the desktop app running `/remote local`:
 javac -d mobile/build/nettest mobile/android/src/app/dan/mobile/Net.java mobile/tests/NetTest.java
 java -cp mobile/build/nettest app.dan.mobile.NetTest http://127.0.0.1:8765 YOUR_KEY
+
+# The iOS networking and engine code, with a Swift toolchain on Linux:
+H=mobile/build/host
+swiftc -swift-version 5 -parse-as-library -import-objc-header mobile/engine/dan_engine.h \
+  mobile/ios/Net.swift mobile/ios/Engine.swift mobile/tests/IOSTest.swift \
+  $H/libdan.a $H/llama/src/libllama.a $H/llama/ggml/src/libggml.a \
+  $H/llama/ggml/src/libggml-cpu.a $H/llama/ggml/src/libggml-base.a "$(g++ -print-file-name=libstdc++.so)" \
+  -o mobile/build/ios_test
+mobile/build/ios_test http://127.0.0.1:8765 YOUR_KEY path/to/model.gguf
 ```
