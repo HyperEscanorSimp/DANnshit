@@ -14,7 +14,7 @@ target_compile_definitions(dan_windows PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00
 target_compile_options(dan_windows PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
 target_include_directories(dan_windows INTERFACE ${DAN_WIN}/include)
 target_compile_options(dan_windows INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-include${DAN_WIN}/include/dan_win.h>)
-target_link_libraries(dan_windows INTERFACE user32 gdi32 shell32 ole32 oleaut32 uuid comdlg32 ws2_32 iphlpapi bcrypt winmm advapi32)
+target_link_libraries(dan_windows INTERFACE user32 gdi32 shell32 ole32 oleaut32 uuid comdlg32 ws2_32 iphlpapi bcrypt winmm advapi32 setupapi)
 foreach(f fopen _wfopen __imp__wfopen __imp__wopen rename remove open read write close)
   target_link_options(dan_windows INTERFACE -Wl,--wrap=${f})
 endforeach()

@@ -5,6 +5,7 @@ param(
   [switch]$Purge,
   [switch]$SkipModel,
   [string]$ModelUrl = "",
+  [string]$Gpu = "auto",
   [string]$LlamaTag = "v1.2.0",
   [switch]$Help
 )
@@ -37,17 +38,20 @@ function WriteText($file, $text) { [IO.File]::WriteAllText($file, $text, (New-Ob
 
 if ($Help) {
   Write-Host @"
-Usage: setup.cmd [-SkipModel] [-ModelUrl URL] [-Uninstall [-Purge]]
+Usage: setup.cmd [-SkipModel] [-ModelUrl URL] [-Gpu auto|vulkan|off] [-Uninstall [-Purge]]
 
   (no option)         Download build tools and the model, build and install DAN.
   -SkipModel          Do not download a model.
   -ModelUrl URL       Download a different .gguf model.
+  -Gpu auto|vulkan|off  GPU support (default auto: Vulkan when a GPU is found).
   -Uninstall          Remove DAN and its build tools. Keeps settings and models.
   -Uninstall -Purge   Also remove DAN settings, user data and models.
 "@
   exit 0
 }
 if ($Purge -and -not $Uninstall) { Fail "-Purge can only be used with -Uninstall." }
+$Gpu = $Gpu.ToLower()
+if ($Gpu -notin 'auto', 'vulkan', 'off') { Fail "-Gpu must be auto, vulkan or off." }
 
 $repo = $PSScriptRoot
 Set-Location $repo
@@ -139,12 +143,47 @@ $cxx = (Join-Path $cc 'clang++.exe').Replace('\', '/')
 if ((Test-Path $cache) -and -not (Select-String -Path $cache -SimpleMatch $cxx -Quiet)) {
   Remove-Item -Recurse -Force (Join-Path $repo 'build')
 }
+# Whether an NVIDIA, AMD or Intel GPU has a Vulkan driver.
+function HasGpu {
+  if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll'))) { return $false }
+  $cards = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -match 'VEN_(10DE|1002|8086)' })
+  if (-not $cards) { return $false }
+  $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+  foreach ($k in Get-ChildItem $class -ErrorAction SilentlyContinue) {
+    $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+    if ($p.MatchingDeviceId -match 'VEN_(10DE|1002|8086)' -and $p.VulkanDriverName) { return $true }
+  }
+  $legacy = Get-Item 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue
+  return [bool]($legacy -and $legacy.ValueCount -gt 0)
+}
+$gpuBuild = $Gpu
+$autoGpu = $false
+if ($gpuBuild -eq 'auto') {
+  $gpuBuild = 'off'
+  $cfg = Join-Path $config 'config'
+  if ((Test-Path $cfg) -and (Select-String -Path $cfg -Pattern '^x\.gpu=off\s*$' -Quiet)) { }
+  elseif (HasGpu) {
+    $gpuBuild = 'vulkan'
+    $autoGpu = $true
+    Write-Host "Found a GPU. Building DAN with GPU support..."
+  }
+}
+
+function BuildDan($kind) {
+  & cmake.exe -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DMATRIXCHAT_GPU=$kind" -DGGML_CCACHE=OFF `
+    "-DCMAKE_C_COMPILER=$((Join-Path $cc 'clang.exe').Replace('\', '/'))" "-DCMAKE_CXX_COMPILER=$cxx" `
+    "-DCMAKE_RC_COMPILER=$((Join-Path $cc 'windres.exe').Replace('\', '/'))" `
+    "-DCMAKE_MAKE_PROGRAM=$((Join-Path $ninja 'ninja.exe').Replace('\', '/'))" | Out-Host
+  if ($LASTEXITCODE -ne 0) { return $false }
+  & cmake.exe --build build --target matrixchat | Out-Host
+  return $LASTEXITCODE -eq 0
+}
 Write-Host "Building DAN..."
-Run cmake.exe @('-S', '.', '-B', 'build', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DMATRIXCHAT_GPU=off',
-  '-DGGML_CCACHE=OFF', "-DCMAKE_C_COMPILER=$((Join-Path $cc 'clang.exe').Replace('\', '/'))", "-DCMAKE_CXX_COMPILER=$cxx",
-  "-DCMAKE_RC_COMPILER=$((Join-Path $cc 'windres.exe').Replace('\', '/'))",
-  "-DCMAKE_MAKE_PROGRAM=$((Join-Path $ninja 'ninja.exe').Replace('\', '/'))")
-Run cmake.exe @('--build', 'build', '--target', 'matrixchat')
+if (-not (BuildDan $gpuBuild)) {
+  if (-not $autoGpu) { Fail "The build failed." }
+  Write-Host "Could not build GPU support. Building DAN for the CPU instead..."
+  if (-not (BuildDan 'off')) { Fail "The build failed." }
+}
 $built = Join-Path $repo 'build\matrixchat.exe'
 if (-not (Test-Path $built)) { Fail "Build did not produce build\matrixchat.exe." }
 
@@ -153,6 +192,7 @@ foreach ($old in "$exe.previous", "$exe.old") { if (Test-Path $old) { Remove-Ite
 
 # Remember the tools and where this copy came from so /update can rebuild DAN.
 WriteText (Join-Path $data 'tools') (($dirs -join "`n") + "`n")
+# DAN does not need to try adding GPU support on its own after this.
 WriteText (Join-Path $data 'gpu-build') ''
 $install = Join-Path $data 'install'
 if (Test-Path $install) { Remove-Item $install }

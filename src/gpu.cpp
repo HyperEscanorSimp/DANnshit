@@ -21,6 +21,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#ifdef _WIN32
+#include <thread>
+#endif
 
 static std::atomic<int> chosen{0};
 
@@ -97,6 +100,9 @@ ggml_backend_device **gpu_devices(int layers) {
   return one[0] ? one : none;
 }
 
+#ifdef _WIN32
+bool gpu_present() { return dan_gpu_present(); }
+#else
 static std::string read1(const std::string &p) {
   std::ifstream f(p);
   std::string s;
@@ -129,6 +135,7 @@ bool gpu_present() {
     if (fs::exists(lib, ec)) return true;
   return false;
 }
+#endif
 
 static double ms_now() {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -180,6 +187,13 @@ static double time_model(const std::string &path, int layers, int threads) {
 
 int gpu_bench_main(int argc, char **argv) {
   if (argc != 4) return 2;
+#ifdef _WIN32
+  // Windows has no timeout program, so the comparison limits itself.
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(180));
+    _exit(124);
+  }).detach();
+#endif
   llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
   llama_backend_init();
   std::string model = argv[2];

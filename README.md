@@ -47,7 +47,7 @@ To remove it:
 
 On 64-bit Windows 10 or 11, clone or download this repository and double-click `setup.cmd`. It needs no administrator rights. It downloads the build tools, llama.cpp and the default model, builds DAN, and adds a **DAN** shortcut to the Start menu and the desktop. Clone the repository with Git if you want `/update` to work.
 
-Settings live in `%APPDATA%\matrixchat`, and models and history in `%LOCALAPPDATA%\matrixchat`. Paths are shown and typed the usual Windows way, such as `C:\Users\me\notes.txt`. To remove DAN, run `setup.cmd -Uninstall`, or `setup.cmd -Uninstall -Purge` to delete settings and models too. The Windows version runs on the CPU; GPU acceleration is not available there yet.
+Settings live in `%APPDATA%\matrixchat`, and models and history in `%LOCALAPPDATA%\matrixchat`. Paths are shown and typed the usual Windows way, such as `C:\Users\me\notes.txt`. To remove DAN, run `setup.cmd -Uninstall`, or `setup.cmd -Uninstall -Purge` to delete settings and models too. GPU acceleration works as on Linux through Vulkan; run `setup.cmd -Gpu off` to install without it.
 
 ## Using it
 
@@ -339,11 +339,11 @@ A skill only adds instructions to the reply. PC actions still go through the usu
 
 ## GPU acceleration
 
-DAN uses the GPU automatically when one is available and faster than the CPU. If `./setup.sh` finds an NVIDIA, AMD or Intel GPU with a Vulkan driver, it builds DAN with Vulkan support. An existing CPU-only copy adds GPU support once in the background. If that build fails, DAN stays on the CPU.
+DAN uses the GPU automatically when one is available and faster than the CPU. If `./setup.sh` or `setup.cmd` finds an NVIDIA, AMD or Intel GPU with a Vulkan driver, it builds DAN with Vulkan support. An existing CPU-only copy adds GPU support once in the background. If that build fails, DAN stays on the CPU.
 
 The first time each chat model loads, including after `/upgrade`, DAN briefly compares the GPU with the CPU and uses the GPU only when it is clearly faster. It remembers the result. If the GPU fails to load or run a model, DAN switches that model to the CPU.
 
-`/gpu` shows the current mode. `/gpu off` or the **GPU acceleration** switch in the Settings drawer turns it off, and `/gpu auto` turns automatic use back on and measures again. `/gpu on` always uses the GPU, and `/gpu <layers>` limits how many layers go on it. `/gpu media` offers GPU builds of the image and audio engines. `/gpu cuda` uses NVIDIA CUDA if the CUDA toolkit is installed, and `/gpu remove` rebuilds DAN without GPU support. Run `GPU=off ./setup.sh` to install without GPU support.
+`/gpu` shows the current mode. `/gpu off` or the **GPU acceleration** switch in the Settings drawer turns it off, and `/gpu auto` turns automatic use back on and measures again. `/gpu on` always uses the GPU, and `/gpu <layers>` limits how many layers go on it. `/gpu media` offers GPU builds of the image and audio engines. `/gpu cuda` uses NVIDIA CUDA on Linux if the CUDA toolkit is installed, and `/gpu remove` rebuilds DAN without GPU support. Run `GPU=off ./setup.sh` or `setup.cmd -Gpu off` to install without GPU support.
 
 ## Style
 

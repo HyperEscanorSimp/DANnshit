@@ -187,6 +187,7 @@ std::string dan_show_paths(const std::string &text);
 std::string dan_read_paths(const std::string &text);
 bool dan_find_app(const std::string &want, std::string &label, std::vector<std::string> &argv);
 void dan_notify(const std::string &title, const std::string &body);
+bool dan_gpu_present();
 
 
 #define RTLD_NOW 2

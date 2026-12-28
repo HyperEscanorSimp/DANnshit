@@ -5,6 +5,7 @@
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmsystem.h>
+#include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -352,4 +353,41 @@ bool dan_find_app(const string &want, string &label, vector<string> &argv) {
   if (hit.empty()) return false;
   argv = {"/dev/dan/xdg-open", to_unix(hit)};
   return true;
+}
+
+// Whether an NVIDIA, AMD or Intel GPU with a Vulkan driver is installed.
+bool dan_gpu_present() {
+  wchar_t sys[MAX_PATH];
+  UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+  if (!n || n >= MAX_PATH || GetFileAttributesW((wstring(sys) + L"\\vulkan-1.dll").c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+  static const GUID display = {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+  HDEVINFO set = SetupDiGetClassDevsW(&display, nullptr, nullptr, DIGCF_PRESENT);
+  if (set == INVALID_HANDLE_VALUE) return false;
+  bool card = false, icd = false;
+  SP_DEVINFO_DATA d{};
+  d.cbSize = sizeof d;
+  for (DWORD i = 0; !icd && SetupDiEnumDeviceInfo(set, i, &d); i++) {
+    wchar_t id[512] = {0};
+    if (!SetupDiGetDeviceInstanceIdW(set, &d, id, 511, nullptr)) continue;
+    string s = lower(utf8(id));
+    if (s.find("ven_10de") == string::npos && s.find("ven_1002") == string::npos && s.find("ven_8086") == string::npos) continue;
+    card = true;
+    HKEY k = SetupDiOpenDevRegKey(set, &d, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
+    if (k == INVALID_HANDLE_VALUE) continue;
+    DWORD size = 0;
+    if (RegQueryValueExW(k, L"VulkanDriverName", nullptr, nullptr, nullptr, &size) == ERROR_SUCCESS && size > 2) icd = true;
+    RegCloseKey(k);
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  if (card && !icd) {
+    // Older drivers list their Vulkan driver here.
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\Vulkan\\Drivers", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+      DWORD count = 0;
+      if (RegQueryInfoKeyW(k, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &count, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+        icd = count > 0;
+      RegCloseKey(k);
+    }
+  }
+  return icd;
 }

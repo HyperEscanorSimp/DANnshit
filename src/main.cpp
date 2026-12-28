@@ -2824,7 +2824,7 @@ struct App {
 
   void build_gpu(const std::string &kind) {
 #ifdef _WIN32
-    return notice("GPU acceleration is not available in the Windows version of DAN yet.");
+    if (kind == "cuda") return notice("GPU support on Windows uses Vulkan. /gpu auto turns it on.");
 #endif
     if (kind == "cuda" && find_program("nvcc").empty()) return notice("CUDA needs nvcc from the NVIDIA CUDA toolkit. /gpu auto uses Vulkan instead.");
     ask_prompt(kind == "off" ? "Remove GPU support?" : "Build GPU support into DAN?",
