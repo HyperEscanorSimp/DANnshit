@@ -31,6 +31,8 @@ class Llm {
   // Stops a background warmup so other work gets the CPU.
   void stop_warm();
   void stop() { cancel_ = true; }
+  // Readable when a reply event is waiting, so the window can stop without waiting for the next frame.
+  int wake_fd() const { return wake_r_; }
   // Keeps the prepared prompt in `file` between runs. Call before loading a model.
   void keep_prompt(const std::string &file) { keep_file_ = file; }
   // Forgets the kept prompt, for when chats or memories are deleted.
@@ -69,6 +71,7 @@ class Llm {
   std::vector<Message> pending_history_;
   bool has_warm_ = false, has_gen_ = false, quit_ = false, pending_tools_ = false, pending_unload_ = false;
   std::atomic<bool> cancel_{false};
+  int wake_r_ = -1, wake_w_ = -1;
   std::atomic<LlmState> state_{LlmState::Empty};
   std::atomic<int> eta_{-1};
   std::atomic<bool> truncated_{false}, on_gpu_{false}, gpu_failure_{false};

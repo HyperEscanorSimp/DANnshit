@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <fcntl.h>
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
@@ -43,6 +44,12 @@ Llm::Llm(const Config &cfg) : cfg_(cfg) {
       },
       this);
   llama_backend_init();
+  int fd[2];
+#ifdef _WIN32
+  if (pipe2(fd, 0) == 0) wake_r_ = fd[0], wake_w_ = fd[1];
+#else
+  if (pipe2(fd, O_CLOEXEC | O_NONBLOCK) == 0) wake_r_ = fd[0], wake_w_ = fd[1];
+#endif
   thread_ = std::thread([this] { run(); });
 }
 
@@ -55,6 +62,8 @@ Llm::~Llm() {
   }
   cv_.notify_one();
   thread_.join();
+  if (wake_r_ >= 0) close(wake_r_), close(wake_w_);
+  wake_r_ = wake_w_ = -1;
   unload();
   llama_backend_free();
   llama_log_set(nullptr, nullptr);
@@ -118,12 +127,15 @@ std::vector<LlmEvent> Llm::poll() {
 }
 
 void Llm::emit(LlmEvent::Kind k, std::string t) {
-  std::lock_guard<std::mutex> l(mu_);
-  if (k == LlmEvent::Piece && !events_.empty() && events_.back().kind == LlmEvent::Piece) {
-    events_.back().text += t;
-    return;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (k == LlmEvent::Piece && !events_.empty() && events_.back().kind == LlmEvent::Piece) events_.back().text += t;
+    else events_.push_back({k, std::move(t)});
   }
-  events_.push_back({k, std::move(t)});
+  if (wake_w_ >= 0) {
+    char b = 1;
+    if (write(wake_w_, &b, 1) < 0) return;
+  }
 }
 
 void Llm::run() {

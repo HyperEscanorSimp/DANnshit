@@ -9987,8 +9987,16 @@ struct App {
       std::vector<pollfd> pfd{{ConnectionNumber(dpy), POLLIN, 0}};
       for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
       for (int f : peers.fds()) pfd.push_back({f, POLLIN, 0});
+      int wake = llm->wake_fd();
+      if (wake >= 0) pfd.push_back({wake, POLLIN, 0});
       int wait = out_of_sight() ? (task_id || busy() ? 100 : 500) : frame_ms();
       woke = XPending(dpy) || poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, wait - spent)) > 0;
+      if (wake >= 0) {
+        pollfd one{wake, POLLIN, 0};
+        char b;
+        while (poll(&one, 1, 0) > 0 && read(wake, &b, 1) > 0) {
+        }
+      }
     }
     if (working && looking) {
       eye.cancel = true;
