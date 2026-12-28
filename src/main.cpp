@@ -5839,6 +5839,7 @@ struct App {
   Window win = 0;
   GC gc = nullptr;
   XImage *img = nullptr;
+  FrameBuffer frame;
   XIC xic = nullptr;
   Atom wm_delete = 0, clipboard = 0, utf8 = 0, paste_prop = 0;
   Canvas cv;
@@ -5958,10 +5959,15 @@ struct App {
   }
 
   void read_maximized() {
-    if (!wm_max) return;
     auto st = atoms(win, wm_state);
-    maximized = std::count(st.begin(), st.end(), fullscreen) > 0;
+    minimized = std::count(st.begin(), st.end(), wm_hidden) > 0;
+    if (wm_max) maximized = std::count(st.begin(), st.end(), fullscreen) > 0;
   }
+
+  // Whether the window is out of sight, so drawing it would be wasted.
+  Atom wm_hidden = 0;
+  bool unmapped = false, covered = false, minimized = false;
+  bool out_of_sight() const { return hidden || unmapped || covered || minimized; }
 
   void toggle_maximize() {
     Window root = DefaultRootWindow(dpy);
@@ -6449,13 +6455,10 @@ struct App {
       rain_glyphs.clear();
       drops.clear();
     }
-    if (img) XDestroyImage(img);
-    int scr = DefaultScreen(dpy);
-    char *data = (char *)std::calloc((size_t)W * H, 4);
-    img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr), ZPixmap, 0, data, W, H, 32, 0);
+    img = frame.create(dpy, W, H);
     cv.w = W;
     cv.h = H;
-    cv.px = (uint32_t *)data;
+    cv.px = (uint32_t *)img->data;
 
     view_h = H - u(92);
     backdrop.clear();
@@ -8253,7 +8256,25 @@ struct App {
     return 80;
   }
 
+  bool animated() const {
+    if (editing) return false;
+    if (!theme.on()) return true;
+    for (const char *p : {"rain", "snow", "bubbles", "leaves", "confetti", "sparkles"})
+      if (theme.pattern == p) return true;
+    return false;
+  }
+
+  // A still background only needs redrawing when something on screen changes.
+  float drawn_at = -1;
+  bool needs_draw(bool events) {
+    if (events || drawn_at < 0 || animated() || frame_ms() < 80) return true;
+    if (busy() || task_id || dl.active() || player.playing() || picking || listing) return true;
+    return (int)(time_s * 2) != (int)(drawn_at * 2);
+  }
+
   void draw() {
+    drawn_at = time_s;
+    frame.wait(dpy);
     if (kBg) std::fill(cv.px, cv.px + (size_t)W * H, kBg);
     else std::memset(cv.px, 0, (size_t)W * H * 4);
     if (editing) draw_editor();
@@ -8267,8 +8288,7 @@ struct App {
     draw_drawers();
     draw_input();
     if (confirming) draw_confirm();
-    XPutImage(dpy, win, gc, img, 0, 0, 0, 0, W, H);
-    XFlush(dpy);
+    frame.present(dpy, win, gc);
   }
 
   std::string system_prompt() {
@@ -9679,8 +9699,9 @@ struct App {
     sh.min_height = 360;
     XSetWMNormalHints(dpy, win, &sh);
     XSelectInput(dpy, win, ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask |
-                               StructureNotifyMask | PropertyChangeMask);
+                               StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask);
     wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+    wm_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", False);
     fullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
     auto supported = atoms(DefaultRootWindow(dpy), XInternAtom(dpy, "_NET_SUPPORTED", False));
     wm_max = std::count(supported.begin(), supported.end(), fullscreen) > 0;
@@ -9742,7 +9763,9 @@ struct App {
 
     using clock = std::chrono::steady_clock;
     auto last = clock::now();
+    bool woke = false;
     while (running) {
+      bool events = woke || XPending(dpy);
       while (XPending(dpy)) {
         XEvent e;
         XNextEvent(dpy, &e);
@@ -9835,6 +9858,12 @@ struct App {
           case PropertyNotify:
             if (e.xproperty.atom == wm_state) read_maximized();
             break;
+          case MapNotify:
+          case UnmapNotify:
+            unmapped = e.type == UnmapNotify;
+            covered = false;
+            break;
+          case VisibilityNotify: covered = e.xvisibility.state == VisibilityFullyObscured; break;
           case ConfigureNotify:
             if (e.xconfigure.width != W || e.xconfigure.height != H) resize(e.xconfigure.width, e.xconfigure.height);
             break;
@@ -9849,16 +9878,21 @@ struct App {
       auto now = clock::now();
       float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
       last = now;
-      if (wake_requested()) reopen_window();
+      if (wake_requested()) reopen_window(), events = true;
+      size_t seen = msgs.size();
+      LlmState was = llm->state();
+      bool was_busy = busy() || task_id;
       update(dt);
       if (hidden && confirming && !remote_confirming() && !job_confirming()) reopen_window();
-      if (!hidden) draw();
+      if (msgs.size() != seen || llm->state() != was || (busy() || task_id) != was_busy) events = true;
+      if (out_of_sight()) drawn_at = -1;
+      else if (needs_draw(events)) draw();
       auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - now).count();
       std::vector<pollfd> pfd{{ConnectionNumber(dpy), POLLIN, 0}};
       for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
       for (int f : peers.fds()) pfd.push_back({f, POLLIN, 0});
-      int wait = hidden ? (task_id || busy() ? 100 : 500) : frame_ms();
-      poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, wait - spent));
+      int wait = out_of_sight() ? (task_id || busy() ? 100 : 500) : frame_ms();
+      woke = XPending(dpy) || poll(pfd.data(), pfd.size(), (int)std::max<long long>(1, wait - spent)) > 0;
     }
     if (working && looking) {
       eye.cancel = true;
@@ -9915,7 +9949,7 @@ struct App {
     release_instance();
     remote.stop();
     peers.stop();
-    XDestroyImage(img);
+    frame.destroy(dpy);
     XCloseDisplay(dpy);
     if (picking || listing) {
       dl.cancel();

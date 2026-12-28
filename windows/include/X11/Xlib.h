@@ -42,6 +42,10 @@ struct Visual;
 #define MotionNotify 6
 #define LeaveNotify 8
 #define Expose 12
+#define VisibilityNotify 15
+#define UnmapNotify 18
+#define MapNotify 19
+#define VisibilityFullyObscured 2
 #define ConfigureNotify 22
 #define PropertyNotify 28
 #define SelectionRequest 30
@@ -54,6 +58,7 @@ struct Visual;
 #define LeaveWindowMask 32L
 #define PointerMotionMask 64L
 #define ExposureMask 32768L
+#define VisibilityChangeMask 65536L
 #define StructureNotifyMask 131072L
 #define SubstructureNotifyMask 524288L
 #define SubstructureRedirectMask 1048576L
@@ -106,6 +111,11 @@ struct XConfigureEvent {
   Window window;
   int x, y, width, height;
 };
+struct XVisibilityEvent {
+  int type;
+  Window window;
+  int state;
+};
 struct XPropertyEvent {
   int type;
   Window window;
@@ -138,6 +148,7 @@ union XEvent {
   XButtonEvent xbutton;
   XMotionEvent xmotion;
   XConfigureEvent xconfigure;
+  XVisibilityEvent xvisibility;
   XPropertyEvent xproperty;
   XSelectionEvent xselection;
   XSelectionRequestEvent xselectionrequest;

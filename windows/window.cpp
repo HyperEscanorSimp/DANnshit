@@ -66,6 +66,7 @@ Win *win(Window id) {
 }
 
 void push(const XEvent &e) { queue.push_back(e); }
+bool iconic = false;
 
 unsigned mods() {
   unsigned m = 0;
@@ -243,6 +244,13 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_SIZE:
+      if ((wp == SIZE_MINIMIZED) != iconic) {
+        iconic = wp == SIZE_MINIMIZED;
+        XEvent e{};
+        e.xvisibility.type = iconic ? UnmapNotify : MapNotify;
+        e.xvisibility.window = id;
+        push(e);
+      }
       if (wp != SIZE_MINIMIZED && LOWORD(lp) && HIWORD(lp)) {
         XEvent e{};
         e.xconfigure.type = ConfigureNotify;
