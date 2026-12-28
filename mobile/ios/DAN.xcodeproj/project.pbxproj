@@ -177,7 +177,10 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = DA0000000000000000000017 /* DAN.xcconfig */;
 			buildSettings = {
-				"ARCHS[sdk=iphonesimulator*]" = "$(NATIVE_ARCH_ACTUAL)";
+				/* The simulator engine is built for the host architecture only. */
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "$(EXCLUDED_ARCHS_$(NATIVE_ARCH_ACTUAL))";
+				EXCLUDED_ARCHS_arm64 = x86_64;
+				EXCLUDED_ARCHS_x86_64 = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -213,7 +216,10 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = DA0000000000000000000017 /* DAN.xcconfig */;
 			buildSettings = {
-				"ARCHS[sdk=iphonesimulator*]" = "$(NATIVE_ARCH_ACTUAL)";
+				/* The simulator engine is built for the host architecture only. */
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "$(EXCLUDED_ARCHS_$(NATIVE_ARCH_ACTUAL))";
+				EXCLUDED_ARCHS_arm64 = x86_64;
+				EXCLUDED_ARCHS_x86_64 = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
