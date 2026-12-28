@@ -800,6 +800,45 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   llama_sampler_reset(smpl_);
 
   auto fail = [&] {
+    if (cancel_) {
+      // The stopped batch is not in cached_. Keep the batches that finished so the next reply
+      // can reuse this prompt. Hybrid models cannot always drop a partial batch, so restore the
+      // latest matching checkpoint and decode the finished tokens again.
+      auto matched = [&] {
+        return !cached_.empty() && llama_memory_seq_pos_max(mem, 0) == (llama_pos)cached_.size() - 1;
+      };
+      bool keep = matched();
+      if (!keep && !cached_.empty() && llama_memory_seq_pos_max(mem, 0) >= (llama_pos)cached_.size() &&
+          llama_memory_seq_rm(mem, 0, (llama_pos)cached_.size(), -1))
+        keep = matched();
+      if (!keep && !cached_.empty()) {
+        std::vector<llama_token> finished = cached_;
+        const Snap *best = nullptr;
+        for (const Snap *s : {&snap_, &other_, &base_})
+          if (!s->data.empty() && s->toks.size() <= finished.size() && (!best || s->toks.size() > best->toks.size()) &&
+              std::equal(s->toks.begin(), s->toks.end(), finished.begin()))
+            best = s;
+        if (best && llama_state_seq_set_data(ctx_, best->data.data(), best->data.size(), 0) > 0) {
+          cached_ = best->toks;
+          keep = cached_.size() == finished.size();
+          if (!keep) {
+            bool held = cancel_.exchange(false);
+            keep = decode(finished.data() + cached_.size(), (int)(finished.size() - cached_.size()), (int)cached_.size());
+            if (held) cancel_ = true;
+          }
+          keep = keep && matched() && cached_.size() == finished.size();
+        }
+      }
+      if (!keep) {
+        llama_memory_clear(mem, true);
+        cached_.clear();
+      }
+      prompt_left_ = 0;
+      if (warming_) return;
+      state_ = LlmState::Ready;
+      emit(LlmEvent::Done, "");
+      return;
+    }
     if (on_gpu_ && !cancel_) {
       gpu_failed(loaded_path_);
       gpu_failure_ = true;
