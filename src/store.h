@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@ struct Message {
   std::string text;   // raw text sent to and received from the model
   size_t shown = 0;   // bytes of `view` revealed on screen
   std::string view;   // text drawn on screen
+  uint32_t stamp = 0; // identifies this version of `view` for the chat layout
 };
 
 struct Config {

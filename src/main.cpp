@@ -347,25 +347,60 @@ static inline uint32_t fade(uint32_t c, uint32_t k) {
 
 // ---------- Chat layout ----------
 
+// A run of values inside a Lines buffer.
+struct Span {
+  const uint32_t *p;
+  size_t n;
+  size_t size() const { return n; }
+  bool empty() const { return !n; }
+  uint32_t operator[](size_t i) const { return p[i]; }
+  uint32_t back() const { return p[n - 1]; }
+};
+
 struct Line {
-  std::vector<uint32_t> cps;
-  std::vector<uint32_t> ends;  // byte offset in the message after each glyph
+  Span cps;
+  Span ends;  // byte offset in the message after each glyph
   int msg = -1;
 };
 
-static void wrap(const Message &m, int idx, int cols, bool live, std::vector<Line> &out) {
-  if (m.view.empty() && !live) return;
-  std::string prefix = m.role == Role::User ? "> " : m.role == Role::Notice ? "# " : m.role == Role::Tool ? "$ " : "";
-  Line cur;
-  cur.msg = idx;
-  for (char c : prefix) {
-    cur.cps.push_back(c);
-    cur.ends.push_back(0);
+// Every wrapped line of a chat, sharing one buffer for all glyphs.
+struct Lines {
+  struct Row {
+    uint32_t at, n;
+    int msg;
+  };
+  std::vector<Row> rows;
+  std::vector<uint32_t> cps, ends;
+
+  size_t size() const { return rows.size(); }
+  bool empty() const { return rows.empty(); }
+  Line operator[](size_t i) const {
+    const Row &r = rows[i];
+    if (!r.n) return {{nullptr, 0}, {nullptr, 0}, r.msg};
+    return {{cps.data() + r.at, r.n}, {ends.data() + r.at, r.n}, r.msg};
   }
+  void truncate(size_t n) {
+    if (n >= rows.size()) return;
+    size_t at = rows[n].at;
+    rows.resize(n);
+    cps.resize(at);
+    ends.resize(at);
+  }
+  void pop_back() { truncate(rows.size() - 1); }
+  void add(uint32_t cp, uint32_t end) {
+    cps.push_back(cp);
+    ends.push_back(end);
+  }
+};
+
+static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
+  if (m.view.empty() && !live) return;
+  const char *prefix = m.role == Role::User ? "> " : m.role == Role::Notice ? "# " : m.role == Role::Tool ? "$ " : "";
+  uint32_t start = (uint32_t)out.cps.size();
+  for (; *prefix; prefix++) out.add((unsigned char)*prefix, 0);
   auto flush = [&] {
-    out.push_back(std::move(cur));
-    cur = Line();
-    cur.msg = idx;
+    out.rows.push_back({start, (uint32_t)out.cps.size() - start, idx});
+    start = (uint32_t)out.cps.size();
   };
   const std::string &s = m.view;
   for (size_t i = 0; i < s.size();) {
@@ -376,36 +411,38 @@ static void wrap(const Message &m, int idx, int cols, bool live, std::vector<Lin
       continue;
     }
     if (cp == '\t') cp = ' ';
-    if ((int)cur.cps.size() >= cols) {
+    int len = (int)(out.cps.size() - start);
+    if (len >= cols) {
       if (cp == ' ') {
         flush();
         continue;
       }
       int sp = -1;
-      for (int k = (int)cur.cps.size() - 1; k > cols / 3; k--)
-        if (cur.cps[k] == ' ') {
+      for (int k = len - 1; k > cols / 3; k--)
+        if (out.cps[start + k] == ' ') {
           sp = k;
           break;
         }
       if (sp < 0) {
         flush();
       } else {
-        Line rest;
-        rest.msg = idx;
-        rest.cps.assign(cur.cps.begin() + sp + 1, cur.cps.end());
-        rest.ends.assign(cur.ends.begin() + sp + 1, cur.ends.end());
-        cur.cps.resize(sp);
-        cur.ends.resize(sp);
-        flush();
-        cur = std::move(rest);
+        // End this line at the space and carry the rest over to the next one.
+        out.rows.push_back({start, (uint32_t)sp, idx});
+        start += sp;
+        std::copy(out.cps.begin() + start + 1, out.cps.end(), out.cps.begin() + start);
+        std::copy(out.ends.begin() + start + 1, out.ends.end(), out.ends.begin() + start);
+        out.cps.pop_back();
+        out.ends.pop_back();
       }
     }
-    cur.cps.push_back(cp);
-    cur.ends.push_back((uint32_t)i);
+    out.add(cp, (uint32_t)i);
   }
-  if (!cur.cps.empty() || m.role == Role::Assistant) flush();
-  out.push_back(Line());
+  if (out.cps.size() > start || m.role == Role::Assistant) flush();
+  out.rows.push_back({(uint32_t)out.cps.size(), 0, -1});
 }
+
+// Each version of a message's view gets its own number, so unchanged messages keep their layout.
+static uint32_t view_stamp = 0;
 
 // ---------- App ----------
 
@@ -418,7 +455,15 @@ struct App {
   Store store;
   Llm *llm = nullptr;
   std::vector<Message> msgs;
-  std::vector<Line> lines;
+  Lines lines;
+  // What each message looked like when it was last wrapped.
+  struct Laid {
+    uint32_t line, stamp, len;
+    Role role;
+    bool live;
+  };
+  std::vector<Laid> laid;
+  int laid_cols = 0;
   bool dirty = true;
   int active = -1;  // index of the reply being streamed
   std::string model_path, model_desc, prev_model;
@@ -5772,6 +5817,7 @@ struct App {
   }
 
   static void refresh_view(Message &m, bool streaming) {
+    m.stamp = ++view_stamp;
     if (m.role == Role::Assistant) {
       m.view = visible_text(m.text, streaming);
       for (size_t k; (k = m.view.find("**")) != std::string::npos;) m.view.erase(k, 2);
@@ -5841,10 +5887,33 @@ struct App {
     follow = true;
   }
 
+  // Wraps the chat again from the first message that changed.
   void relayout() {
-    lines.clear();
-    for (size_t i = 0; i < msgs.size(); i++) wrap(msgs[i], (int)i, cols, (int)i == active, lines);
     dirty = false;
+    if (laid_cols != cols) laid.clear(), laid_cols = cols;
+    size_t i = 0, n = std::min(laid.size(), msgs.size());
+    for (; i < n; i++) {
+      const Laid &l = laid[i];
+      const Message &m = msgs[i];
+      if (l.stamp != m.stamp || l.len != m.view.size() || l.role != m.role || l.live != ((int)i == active)) break;
+    }
+    if (i < laid.size()) lines.truncate(laid[i].line);
+    if (!i) {
+      lines.truncate(0);
+      size_t bytes = 0;
+      for (const Message &m : msgs) bytes += m.view.size() + 2;
+      lines.cps.reserve(bytes);
+      lines.ends.reserve(bytes);
+      lines.rows.reserve(bytes / std::max(1, cols / 2) + msgs.size() * 2);
+    }
+    laid.resize(i);
+    for (; i < msgs.size(); i++) {
+      Message &m = msgs[i];
+      if (!m.stamp) m.stamp = ++view_stamp;
+      bool live = (int)i == active;
+      laid.push_back({(uint32_t)lines.size(), m.stamp, (uint32_t)m.view.size(), m.role, live});
+      wrap(m, (int)i, cols, live, lines);
+    }
   }
 
   // Plane y just below the last revealed line.
@@ -6415,7 +6484,7 @@ struct App {
     if (follow) {
       scroll = bottom_target();
     } else if (anchor >= 0) {
-      for (size_t i = 0; i < lines.size() && lines[i].msg <= anchor; i++)
+      for (size_t i = anchor < (int)laid.size() ? laid[anchor].line : 0; i < lines.size() && lines[i].msg <= anchor; i++)
         if (lines[i].msg == anchor && !lines[i].ends.empty()) {
           scroll = (i + anchor_off) * lh;
           if (lines[i].ends.back() >= anchor_end) break;
@@ -6953,7 +7022,7 @@ struct App {
     body = confirm_shown;
 #endif
     Message tmp{Role::Assistant, body, 0, body};
-    std::vector<Line> ls;
+    Lines ls;
     wrap(tmp, 0, pcols, false, ls);
     ls.pop_back();
     int row = small.height + 4;
@@ -6981,7 +7050,7 @@ struct App {
             py + u(20) + small.asc, kNotice, px + pw - 20);
     int y = py + u(56) + small.asc;
     for (int i = panel_off; i < panel_off + shown_rows; i++) {
-      auto &l = ls[i];
+      Line l = ls[i];
       for (size_t k = 0; k < l.cps.size(); k++) cv.glyph(small, l.cps[k], px + 20 + (int)k * small.adv, y, kGreen);
       y += row;
     }
@@ -7098,7 +7167,7 @@ struct App {
       go_chat(h.chat);
       if (h.msg >= msgs.size() || h.at + h.len > msgs[h.msg].view.size()) return notice("That chat has changed. Search again.");
       relayout();
-      for (size_t i = 0; i < lines.size(); i++)
+      for (size_t i = laid[h.msg].line; i < lines.size() && lines[i].msg <= (int)h.msg; i++)
         if (lines[i].msg == (int)h.msg && !lines[i].ends.empty() && lines[i].ends.back() > h.at) {
           scroll = (float)i * lh + view_h / 2;
           scroll_by(0);
