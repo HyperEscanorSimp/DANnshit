@@ -53,6 +53,13 @@ if(MATRIXCHAT_GPU STREQUAL "vulkan")
   if(WIN32)
     include(windows/vulkan.cmake)
   endif()
+  # The shader compiler is the largest part of a Vulkan build, so build it for size.
+  # Only the separate Shaderc project reads this file.
+  file(WRITE "${CMAKE_BINARY_DIR}/shaderc-size.cmake.new"
+       "add_compile_options(-Os -ffunction-sections -fdata-sections)\n")
+  configure_file("${CMAKE_BINARY_DIR}/shaderc-size.cmake.new" "${CMAKE_BINARY_DIR}/shaderc-size.cmake" COPYONLY)
+  set(CMAKE_PROJECT_ggml-vulkan-shaderc_INCLUDE "${CMAKE_BINARY_DIR}/shaderc-size.cmake")
+  list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_PROJECT_ggml-vulkan-shaderc_INCLUDE)
   # Build the shader generator with the same compiler as the rest of DAN.
   set(VULKAN_SHADER_GEN_CMAKE_ARGS "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
 elseif(WIN32 AND MATRIXCHAT_GPU STREQUAL "cuda")
@@ -80,6 +87,21 @@ endif()
 find_package(Threads REQUIRED)
 
 target_compile_options(mtmd PRIVATE -Os -w -ffunction-sections -fdata-sections)
+
+# Keep the binary small. The inference kernels in ggml stay built for speed,
+# and the rest of llama.cpp is built for size.
+set(SIZE_SECTIONS -ffunction-sections -fdata-sections)
+target_compile_options(llama PRIVATE -Os ${SIZE_SECTIONS})
+foreach(t vendor-wuffs vendor-hash)
+  if(TARGET ${t})
+    target_compile_options(${t} PRIVATE -Os ${SIZE_SECTIONS})
+  endif()
+endforeach()
+foreach(t ggml ggml-base ggml-cpu ggml-vulkan)
+  if(TARGET ${t})
+    target_compile_options(${t} PRIVATE ${SIZE_SECTIONS})
+  endif()
+endforeach()
 
 # llama.cpp's Jinja engine renders each model's own chat template.
 set(LLAMA_COMMON "${LLAMA_DIR}/common")
@@ -117,6 +139,9 @@ set(CORE src/upgrade.cpp src/editor.cpp src/brave.cpp src/llm.cpp src/store.cpp 
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  target_compile_options(matrixchat PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Oz>)
+endif()
 if(NOT MATRIXCHAT_GPU STREQUAL "off")
   set_source_files_properties(src/gpu.cpp PROPERTIES COMPILE_DEFINITIONS "MATRIXCHAT_GPU=\"${MATRIXCHAT_GPU}\"")
 endif()
