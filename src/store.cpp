@@ -171,7 +171,9 @@ void Store::save_config() {
     << "version=2\n";
   for (auto &kv : cfg.extra)
     if (!kv.second.empty()) o << "x." << kv.first << "=" << kv.second << "\n";
-  write_file(config_dir + "/config", o.str());
+  std::string path = config_dir + "/config", text = o.str();
+  if (read_file(path) == text) return;
+  write_file(path, text);
 }
 
 void Store::set_personality(const std::string &p) {
