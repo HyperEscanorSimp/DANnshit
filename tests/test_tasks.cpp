@@ -18,6 +18,7 @@
 #include "mediagen.h"
 #include "custom.h"
 #include "persona.h"
+#include "brave.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -409,6 +410,63 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 0);
   s.cpus = 16;
   CHECK(suggest_image(s) == 1);
+}
+
+static void test_brave() {
+  CHECK(scrub_cards("card 4111 1111 1111 1111 ok") == "card [hidden] ok");
+  CHECK(scrub_cards("order 12345") == "order 12345");
+  Page p = parse_page(R"({"tab":3,"snap":"0123456789abcdef","title":"Shop","url":"https://shop.test/","text":"Hi",
+    "items":[{"id":1,"kind":"input","label":"Search","value":"cats"},{"id":2,"kind":"input","label":"Password","value":"leak"},
+    {"id":3,"kind":"input","label":"x","value":"leak","secret":true},{"id":4,"kind":"button","label":"Sign in"},
+    {"id":5,"kind":"select","label":"Size","value":"S","options":["S","L"]}]})");
+  CHECK(p.error.empty() && p.items.size() == 5 && p.items[0].value == "cats");
+  CHECK(p.items[1].secret && p.items[1].value.empty() && p.items[2].value.empty());
+  CHECK(page_listing(p, 2000).find("leak") == std::string::npos);
+  CHECK(find_item(p, "4") == 3 && find_item(p, "the sign in button") == 3 && find_item(p, "nothing") < 0);
+  CHECK(!parse_page("{}").error.empty());
+  CHECK(page_request("What is on this page?", false) == 1);
+  CHECK(page_request("Click Sign in on this page", false) == 2);
+  CHECK(page_request("click sign in", true) == 2 && page_request("click sign in", false) == 0);
+  CHECK(page_request("How are you?", true) == 0);
+  std::string op, t, v;
+  CHECK(page_guess(p, "type hello into the search field on this page", op, t, v) && op == "type" && v == "hello" && find_item(p, t) == 0);
+  CHECK(page_guess(p, "select L", op, t, v) && op == "select" && t == "5");
+  CHECK(brave_request("Install the Brave extension.") == "install");
+
+  std::string dir = "/tmp/dan-brave-" + std::to_string(getpid());
+  std::filesystem::create_directories(dir);
+  CHECK(write_extension(dir + "/ext").empty() && std::filesystem::exists(dir + "/ext/manifest.json"));
+  Brave b;
+  b.load(dir);
+  std::string code = b.pair();
+  code.erase(4, 1);
+  std::string origin = "chrome-extension://" + std::string(32, 'a'), n = std::string(32, '1');
+  auto mac = [](const std::string &k, const std::string &m) { return to_hex(hmac_sha256(k, m)); };
+  int st = 0;
+  b.handle("{\"op\":\"pair\",\"n\":\"" + n + "\",\"s\":\"" + mac("WRONGONE", "dan-pair|" + n) + "\"}", origin, st);
+  CHECK(st == 403 && !b.paired());
+  std::string pr = "{\"op\":\"pair\",\"n\":\"" + n + "\",\"s\":\"" + mac(code, "dan-pair|" + n) + "\"}";
+  b.handle(pr, "https://evil.test", st);
+  CHECK(st == 403);
+  std::string r = b.handle(pr, origin, st);
+  CHECK(st == 200 && b.paired());
+  b.handle(pr, origin, st);
+  CHECK(st == 403);
+  std::string key;
+  std::ifstream(dir + "/brave") >> key;
+  key = from_hex(key);
+  std::string now = std::to_string(time(nullptr)), body = "{\\\"op\\\":\\\"poll\\\",\\\"hello\\\":true}";
+  std::string req = "{\"n\":\"" + n + "\",\"t\":" + now + ",\"b\":\"" + body + "\",\"s\":\"" +
+                    mac(key, "dan-req|" + n + "|" + now + "|{\"op\":\"poll\",\"hello\":true}") + "\"}";
+  b.handle(req, "chrome-extension://" + std::string(32, 'b'), st);
+  CHECK(st == 403);
+  b.handle(req, origin, st);
+  CHECK(st == 200 && b.connected());
+  b.handle(req, origin, st);
+  CHECK(st == 403);
+  b.unpair();
+  CHECK(!b.paired() && !std::filesystem::exists(dir + "/brave"));
+  std::filesystem::remove_all(dir);
 }
 
 static void test_persona() {
@@ -866,6 +924,7 @@ int main() {
   test_mediagen();
   test_custom();
   test_persona();
+  test_brave();
   test_addons();
   test_model_requests();
   test_style();

@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DAN for Brave</title>
+<style>
+  body { width: 260px; margin: 12px; background: #000; color: #30ff60; font: 13px monospace; }
+  input, button { font: inherit; background: #000; color: #30ff60; border: 1px solid #1c8a3a; padding: 5px; border-radius: 4px; }
+  input { width: 100%; box-sizing: border-box; margin: 6px 0; }
+  button { cursor: pointer; }
+  p { margin: 0 0 8px; }
+</style>
+<p id="status">Checking...</p>
+<form id="form" hidden>
+  <p>In DAN, type /brave pair and enter the code here.</p>
+  <input id="code" placeholder="ABCD-EFGH" maxlength="12" autocomplete="off">
+  <button>Pair</button>
+</form>
+<button id="unpair" hidden>Unpair</button>
+<script src="popup.js"></script>

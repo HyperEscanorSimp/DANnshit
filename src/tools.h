@@ -27,9 +27,10 @@ inline constexpr const char *kSwitchVision = "switch_vision_model";
 inline constexpr const char *kAddVisionType = "add_vision_type";
 inline constexpr const char *kGetModel = "download_model";
 inline constexpr const char *kSplit = "split_work";
-enum ChatTool { kTaskToolOn = 1, kModelToolOn = 2, kClickToolOn = 4, kVisionToolOn = 8, kGetModelToolOn = 16, kSplitToolOn = 32 };
+inline constexpr const char *kPage = "use_page";
+enum ChatTool { kPageToolOn = 64, kTaskToolOn = 1, kModelToolOn = 2, kClickToolOn = 4, kVisionToolOn = 8, kGetModelToolOn = 16, kSplitToolOn = 32 };
 inline bool chat_only(const std::string &tool) {
-  return tool == kEditTask || tool == kSwitchModel || tool == kClick || tool == kSwitchVision || tool == kAddVisionType || tool == kGetModel || tool == kSplit;
+  return tool == kEditTask || tool == kSwitchModel || tool == kClick || tool == kSwitchVision || tool == kAddVisionType || tool == kGetModel || tool == kSplit || tool == kPage;
 }
 // Tool definitions as an OpenAI-style JSON array. `chat_tools` adds ChatTool flags.
 std::string tools_json(int chat_tools = 0);

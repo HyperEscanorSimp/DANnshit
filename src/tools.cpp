@@ -89,6 +89,11 @@ const Tool kGetModelTool = {"download_model", "Download a model from a Hugging F
 const Tool kSplitTool = {"split_work", "Split the user's request into independent subtasks that run separately, here or on other DAN instances.",
                          "subtasks", "Two to six self-contained subtasks, one per line.", nullptr, nullptr};
 
+const Tool kPageTool = {"use_page", "Use an element on the web page open in Brave.", "action",
+                        "One of: click, type, select, enter, scroll, back, forward, reload.", "element",
+                        "The number of the element from the page listing. Leave out for scroll, back, forward and reload.", "text",
+                        "The text to type, the option to select, or up, down, top or bottom for scroll."};
+
 string q(const string &s) { return "\"" + s + "\""; }
 
 string schema(const Tool &t) {
@@ -96,7 +101,7 @@ string schema(const Tool &t) {
     return q(n) + ": {\"type\": \"string\"" + (d ? ", \"description\": " + q(d) : "") + "}";
   };
   string props = prop(t.p1, t.d1), req = q(t.p1);
-  bool optional = &t == &kTaskTool || &t == &kClickTool || &t == &kVisionTypeTool;
+  bool optional = &t == &kTaskTool || &t == &kClickTool || &t == &kVisionTypeTool || &t == &kPageTool;
   if (t.p2) props += ", " + prop(t.p2, t.d2);
   if (t.p3) props += ", " + prop(t.p3, t.d3);
   if (t.p4) props += ", " + prop(t.p4, t.d4);
@@ -631,6 +636,7 @@ static vector<string> tool_list(int chat_tools) {
   if (chat_tools & kVisionToolOn) add(kVisionSwitchTool), add(kVisionTypeTool);
   if (chat_tools & kGetModelToolOn) add(kGetModelTool);
   if (chat_tools & kSplitToolOn) add(kSplitTool);
+  if (chat_tools & kPageToolOn) add(kPageTool);
   return v;
 }
 
@@ -678,6 +684,7 @@ bool parse_tool_call(const string &raw, ToolCall &out) {
     ok = at(raw, i, "<function=") ? parse_xml(raw, i, t) : parse_json(raw, i, t);
   }
   if (ok) {
+    if (t.name.size() > 1 && t.name[0] == '_' && chat_only(t.name.substr(1))) t.name.erase(0, 1);
     std::vector<std::pair<size_t, string>> at_;
     for (auto &kv : t.args) {
       size_t k = raw.find("<parameter=" + kv.first + ">", i);

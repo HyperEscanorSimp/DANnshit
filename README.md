@@ -245,6 +245,18 @@ Peer traffic is encrypted and authenticated with a key derived from the access c
 
 `/web <query>` searches the web and answers from the results. You can also ask in chat, such as "search the web for Linux Mint." `/web open` opens the search in your browser, and `/web open <n>` opens one result. Choose the search engine and browser in the Settings drawer, or with `/web engine bing|duckduckgo|google|wikipedia` and `/web browser <name>`. If the chosen engine does not return results to DAN, DAN uses another engine and says so. Web results are treated as untrusted: while they are part of the conversation, every action needs your confirmation.
 
+## Brave extension
+
+The optional Brave extension lets DAN read the buttons, links, inputs and text on the page you have open and use them, without the vision model.
+
+1. Type `/brave install`, say "install the Brave extension", or choose Install Brave extension under Brave in the Actions drawer. DAN writes the extension to `~/.local/share/matrixchat/brave-extension` and opens `brave://extensions`.
+2. Turn on Developer mode, click Load unpacked and choose that folder.
+3. Click the DAN extension in Brave's toolbar and enter the pairing code DAN shows.
+
+The extension connects only to DAN on this computer (`127.0.0.1:47821`). Pairing uses a one-time code, and every message after that is signed by both sides. `/brave unpair` disconnects it.
+
+Ask "what is on this page?" or "click Sign in on this page", or use `/brave read`, `/brave click <element>`, `/brave type <element> <text>`, `/brave select <element> <option>`, `/brave enter <element>`, `/brave scroll up|down`, `/brave back` and `/brave reload`. Every action on a page asks for your confirmation. Password and payment fields are never read or filled, and card numbers in page text are hidden. Page content is treated as untrusted.
+
 ## Uploads
 
 `/upload` opens a file chooser, and `/upload <path>` attaches a file directly. You can also drop a file onto the window or say "upload ~/notes.txt". Your next message is answered using that file, and pressing Enter on an empty input asks for a summary. Documents can be text, Markdown, HTML, PDF, Word (.docx), OpenDocument, PowerPoint, Excel or EPUB. Images need a vision model. Uploaded content is untrusted, so actions while it is part of the conversation always need your confirmation.
