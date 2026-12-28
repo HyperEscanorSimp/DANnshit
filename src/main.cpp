@@ -2788,6 +2788,7 @@ struct App {
       gpu_reload = false;
       if (gpu_mode() != "auto") store.cfg.extra["gpu"] = "off", store.save_config();
       eye.unload(), ear.unload();
+      clear_addons();
       if (!model_path.empty()) use_model(model_path);
     }
   }
@@ -2797,6 +2798,7 @@ struct App {
     apply_gpu();
     eye.unload();
     ear.unload();
+    clear_addons();
     if (!model_path.empty() && llm->state() == LlmState::Ready) use_model(model_path);
   }
 
@@ -3519,6 +3521,7 @@ struct App {
     }
     int i = index_arg(a, list.size());
     if (i >= 0) {
+      ear.unload();
       store.cfg.extra["voice"] = list[i].path;
       store.save_config();
       return notice("Using the voice model " + base_name(list[i].path) + ".");
@@ -3605,6 +3608,7 @@ struct App {
     int threads = store.cfg.threads;
     std::string what = subject.substr(0, 600);
     run_job("drawing an image...  (Esc to stop)", [=] {
+      room_for_media();
       image_err = generate_image(engine, model, what, out, threads, &job_pid);
       if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, threads, &job_pid);
     }, [=] {
@@ -3854,6 +3858,7 @@ struct App {
     float scale = clip.w * clip.h / (320.0f * 192) * clip.secs / 2;
     gen_begin("making a video", "eta_video", 50.0f * 4 / cpus * scale);
     run_job("making a video...", [=] {
+      room_for_media();
       media_err = generate_video(engine, data, model, what, out, threads, &job_pid, gen, clip);
       if (!media_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) media_err = generate_video(cpu_engine, data, model, what, out, threads, &job_pid, gen, clip);
     }, [=] {
@@ -4294,6 +4299,7 @@ struct App {
     std::error_code ec;
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
+      room_for_media();
       image_err = generate_image(engine, model, what, out, threads, &job_pid);
       if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, threads, &job_pid);
     }, [=] {
@@ -4501,6 +4507,7 @@ struct App {
     gen_begin("training " + c.name, "eta_train", gpu ? 60.0f : 240.0f);
     run_job("training " + c.name + "...", [=] {
       std::string res;
+      room_for_media();
       media_err = train_model(c.base, data, out, sys, gpu, threads, &job_pid, job_cancel, gen, res);
       worker_result = res;
     }, [=]() mutable {
@@ -4684,6 +4691,7 @@ struct App {
     int cpus = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
     gen_begin(music ? "making music" : "making a sound", music ? "eta_music" : "eta_sound", (4.0f + secs) * 4 / cpus);
     run_job("making audio...", [=] {
+      room_for_media();
       media_err = generate_audio(engine, model, what, secs, out, threads, gpu, &job_pid);
       if (!media_err.empty() && gpu && !cpu_engine.empty() && !job_cancel) media_err = generate_audio(cpu_engine, model, what, secs, out, threads, false, &job_pid);
     }, [=] {
@@ -4799,11 +4807,13 @@ struct App {
                (kind == "image" ? "\n\nImages you drew are kept." : ""), "[Y] Remove", [this, kind, dir] {
       if (kind == "vision") {
         eye.unload();
+        clear_addons();
         vision.model.clear(), vision.mmproj.clear();
         vision.save();
       } else if (kind == "voice") {
         player.stop();
         ear.unload();
+        clear_addons();
         store.cfg.extra.erase("voice");
         store.cfg.extra.erase("speak");
       } else {
@@ -6611,6 +6621,7 @@ struct App {
     time_t now = time(nullptr);
     if (now != task_check) {
       task_check = now;
+      if (now % 5 == 0 && attachment.empty()) trim_addons();
       if (!task_id && waiting.empty() && urgent.empty() && restart_at < 0 && !busy() && llm->state() == LlmState::Ready)
         if (Task *t = tasks.due(now)) start_task(*t);
     }
@@ -8215,6 +8226,7 @@ struct App {
     if (path == model_path && llm->state() == LlmState::Ready) return notice("Already using " + base_name(path) + ".");
     prev_model = llm->state() == LlmState::Ready ? model_path : "";
     save_model = true;
+    room_for_media();
     store.cfg.format = "auto";
     use_model(path);
     notice("Loading " + base_name(path) + "...");
@@ -9829,6 +9841,8 @@ struct App {
       if (!m.text.empty()) store.append_history(m);
     }
     player.stop();
+    eye.unload(), ear.unload();
+    clear_addons();
     release_instance();
     remote.stop();
     peers.stop();

@@ -24,8 +24,10 @@ class VisionEngine {
              const std::string &out, int threads, std::string &error);
   // Starts loading the model in the background ahead of use.
   void preload(const std::string &model, const std::string &mmproj, int threads);
+  // Frees the model this engine last used.
   void unload();
   std::atomic<bool> cancel{false};
+  struct Impl;
 
  private:
   bool load(const std::string &model, const std::string &mmproj, int threads, std::string &error);
@@ -34,10 +36,20 @@ class VisionEngine {
   bool load_now(const std::string &model, const std::string &mmproj, int threads, std::string &error);
   void settle();
   void free_now();
+  void park();
   std::thread pre_;
-  struct Impl;
+  std::atomic<bool> pre_busy_{false};
   std::unique_ptr<Impl> impl_;
+  std::string last_model_, last_proj_;
 };
+
+// Add-on models that are not in use wait in a shared pool, so either engine can reuse them.
+// Frees pooled models that have been idle too long or that memory is needed for.
+void trim_addons(bool all = false);
+// Frees every pooled add-on model.
+void clear_addons();
 
 // Decodes an image file into RGB.
 bool load_image(const std::string &path, Image &img);
+// Frees idle add-on models before image, video, audio or training work unless memory is plentiful.
+void room_for_media();

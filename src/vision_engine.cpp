@@ -1,6 +1,7 @@
 #include "vision_engine.h"
 
 #include "gpu.h"
+#include "specs.h"
 
 #include "chat.h"
 #include "chat-tts-norm.h"
@@ -13,8 +14,15 @@
 #include "mtmd.h"
 
 #include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <sys/stat.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <thread>
 
@@ -28,17 +36,121 @@ struct VisionEngine::Impl {
   std::unique_ptr<ChatTemplate> chat;
   std::string tmpl, bos, eos;
   std::shared_ptr<common_tts_dicts> dicts;
+  double used = 0;
+  int64_t bytes = 0;
+  int gpu = 0;
+  ~Impl() {
+    if (batch) llama_batch_ext_free(batch);
+    if (smpl) llama_sampler_free(smpl);
+    if (mctx) mtmd_free(mctx);
+    if (ctx) llama_free(ctx);
+    if (model) llama_model_free(model);
+  }
 };
+
+using Addon = std::unique_ptr<VisionEngine::Impl>;
+
+static double secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+static int64_t bytes_of(const std::string &p) {
+  struct stat st {};
+  return stat(p.c_str(), &st) == 0 ? (int64_t)st.st_size : 0;
+}
+
+static void give_back() {
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+}
+
+namespace {
+struct Pool {
+  std::mutex mu;
+  std::vector<Addon> idle;  // least recently used first
+  std::mutex loading;       // one add-on loads at a time
+};
+Pool &pool() {
+  static Pool p;
+  return p;
+}
+}  // namespace
+
+static const int64_t kGB = 1ll << 30;
+
+// How long an idle add-on stays loaded, given the free memory.
+static double keep_for(const Specs &s) {
+  if (s.ram_total <= 0) return 120;
+  if (s.ram_free < kGB) return 0;
+  if (s.ram_free < 3 * kGB || s.ram_free < s.ram_total / 5) return 30;
+  return 180;
+}
+
+void trim_addons(bool all) {
+  Pool &p = pool();
+  std::vector<Addon> gone;
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    if (p.idle.empty()) return;
+    Specs s = all ? Specs() : read_specs("/");
+    double keep = all ? -1 : keep_for(s), now = secs();
+    for (auto it = p.idle.begin(); it != p.idle.end();) {
+      if (all || now - (*it)->used >= keep) gone.push_back(std::move(*it)), it = p.idle.erase(it);
+      else ++it;
+    }
+  }
+  if (!gone.empty()) gone.clear(), give_back();
+}
+
+void clear_addons() { trim_addons(true); }
+
+void room_for_media() {
+  {
+    std::lock_guard<std::mutex> l(pool().mu);
+    if (pool().idle.empty()) return;
+  }
+  Specs s = read_specs("/");
+  if (s.ram_total <= 0 || s.ram_free < 8 * kGB || s.ram_free < s.ram_total / 2) clear_addons();
+}
+
+// Makes room for a model of `need` bytes by freeing idle add-ons.
+static void make_room(int64_t need) {
+  Pool &p = pool();
+  std::vector<Addon> gone;
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    if (p.idle.empty()) return;
+    Specs s = read_specs("/");
+    int64_t free = s.ram_free, reserve = std::max(2 * kGB, s.ram_total / 4);
+    while (!p.idle.empty() && (s.ram_total <= 0 || free < need + reserve || p.idle.size() >= 2)) {
+      free += p.idle.front()->bytes;
+      gone.push_back(std::move(p.idle.front()));
+      p.idle.erase(p.idle.begin());
+    }
+  }
+  if (!gone.empty()) gone.clear(), give_back();
+}
 
 VisionEngine::VisionEngine() : impl_(new Impl) {}
 VisionEngine::~VisionEngine() { unload(); }
 
 void VisionEngine::preload(const std::string &model, const std::string &mmproj, int threads) {
+  if (model.empty() || mmproj.empty() || pre_busy_) return;
   settle();
-  if (model.empty() || (impl_->model_path == model && impl_->proj_path == mmproj)) return;
+  last_model_ = model, last_proj_ = mmproj;
+  {
+    Pool &p = pool();
+    std::lock_guard<std::mutex> l(p.mu);
+    for (auto &a : p.idle)
+      if (a->model_path == model && a->proj_path == mmproj) {
+        a->used = secs();
+        return;
+      }
+  }
+  pre_busy_ = true;
   pre_ = std::thread([this, model, mmproj, threads] {
     std::string e;
-    load_now(model, mmproj, threads, e);
+    if (load_now(model, mmproj, threads, e)) park();
+    pre_busy_ = false;
   });
 }
 
@@ -49,15 +161,34 @@ void VisionEngine::settle() {
 void VisionEngine::unload() {
   settle();
   free_now();
+  if (last_model_.empty()) return;
+  Addon gone;
+  {
+    Pool &p = pool();
+    std::lock_guard<std::mutex> l(p.mu);
+    for (auto it = p.idle.begin(); it != p.idle.end(); ++it)
+      if ((*it)->model_path == last_model_ && (*it)->proj_path == last_proj_) {
+        gone = std::move(*it);
+        p.idle.erase(it);
+        break;
+      }
+  }
+  last_model_.clear(), last_proj_.clear();
+  if (gone) gone.reset(), give_back();
 }
 
 void VisionEngine::free_now() {
-  Impl &v = *impl_;
-  if (v.batch) llama_batch_ext_free(v.batch);
-  if (v.smpl) llama_sampler_free(v.smpl);
-  if (v.mctx) mtmd_free(v.mctx);
-  if (v.ctx) llama_free(v.ctx);
-  if (v.model) llama_model_free(v.model);
+  if (impl_->model) impl_.reset(new Impl), give_back();
+  else impl_.reset(new Impl);
+}
+
+void VisionEngine::park() {
+  if (!impl_->model || impl_->model_path.empty()) return;
+  impl_->used = secs();
+  llama_set_abort_callback(impl_->ctx, nullptr, nullptr);
+  Pool &p = pool();
+  std::lock_guard<std::mutex> l(p.mu);
+  p.idle.push_back(std::move(impl_));
   impl_.reset(new Impl);
 }
 
@@ -70,15 +201,40 @@ static std::string piece(const llama_vocab *v, llama_token t, bool special) {
   return s;
 }
 
+// Returns the model to the shared pool when a call ends.
+struct Parker {
+  std::function<void()> f;
+  ~Parker() { f(); }
+};
+
+static bool stop_now(void *d) { return static_cast<VisionEngine *>(d)->cancel.load(); }
+
 bool VisionEngine::load(const std::string &model, const std::string &mmproj, int threads, std::string &error) {
   settle();
+  last_model_ = model, last_proj_ = mmproj;
   return load_now(model, mmproj, threads, error);
 }
 
 bool VisionEngine::load_now(const std::string &model, const std::string &mmproj, int threads, std::string &error) {
-  if (impl_->model_path != model || impl_->proj_path != mmproj) {
-    free_now();
+  if (impl_->model_path != model || impl_->proj_path != mmproj || !impl_->model) {
+    park();
+    Pool &p = pool();
+    std::lock_guard<std::mutex> one(p.loading);
+    int gpu = gpu_layers();
+    {
+      std::lock_guard<std::mutex> l(p.mu);
+      for (auto it = p.idle.begin(); it != p.idle.end(); ++it)
+        if ((*it)->model_path == model && (*it)->proj_path == mmproj && (*it)->gpu == gpu) {
+          impl_ = std::move(*it);
+          p.idle.erase(it);
+          llama_set_abort_callback(impl_->ctx, stop_now, this);
+          return true;
+        }
+    }
+    int64_t bytes = bytes_of(model) + bytes_of(mmproj);
+    make_room(bytes + bytes / 4);
     Impl &v = *impl_;
+    v.bytes = bytes, v.gpu = gpu;
     auto fail = [&](const std::string &e) {
       error = e;
       free_now();
@@ -101,7 +257,7 @@ bool VisionEngine::load_now(const std::string &model, const std::string &mmproj,
     cp.n_batch = 1024;
     cp.n_ubatch = 1024;
     cp.n_threads = cp.n_threads_batch = th;
-    cp.abort_callback = [](void *d) { return static_cast<VisionEngine *>(d)->cancel.load(); };
+    cp.abort_callback = stop_now;
     cp.abort_callback_data = this;
     cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
     v.ctx = llama_init_from_model(v.model, cp);
@@ -168,6 +324,7 @@ bool load_image(const std::string &path, Image &img) {
 
 bool VisionEngine::ask(const std::string &model, const std::string &mmproj, const Image &img,
                        const std::string &prompt, bool think, int threads, std::string &answer, std::string &error) {
+  Parker done_with{[this] { park(); }};
   answer.clear();
   if (!load(model, mmproj, threads, error)) return false;
   if (!mtmd_support_vision(impl_->mctx)) {
@@ -180,6 +337,7 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
 
 bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj, const std::string &file, const std::string &prompt,
                             bool think, int threads, int limit, std::string &answer, std::string &error) {
+  Parker done_with{[this] { park(); }};
   answer.clear();
   Image img;
   if (load_image(file, img)) {
@@ -310,6 +468,7 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
 
 bool VisionEngine::listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads,
                           std::string &text, std::string &error) {
+  Parker done_with{[this] { park(); }};
   text.clear();
   if (!load(model, mmproj, threads, error)) return false;
   Impl &v = *impl_;
@@ -337,6 +496,7 @@ bool VisionEngine::listen(const std::string &model, const std::string &mmproj, c
 
 bool VisionEngine::speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
                          const std::string &out, int threads, std::string &error) {
+  Parker done_with{[this] { park(); }};
   if (!load(model, mmproj, threads, error)) return false;
   Impl &v = *impl_;
   auto info = mtmd_gen_audio_get_info(v.mctx);
