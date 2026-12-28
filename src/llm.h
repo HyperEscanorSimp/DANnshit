@@ -41,6 +41,8 @@ class Llm {
   int eta() const { return eta_; }
   // True if the last reply stopped at its token limit.
   bool truncated() const { return truncated_; }
+  // First history turn kept in the last prompt.
+  size_t kept_from() const { return window_; }
   // Whether the loaded model runs on the GPU.
   bool on_gpu() const { return on_gpu_; }
   // A message about the GPU chosen while loading, or "".

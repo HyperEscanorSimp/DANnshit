@@ -536,6 +536,7 @@ struct App {
     bool combine = false, merge = false;
     std::string file;  // an upload sent with this input
     bool flow = false;  // a workflow step
+    size_t from = 0;  // first chat message passed to the model
   };
   std::vector<Waiting> waiting;
   std::string urgent;     // priority input to run as soon as the current operation pauses
@@ -774,6 +775,7 @@ struct App {
     if (job) w.job = job->id;
     w.merge = chat_merge;
     w.msgs = std::move(chat_ctx);
+    w.from = passed_from;
     chat_ctx.clear();
     w.steps = tool_steps;
     w.retried = chat_edit_retried;
@@ -819,6 +821,7 @@ struct App {
         enter_job(j);
       }
       chat_ctx = std::move(w.msgs);
+      passed_from = w.from;
       tool_steps = w.steps;
       chat_edit_retried = w.retried;
       chat_done = std::move(w.done);
@@ -1316,11 +1319,86 @@ struct App {
     return plan_action(call);
   }
 
+  // The model keeps a window of at most 40 turns. Older turns are left out of the prompt.
+  size_t model_from = 0;
+  int model_chat = -1;
+  bool window_known = false;
+  size_t passed_from = 0;
+  std::vector<size_t> sent_src;
+  std::vector<char> sent_empty;
+
+  size_t chat_len() const {
+    size_t n = 0;
+    for (auto &m : msgs) n += m.role != Role::Notice;
+    return n;
+  }
+
+  Role chat_role(size_t at) const {
+    size_t i = 0;
+    for (auto &m : msgs) {
+      if (m.role == Role::Notice) continue;
+      if (i++ == at) return m.role;
+    }
+    return Role::User;
+  }
+
+  void fit_model_from(size_t n) {
+    if (model_chat != store.chat) model_from = 0, model_chat = store.chat, window_known = false, passed_from = 0;
+    if (model_from > n) model_from = 0, window_known = false;
+    if (!window_known && n > 40) {
+      model_from = n - 20;
+      size_t req = n;
+      while (req > 0 && chat_role(req - 1) != Role::User) req--;
+      if (req) req--;
+      if (model_from > req) model_from = req;
+      while (model_from < req && chat_role(model_from) != Role::User) model_from++;
+    }
+  }
+
+  size_t recent_from(size_t n) {
+    size_t from = model_from < n ? model_from : 0;
+    size_t req = n;
+    while (req > 0 && chat_role(req - 1) != Role::User) req--;
+    if (req) req--;
+    if (from > req) from = req;
+    while (from > 0 && chat_role(from) != Role::User) from--;
+    return from;
+  }
+
+  // Remember which chat message each prompt turn came from, so the next send can start there.
+  void note_prompt(const std::vector<Message> &history, const std::vector<size_t> &src) {
+    sent_src = src;
+    sent_empty.clear();
+    for (auto &m : history) sent_empty.push_back(m.text.empty());
+  }
+
+  void note_model_window() {
+    if (sent_src.empty() || sent_src.size() != sent_empty.size()) return;
+    size_t want = llm->kept_from(), seen = 0, src = sent_src.back();
+    for (size_t i = 0; i < sent_src.size(); i++) {
+      if (sent_empty[i]) continue;
+      src = sent_src[i];
+      if (seen++ == want) break;
+    }
+    model_from = passed_from + src;
+    window_known = true;
+    sent_src.clear();
+    sent_empty.clear();
+  }
+
   void begin_chat(bool remote_req = false, bool go = true) {
     chat_remote = remote_req;
+    size_t n = chat_len();
+    fit_model_from(n);
+    size_t keep = recent_from(n);
+    passed_from = keep;
     chat_ctx.clear();
-    for (auto &m : msgs)
-      if (m.role != Role::Notice) chat_ctx.push_back({m.role, m.text, 0, ""});
+    size_t i = 0;
+    for (auto &m : msgs) {
+      if (m.role == Role::Notice) continue;
+      if (i++ < keep) continue;
+      chat_ctx.push_back({m.role, m.text, 0, ""});
+    }
     tool_steps = 0;
     chat_edit_retried = false;
     chat_done = DoneActions();
@@ -1384,7 +1462,9 @@ struct App {
         }
       }
     }
-    chat_tainted = fold_untrusted(history);
+    std::vector<size_t> src(history.size());
+    for (size_t i = 0; i < src.size(); i++) src[i] = i;
+    chat_tainted = fold_untrusted(history, &src);
     if (extra_tools & kPageToolOn)
       for (size_t i = history.size(); i-- > 0;)
         if (history[i].role == Role::User) {
@@ -1401,10 +1481,13 @@ struct App {
       history.back().text += "\nReply in plain text. Do not call any tools.";
     if (plain) {
       std::vector<Message> kept;
-      for (auto &m : history)
-        if (m.role != Role::Tool) kept.push_back(std::move(m));
+      std::vector<size_t> kept_src;
+      for (size_t i = 0; i < history.size(); i++)
+        if (history[i].role != Role::Tool) kept.push_back(std::move(history[i])), kept_src.push_back(src[i]);
       history.swap(kept);
+      src.swap(kept_src);
     }
+    note_prompt(history, src);
     llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
                   (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools);
     msgs.push_back({Role::Assistant, "", 0, ""});
@@ -1442,10 +1525,17 @@ struct App {
     bool p = plain_mode();
     std::string sys = p ? plain_prompt() : system_prompt();
     bool tools = store.cfg.tools && !p;
+    size_t n = chat_len();
+    fit_model_from(n);
+    size_t from = recent_from(n);
     std::vector<Message> history;
+    size_t i = 0;
     if (!hidden && !tasks.due(time(nullptr)))
-      for (auto &m : msgs)
-        if (m.role != Role::Notice && !(p && m.role == Role::Tool)) history.push_back({m.role, m.text, 0, ""});
+      for (auto &m : msgs) {
+        if (m.role == Role::Notice) continue;
+        if (i++ < from || (p && m.role == Role::Tool)) continue;
+        history.push_back({m.role, m.text, 0, ""});
+      }
     // Fold fetched content as the next message will see it.
     history.push_back({Role::User, "A", 0, ""});
     fold_untrusted(history);
@@ -2614,17 +2704,20 @@ struct App {
   }
 
   // Moves recent outside content into the request it belongs to and drops older content.
-  static bool fold_untrusted(std::vector<Message> &h) {
+  static bool fold_untrusted(std::vector<Message> &h, std::vector<size_t> *src = nullptr) {
     std::vector<Message> out;
+    std::vector<size_t> kept;
     int users = 0;
     for (auto &m : h) users += m.role == Role::User;
     bool any = false;
     int seen = 0, owner = -1, page_owner = -1;
     size_t page_at = 0;
-    for (auto &m : h) {
+    for (size_t i = 0; i < h.size(); i++) {
+      Message &m = h[i];
       if (m.role == Role::User) seen++, owner = (int)out.size();
       if (!untrusted(m)) {
         out.push_back(std::move(m));
+        if (src) kept.push_back((*src)[i]);
         continue;
       }
       if (owner < 0 || users - seen > 2) continue;
@@ -2644,6 +2737,7 @@ struct App {
       any = true;
     }
     h = std::move(out);
+    if (src) *src = std::move(kept);
     return any;
   }
 
@@ -6586,6 +6680,7 @@ struct App {
             msgs.erase(msgs.begin() + active);
             active = -1;
             dirty = true;
+            note_model_window();
             park_chat();
           } else if (active >= 0) {
             Message &m = msgs[active];
@@ -6601,6 +6696,7 @@ struct App {
             }
             active = -1;
             dirty = true;
+            note_model_window();
             if (!e.text.empty()) notice(e.text);
             else if (!stopped) {
               handle_tool_call(raw);
