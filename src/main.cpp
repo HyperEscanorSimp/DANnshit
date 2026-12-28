@@ -186,7 +186,13 @@ struct Face {
   }
 };
 
+static std::string lookup_font();
 static std::string find_font() {
+  static const std::string found = lookup_font();
+  return found;
+}
+
+static std::string lookup_font() {
   if (const char *f = std::getenv("MATRIXCHAT_FONT"))
     if (file_exists(f)) return f;
   if (FILE *p = popen("fc-match -f '%{file}' 'monospace:bold' 2>/dev/null", "r")) {
@@ -7056,6 +7062,7 @@ struct App {
       if (split && split->chat == id) split_command("cancel");
       bool here = id == store.chat;
       store.delete_chat(id);
+      llm->drop_prompt();
       drop_persona(store.data_dir, id);
       persona_chat = 0;
       if (here) show_chat();
@@ -8618,6 +8625,7 @@ struct App {
     if (t == "edit") return edit_in_input(cmd + cur);
     if (user && (t == "clear" || t == "reset")) {
       store.set_user_profile("");
+      llm->drop_prompt();
       notice("User profile cleared.");
     } else if (!user && t == "reset") {
       store.set_profile(kDefaultProfile);
@@ -8747,6 +8755,7 @@ struct App {
       if (lower(arg) == "clear") {
         store.memory.clear();
         store.save_memory();
+        llm->drop_prompt();
         notice("Memory cleared.");
       } else if (store.memory.empty()) {
         notice("Memory is empty. Use /remember <fact> to save something.");
@@ -8762,6 +8771,7 @@ struct App {
       if (lower(arg) == "all") {
         store.memory.clear();
         store.save_memory();
+        llm->drop_prompt();
         notice("Memory cleared.");
       } else {
         int n = std::atoi(arg.c_str());
@@ -8770,6 +8780,7 @@ struct App {
           std::string gone = store.memory[n - 1];
           store.memory.erase(store.memory.begin() + n - 1);
           store.save_memory();
+          llm->drop_prompt();
           notice("Forgot: " + gone);
         }
       }
@@ -9012,6 +9023,7 @@ struct App {
       if (split && split->chat == store.chat) split_command("cancel");
       msgs.clear();
       store.clear_history();
+      llm->drop_prompt();
       scroll = 0;
       notice("This chat was cleared.");
     } else if (cmd == "/chat" || cmd == "/chats") {
@@ -9568,12 +9580,11 @@ struct App {
       return 1;
     }
     FT_Init_FreeType(&ft);
-    std::string font = find_font();
-    if (font.empty() || !big.open(ft, font, 26) || !small.open(ft, font, 16)) {
+    apply_style();
+    if (!big.face || !small.face) {
       std::fprintf(stderr, "matrixchat: no usable font found; set MATRIXCHAT_FONT to a .ttf file\n");
       return 1;
     }
-    apply_style();
 
     W = std::min(W, DisplayWidth(dpy, scr) - 40);
     H = std::min(H, DisplayHeight(dpy, scr) - 80);
@@ -9891,6 +9902,7 @@ int main(int argc, char **argv) {
       for (int sig : {SIGTERM, SIGINT, SIGHUP}) signal(sig, on_quit_signal);
     }
     Llm llm(app.store.cfg);
+    llm.keep_prompt(app.store.data_dir + "/prompt-cache");
     app.llm = &llm;
     rc = app.run();
     std::remove(app.gpu_guard().c_str());

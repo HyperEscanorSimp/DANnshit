@@ -31,6 +31,10 @@ class Llm {
   // Stops a background warmup so other work gets the CPU.
   void stop_warm();
   void stop() { cancel_ = true; }
+  // Keeps the prepared prompt in `file` between runs. Call before loading a model.
+  void keep_prompt(const std::string &file) { keep_file_ = file; }
+  // Forgets the kept prompt, for when chats or memories are deleted.
+  void drop_prompt();
   LlmState state() const { return state_; }
   std::vector<LlmEvent> poll();
   // Estimated seconds left in the current reply, or -1 if unknown.
@@ -89,6 +93,15 @@ class Llm {
   };
   Snap base_, snap_, other_;  // system prompt prefix, latest prompt, and the previous conversation
   void checkpoint(Snap &s);
+  std::string keep_file_, keep_id_;
+  std::vector<int32_t> kept_;  // tokens of the prompt kept on disk
+  bool keep_read_ = false;
+  std::atomic<int> drops_{0};
+  int warm_drops_ = 0;
+  bool warmed_ = false, fresh_ = true;
+  std::mutex keep_mu_;
+  void read_kept();
+  void write_kept();
   size_t window_ = 0;  // first history turn kept in the prompt
   std::string window_text_;
 };

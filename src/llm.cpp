@@ -8,7 +8,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
+#include <cstring>
 #include <ctime>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 
 Llm::Llm(const Config &cfg) : cfg_(cfg) {
   llama_log_set(
@@ -125,6 +130,8 @@ void Llm::run() {
       bool tools = pending_tools_;
       l.unlock();
       do_warm(sys, tools, std::move(h));
+      if (warmed_ && fresh_) write_kept();
+      warmed_ = fresh_ = false;
     } else {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
@@ -133,6 +140,7 @@ void Llm::run() {
       int chat_tools = pending_chat_tools_;
       has_gen_ = false;
       l.unlock();
+      fresh_ = false;
       do_generate(sys, h, tools, budget, chat_tools);
     }
   }
@@ -153,6 +161,10 @@ void Llm::unload() {
   snap_ = Snap();
   other_ = Snap();
   window_ = 0;
+  keep_id_.clear();
+  kept_.clear();
+  keep_read_ = false;
+  fresh_ = true;
   prompt_rate_ = gen_rate_ = typical_ = 0;
 }
 
@@ -262,6 +274,14 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   chat_.reset(new ChatTemplate(src, tool_src, tok_text(llama_vocab_bos(vocab)), tok_text(llama_vocab_eos(vocab)), fmt));
 
   on_gpu_ = mp.n_gpu_layers > 0;
+  struct stat st {};
+  if (!keep_file_.empty() && stat(path.c_str(), &st) == 0) {
+    char desc[256] = {0};
+    llama_model_desc(model_, desc, sizeof desc);
+    keep_id_ = path + "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime) + "|" + desc + "|" +
+               std::to_string(llama_n_ctx(ctx_)) + "|" + llama_version() + "|" + std::to_string(LLAMA_STATE_SEQ_VERSION) + "|" +
+               llama_print_system_info() + "|" + (on_gpu_ ? gpu_name() : "cpu");
+  }
   {
     std::lock_guard<std::mutex> l(mu_);
     gpu_note_ = note;
@@ -332,8 +352,112 @@ static std::vector<llama_token> tokenize_prompt(const llama_vocab *v, const std:
   return out;
 }
 
+static const char kKeepMagic[8] = "DANPC01";
+static const uint64_t kKeepMax = 256ull << 20;
+static uint64_t keep_sum(const void *d, size_t n, uint64_t h) {
+  const uint8_t *p = (const uint8_t *)d;
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 29;
+  }
+  for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+  return h;
+}
+
+void Llm::drop_prompt() {
+  std::lock_guard<std::mutex> l(keep_mu_);
+  drops_++;
+  if (!keep_file_.empty()) std::remove(keep_file_.c_str());
+}
+
+void Llm::read_kept() {
+  if (keep_read_ || keep_id_.empty()) return;
+  keep_read_ = true;
+  FILE *f = std::fopen(keep_file_.c_str(), "rb");
+  if (!f) return;
+  struct stat st {};
+  uint64_t left = stat(keep_file_.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0;
+  auto get = [&](void *d, uint64_t n) {
+    if (n > left || std::fread(d, 1, n, f) != n) return false;
+    left -= n;
+    return true;
+  };
+  char magic[8];
+  uint32_t idn = 0, count = 0;
+  bool ok = get(magic, 8) && !std::memcmp(magic, kKeepMagic, 8) && get(&idn, 4) && idn == keep_id_.size();
+  if (ok) {
+    std::string id(idn, '\0');
+    ok = get(&id[0], idn) && id == keep_id_ && get(&count, 4) && count >= 1 && count <= 2;
+  }
+  Snap got[2];
+  for (uint32_t i = 0; ok && i < count; i++) {
+    uint32_t nt = 0;
+    uint64_t nb = 0, sum = 0;
+    ok = get(&nt, 4) && get(&nb, 8) && get(&sum, 8) && nt > 0 && nt < llama_n_ctx(ctx_) && nb > 0 && nb <= kKeepMax && nb <= left;
+    if (!ok) break;
+    got[i].toks.resize(nt);
+    got[i].data.resize(nb);
+    ok = get(got[i].toks.data(), nt * 4ull) && get(got[i].data.data(), nb) &&
+         sum == keep_sum(got[i].data.data(), nb, keep_sum(got[i].toks.data(), nt * 4ull, 1));
+  }
+  std::fclose(f);
+  if (!ok) return;
+  kept_ = got[0].toks;
+  snap_ = std::move(got[0]);
+  if (count == 2) base_ = std::move(got[1]);
+}
+
+void Llm::write_kept() {
+  if (keep_id_.empty() || !ctx_ || !keep_read_) return;
+  if (cancel_) return;
+  Snap now;
+  const Snap *main = nullptr, *head = nullptr;
+  if (hybrid_) {
+    main = snap_.toks.empty() ? &base_ : &snap_;
+    if (main == &snap_ && (cached_.size() < snap_.toks.size() || !std::equal(snap_.toks.begin(), snap_.toks.end(), cached_.begin())))
+      main = &base_;
+    if (main != &base_ && !base_.toks.empty() && base_.data.size() + main->data.size() <= kKeepMax) head = &base_;
+  } else {
+    if (cached_.size() < 64) return;
+    if (cached_.size() <= kept_.size() && std::equal(cached_.begin(), cached_.end(), kept_.begin())) return;
+    if (llama_state_seq_get_size(ctx_, 0) > kKeepMax) return;
+    checkpoint(now);
+    main = &now;
+  }
+  if (main->toks.size() < 64 || main->data.empty() || main->toks == kept_) return;
+  uint64_t total = main->data.size() + (head ? head->data.size() : 0);
+  if (total > kKeepMax) return;
+  struct statvfs v;
+  std::string dir = keep_file_.substr(0, keep_file_.find_last_of('/'));
+  if (statvfs(dir.c_str(), &v) == 0 && (uint64_t)v.f_bavail * v.f_frsize < total + (1ull << 30)) return;
+  std::lock_guard<std::mutex> l(keep_mu_);
+  if (drops_ != warm_drops_) return;
+  std::string tmp = keep_file_ + "." + std::to_string((long long)getpid()) + ".tmp";
+  FILE *f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return;
+  chmod(tmp.c_str(), 0600);
+  bool ok = true;
+  auto put = [&](const void *d, size_t n) { ok = ok && std::fwrite(d, 1, n, f) == n; };
+  uint32_t idn = (uint32_t)keep_id_.size(), count = head ? 2 : 1;
+  put(kKeepMagic, 8), put(&idn, 4), put(keep_id_.data(), idn), put(&count, 4);
+  for (const Snap *s : {main, head}) {
+    if (!s) continue;
+    uint32_t nt = (uint32_t)s->toks.size();
+    uint64_t nb = s->data.size(), sum = keep_sum(s->data.data(), nb, keep_sum(s->toks.data(), nt * 4ull, 1));
+    put(&nt, 4), put(&nb, 8), put(&sum, 8), put(s->toks.data(), nt * 4ull), put(s->data.data(), nb);
+  }
+  ok = std::fclose(f) == 0 && ok;
+  if (ok && std::rename(tmp.c_str(), keep_file_.c_str()) == 0) kept_ = main->toks;
+  else std::remove(tmp.c_str());
+}
+
 void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> history) {
   if (!ctx_) return;
+  warm_drops_ = drops_;
+  read_kept();
   const llama_vocab *vocab = llama_model_get_vocab(model_);
   bool earlier = false;
   for (auto &m : history) earlier |= m.role == Role::User && !m.text.empty();
@@ -353,8 +477,27 @@ void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> hi
   if (n < 64 || (int)n > (int)llama_n_ctx(ctx_) / 2) return;
   n--;
   if (cached_.size() >= n && std::equal(pa.begin(), pa.begin() + n, cached_.begin())) return;
-  if (hybrid_ && base_.toks.size() == n && std::equal(base_.toks.begin(), base_.toks.end(), pa.begin())) return;
   llama_memory_t mem = llama_get_memory(ctx_);
+  if (!hybrid_ && cached_.empty() && !snap_.data.empty()) {
+    if (llama_state_seq_set_data(ctx_, snap_.data.data(), snap_.data.size(), 0) > 0) cached_ = snap_.toks;
+    else llama_memory_clear(mem, true);
+    snap_ = Snap();
+    if (cached_.size() >= n && std::equal(pa.begin(), pa.begin() + n, cached_.begin())) return;
+  }
+  if (cached_.empty()) {
+    const Snap *best = nullptr;
+    for (const Snap *s : {&snap_, &base_})
+      if (!s->data.empty() && s->toks.size() <= n && (!best || s->toks.size() > best->toks.size()) &&
+          std::equal(s->toks.begin(), s->toks.end(), pa.begin()))
+        best = s;
+    if (best) {
+      if (llama_state_seq_set_data(ctx_, best->data.data(), best->data.size(), 0) > 0) cached_ = best->toks;
+      else llama_memory_clear(mem, true);
+      if (best == &snap_ && cached_.size() == n && base_.toks.empty()) std::swap(base_, snap_);
+      if (cached_.size() == n) return;
+    }
+  }
+  if (hybrid_ && base_.toks.size() == n && std::equal(base_.toks.begin(), base_.toks.end(), pa.begin())) return;
   size_t common = 0;
   while (common < cached_.size() && common < n && cached_[common] == pa[common]) common++;
   if (common && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) common = 0;
@@ -366,6 +509,7 @@ void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> hi
     return;
   }
   if (hybrid_) checkpoint(base_);
+  warmed_ = true;
 }
 
 void Llm::checkpoint(Snap &s) {
@@ -376,6 +520,7 @@ void Llm::checkpoint(Snap &s) {
 
 void Llm::do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget,
                       int chat_tools) {
+  read_kept();
   const llama_vocab *vocab = llama_model_get_vocab(model_);
   int n_ctx = (int)llama_n_ctx(ctx_);
   int limit = std::min(cfg_.think ? cfg_.max_tokens * 2 : cfg_.max_tokens, n_ctx / 2);
@@ -490,6 +635,17 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     return;
   }
 
+  if (hybrid_ && base_.toks.empty() && head_n && snap_.toks.size() == head_n && std::equal(snap_.toks.begin(), snap_.toks.end(), prompt.begin()))
+    std::swap(base_, snap_);
+  if (!hybrid_ && cached_.empty() && !snap_.data.empty()) {
+    size_t n = 0;
+    while (n < snap_.toks.size() && n < prompt.size() && snap_.toks[n] == prompt[n]) n++;
+    if (n >= 64) {
+      if (llama_state_seq_set_data(ctx_, snap_.data.data(), snap_.data.size(), 0) > 0) cached_ = snap_.toks;
+      else llama_memory_clear(llama_get_memory(ctx_), true);
+    }
+    snap_ = Snap();
+  }
   size_t common = 0;
   while (common < cached_.size() && common < prompt.size() && cached_[common] == prompt[common]) common++;
   if (common == prompt.size()) common--;
@@ -514,6 +670,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     }
   }
   cached_.resize(common);
+  if (!hybrid_) snap_ = Snap();
   llama_sampler_reset(smpl_);
 
   auto fail = [&] {
@@ -558,6 +715,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   if (warming_) {
     if (mark > common && !decode(prompt.data() + common, (int)(mark - common), (int)common)) return fail();
     prompt_left_ = 0;
+    warmed_ = true;
     return;
   }
   if (!decode(prompt.data() + common, (int)(prompt.size() - common), (int)common)) return fail();
