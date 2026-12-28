@@ -18,6 +18,7 @@
 #include "permissions.h"
 #include "remote.h"
 #include "specs.h"
+#include "upgrade.h"
 #include "vision_engine.h"
 #include "store.h"
 #include "tasks.h"
@@ -1939,7 +1940,7 @@ struct App {
   void ask_prompt(const std::string &title, const std::string &body, const std::string &yes, std::function<void()> accept) {
     pending = Action();
     pending.summary = body;
-    prompt = {title, yes, std::move(accept), nullptr, true};
+    prompt = {title, yes, std::move(accept), nullptr, true, "", nullptr};
     ask_confirm();
   }
 
@@ -1956,10 +1957,11 @@ struct App {
     std::string rest = trim(arg.substr(std::min(arg.size(), a.size())));
     a = lower(a);
     if (a == "pick") return pick_choice(rest);
+    if (a == "choose") return offer_upgrade(index_arg(rest, upgrades.size()));
     std::string kind = a.empty() ? "text" : addon_name(a);
     if (kind.empty()) return notice("Usage: /upgrade model|chat|vision|voice|image|video|audio [model]");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
-    if (rest.empty()) return show_choices(kind, false);
+    if (rest.empty()) return family_upgrade(kind);
     ModelRequest r;
     r.kind = kind, r.typed = true, r.add = true;
     size_t sp = rest.find(' ');
@@ -4850,6 +4852,102 @@ struct App {
     offer_candidate(c.kind, ladder_for(c.kind)[c.cand]);
   }
 
+  // ---------- Upgrading within a model's family ----------
+
+  std::vector<Upgrade> upgrades;
+  UpgradeSearch upgrade_found;
+  std::string upgrade_kind, upgrade_list;
+  int upgrade_chat = -1;
+
+  void family_upgrade(const std::string &kind) {
+    upgrades.clear(), upgrade_chat = -1, choices.clear();
+    std::string cur = installed_for(kind);
+    if (cur.empty()) {
+      notice("No " + kind_label(kind) + " model is installed yet, so there is no family to upgrade.");
+      return show_choices(kind, false);
+    }
+    std::string name = base_name(cur);
+    if (kind == "text")
+      for (auto &c : customs.list())
+        if (!c.model.empty() && base_name(c.model) == name && !c.base.empty()) name = base_name(c.base);
+    ModelFamily fam = model_family(name);
+    if (fam.version == std::vector<int>{1} && lower(name).find('1') == std::string::npos) {
+      ModelFamily inner = model_family(gguf_name(cur));
+      if (!inner.name.empty() && inner.version != std::vector<int>{1}) fam = inner;
+    }
+    if (fam.name.empty()) return notice("Could not tell which family " + name + " belongs to.");
+    Specs sp = read_specs(store.data_dir);
+    // The model being replaced frees its memory.
+    if (kind == "text" && llm->state() == LlmState::Ready) sp.ram_free = std::min(sp.ram_total, sp.ram_free + bytes_of(cur));
+    std::vector<Upgrade> known;
+    auto local = [&](const std::string &p, int64_t extra) {
+      if (p == cur) return;
+      if (kind == "text")
+        for (auto &c : customs.list())
+          if (c.model == p) return;
+      Upgrade u;
+      u.name = base_name(p), u.path = p, u.bytes = bytes_of(p) + extra;
+      known.push_back(u);
+    };
+    if (kind == "vision") for (auto &m : vision.list()) local(m.path, bytes_of(m.mmproj));
+    else if (kind == "voice") for (auto &m : voice_models(store.data_dir)) local(m.path, bytes_of(m.mmproj));
+    else for (auto &m : models_of(kind)) local(m, kind == "video" ? (int64_t)video_parts_mb(m) * 1000000 + (video_family(m) == "a14b" ? bytes_of(m) : 0) : 0);
+    for (auto &c : ladder_for(kind)) {
+      Upgrade u;
+      u.name = url_model_name(c.url), u.url = c.url, u.proj = c.proj ? c.proj : "", u.bytes = (int64_t)c.mb * 1000000;
+      known.push_back(u);
+    }
+    if (kind == "text")
+      for (auto &c : kCatalog) {
+        Upgrade u;
+        u.name = url_model_name(c.url), u.url = c.url, u.bytes = (int64_t)(std::atof(c.size) * 1e9);
+        known.push_back(u);
+      }
+    upgrade_found = UpgradeSearch();
+    run_job("looking for a newer " + fam.label + " model...", [this, kind, name, fam, sp, known] {
+      upgrade_found = find_upgrades(kind, name, fam, sp, known, job_cancel);
+    }, [this, kind, fam, sp] {
+      if (job_cancel) return notice("Upgrade search stopped.");
+      UpgradeSearch r = upgrade_found;
+      if (r.found.empty()) {
+        std::string what = fam.label + " " + kind_label(kind) + " model";
+        if (!r.newest.empty())
+          return notice("There is a newer " + r.newest + ", but no newer " + what + " fits this computer.\nChecked: " + describe_specs(sp) + ".");
+        if (!r.error.empty()) return notice("Could not check for a newer " + what + ". " + r.error);
+        return notice("There is no newer " + what + " than " + fam.text() + ".");
+      }
+      upgrades = r.found, upgrade_kind = kind;
+      upgrade_list = "Newer " + fam.label + " models that fit this computer:";
+      for (size_t i = 0; i < upgrades.size(); i++)
+        upgrade_list += "\n" + std::to_string(i + 1) + ". " + upgrades[i].name + "  " + human_size((double)upgrades[i].bytes) +
+                        (upgrades[i].path.empty() ? "" : "  (installed)") + (i ? "" : "  (newest)");
+      upgrade_list += "\nType a number to pick one.";
+      offer_upgrade(0);
+    }, true);
+  }
+
+  void list_upgrades() {
+    upgrade_chat = store.chat;
+    notice(upgrade_list);
+  }
+
+  void offer_upgrade(int i) {
+    if (i < 0 || i >= (int)upgrades.size()) return notice("Type /upgrade to look for a newer model.");
+    upgrade_chat = -1;
+    Upgrade u = upgrades[i];
+    std::string kind = upgrade_kind, cur = installed_for(kind);
+    if (!u.path.empty()) confirm_switch(kind, u.path);
+    else if (kind == "video") offer_candidate(kind, {keep(u.name), keep(u.url), nullptr, (int)(u.bytes / 1000000)});
+    else offer_custom(kind, u.url, u.proj, u.bytes, "");
+    if (!confirming || !prompt.on) return;
+    if (i == 0) prompt.title = "Upgrade to the newest " + u.family.label + " that fits?";
+    if (kind != "text" && u.path.empty() && !cur.empty()) pending.summary += "\nCurrent: " + base_name(cur);
+    if (upgrades.size() > 1) {
+      pending.summary += "\n\nChoose Other to see " + std::to_string(upgrades.size()) + " newer options.";
+      prompt.other_label = "[O] Other", prompt.other = [this] { list_upgrades(); };
+    }
+  }
+
   // Whether a model file name looks usable for a model type.
   static std::string unfit_model(const std::string &kind, const std::string &name) {
     std::string n = lower(name);
@@ -7106,6 +7204,8 @@ struct App {
         for (size_t i = 0; i < drawer_models.size(); i++)
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         for (size_t i = 0; i < choices.size(); i++) run(num(i) + ". " + choices[i].label, "/upgrade pick " + num(i));
+        if (upgrade_chat >= 0)
+          for (size_t i = 0; i < upgrades.size(); i++) run(num(i) + ". " + upgrades[i].name, "/upgrade choose " + num(i));
         run("Upgrade chat model", "/upgrade chat");
         if (!custom_new.empty()) {
           head("Base model for " + custom_new);
@@ -8459,7 +8559,7 @@ struct App {
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
           "/brave [install]   read and use the page open in Brave with the optional extension\n"
           "/vision [n|path]   list or switch vision models\n"
-          "/upgrade model|<type>  suggest models that fit this computer\n"
+          "/upgrade model|<type>  get the newest version of this model family that fits\n"
           "/addons [kind]     suggest models that fit and add or remove add-ons\n"
           "/foreground color <value>  change the green (name, #hex or r,g,b)\n"
           "/background color <value>  change the black\n"
@@ -9056,7 +9156,9 @@ struct App {
     clear_sel();
     for (auto &m : msgs) m.shown = m.view.size();
     if (command(line)) {
-      if (lower(line.substr(0, line.find(' '))) != "/hf") repo_chat = -1;
+      std::string c = lower(line.substr(0, line.find(' ')));
+      if (c != "/hf") repo_chat = -1;
+      if (c != "/upgrade") upgrade_chat = -1;
       return;
     }
 
@@ -9087,6 +9189,11 @@ struct App {
     std::string sk = attachment.empty() ? skill_request(line) : "";
     if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
     if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, base_models().size()) >= 0) return create_custom(custom_new, line);
+    if (upgrade_chat >= 0) {
+      int k = upgrade_chat == store.chat ? index_arg(line, upgrades.size()) : -1;
+      upgrade_chat = -1;
+      if (k >= 0) return offer_upgrade(k);
+    }
     if (repo_chat >= 0) {
       int k = repo_chat == store.chat && !listing ? index_arg(line, repo_files.size()) : -1;
       repo_chat = -1;

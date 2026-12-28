@@ -20,6 +20,7 @@
 #include "persona.h"
 #include "brave.h"
 #include "editor.h"
+#include "upgrade.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -411,6 +412,44 @@ static void test_imagegen() {
   CHECK(suggest_image(s) == 0);
   s.cpus = 16;
   CHECK(suggest_image(s) == 1);
+}
+
+static void test_upgrade() {
+  auto fam = [](const char *n) { return model_family(n); };
+  CHECK(fam("LFM3-1.7B-Q4_K_M.gguf").name == "lfm" && fam("LFM3-1.7B-Q4_K_M.gguf").version == std::vector<int>{3});
+  CHECK(fam("LFM3-1.7B-Q4_K_M.gguf").variant.empty() && fam("LFM3-1.7B-Q4_K_M.gguf").params == 1.7);
+  CHECK(fam("Qwen3.5-0.8B-Q4_K_M.gguf").text() == "Qwen 3.5");
+  CHECK(fam("Qwen3VL-4B-Instruct-Q4_K_M.gguf").variant == "vl" && fam("Qwen3-VL-4B-Instruct-GGUF").variant == "vl");
+  CHECK(fam("LFM3-VL-2B-QAD-Q4_0.gguf").variant == "vl");
+  CHECK(fam("gemma-3-1b-it-Q4_K_M.gguf").text() == "gemma 3" && fam("gemma-4-E2B-it-GGUF").variant.empty());
+  CHECK(fam("xai-org_grok-2-GGUF").name == "grok" && newer_in_family(fam("Grok-1-Q4_K_M.gguf"), fam("grok-2-GGUF")));
+  CHECK(newer_in_family(fam("Meta-Llama-3.1-8B-Instruct.Q4_K_M.gguf"), fam("Llama-3.2-1B-Instruct-GGUF")));
+  CHECK(newer_in_family(fam("qwen2.5-1.5b-instruct-q4_k_m.gguf"), fam("Qwen3-1.7B-Q4_K_M.gguf")));
+  CHECK(!newer_in_family(fam("Qwen3-1.7B"), fam("Qwen3.5-4B-MTP-GGUF")) && !newer_in_family(fam("Qwen3-1.7B"), fam("Qwen4-VL-4B")));
+  CHECK(!newer_in_family(fam("Qwen3.5-4B"), fam("Qwen3-8B")) && !newer_in_family(fam("LFM3-1.7B"), fam("Qwen4-4B")));
+  CHECK(fam("tinyllama-1.1b-chat-v1.0.Q8_0.gguf").name == "tinyllama");
+  CHECK(newer_in_family(fam("wan2.1-t2v-1.3b-4step-distill-Q4_K_M.gguf"), fam("FastWan2.2-TI2V-5B-q6_k.gguf")));
+  CHECK(newer_in_family(fam("wan2.1-t2v-1.3b-4step-distill-Q4_K_M.gguf"), fam("Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf")));
+  CHECK(fam("stable-audio-3-small-sfx-q8_0.gguf").text() == "stable-audio 3" && fam("Stable-Audio-3-Medium-GGUF").variant.empty());
+  CHECK(fam("stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf").text() == "Stable Diffusion 1.5");
+  CHECK(newer_in_family(fam("sd_turbo-f16-q8_0.gguf"), fam("sd_xl_turbo_1.0.q8_0.gguf")));
+  CHECK(newer_in_family(fam("mistral-7b-instruct-v0.2.Q4_K_M.gguf"), fam("Mistral-Small-3.2-24B-Instruct-2506-GGUF")));
+  CHECK(fam("Kokoro-82M-F32.gguf").name == "kokoro" && fam("Kokoro-82M-F32.gguf").variant.empty());
+  Specs sp;
+  sp.ram_total = sp.ram_free = 16000000000LL, sp.disk_free = 100000000000LL, sp.cpus = 4, sp.avx2 = true;
+  std::vector<Upgrade> known;
+  for (auto &c : video_ladder()) {
+    Upgrade u;
+    u.name = url_model_name(c.url), u.url = c.url, u.bytes = (int64_t)c.mb * 1000000;
+    known.push_back(u);
+  }
+  std::atomic<bool> stop{false};
+  std::string cur = known[0].name;
+  UpgradeSearch r = find_upgrades("video", cur, model_family(cur), sp, known, stop);
+  CHECK(r.found.size() == 1 && r.found[0].family.text() == "Wan 2.2");
+  sp.disk_free = 2000000000LL;
+  r = find_upgrades("video", cur, model_family(cur), sp, known, stop);
+  CHECK(r.found.empty() && !r.newest.empty());
 }
 
 static void test_editor() {
@@ -980,6 +1019,7 @@ int main() {
   test_brave();
   test_theme();
   test_editor();
+  test_upgrade();
   test_addons();
   test_model_requests();
   test_style();

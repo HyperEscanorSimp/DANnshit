@@ -72,7 +72,17 @@ endforeach()
 file(WRITE "${CMAKE_BINARY_DIR}/brave_files.inc.new" "${BRAVE_SRC}")
 configure_file("${CMAKE_BINARY_DIR}/brave_files.inc.new" "${CMAKE_BINARY_DIR}/brave_files.inc" COPYONLY)
 
-set(CORE src/editor.cpp src/brave.cpp src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp src/vision.cpp src/vision_engine.cpp src/screen.cpp src/specs.cpp src/peers.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/gpu.cpp src/custom.cpp src/train.cpp src/persona.cpp)
+# Architectures this llama.cpp can load, used to skip models that are too new.
+file(STRINGS "${LLAMA_DIR}/src/llama-arch.cpp" ARCH_LINES REGEX "LLM_ARCH_[A-Z0-9_]+, *\"")
+set(ARCHS " ")
+foreach(l ${ARCH_LINES})
+  string(REGEX REPLACE ".*\"([^\"]*)\".*" "\\1" a "${l}")
+  string(APPEND ARCHS "${a} ")
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/archs.inc.new" "\"${ARCHS}\"\n")
+configure_file("${CMAKE_BINARY_DIR}/archs.inc.new" "${CMAKE_BINARY_DIR}/archs.inc" COPYONLY)
+
+set(CORE src/upgrade.cpp src/editor.cpp src/brave.cpp src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp src/vision.cpp src/vision_engine.cpp src/screen.cpp src/specs.cpp src/peers.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/gpu.cpp src/custom.cpp src/train.cpp src/persona.cpp)
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
@@ -89,7 +99,7 @@ set_target_properties(test_tools PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRE
 target_include_directories(test_tools PRIVATE src)
 
 add_executable(test_tasks EXCLUDE_FROM_ALL tests/test_tasks.cpp src/tasks.cpp src/models.cpp src/chat.cpp
-               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp src/vision.cpp src/specs.cpp src/peers.cpp src/remote.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/permissions.cpp src/custom.cpp src/persona.cpp src/brave.cpp src/editor.cpp)
+               src/tools.cpp src/store.cpp src/update.cpp src/todo.cpp src/vision.cpp src/specs.cpp src/peers.cpp src/remote.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/permissions.cpp src/custom.cpp src/persona.cpp src/brave.cpp src/editor.cpp src/upgrade.cpp)
 set_target_properties(test_tasks PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(test_tasks PRIVATE src "${CMAKE_BINARY_DIR}")
 target_link_libraries(test_tasks PRIVATE jinja Threads::Threads)
