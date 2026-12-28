@@ -5767,6 +5767,9 @@ struct App {
     }
     else if (m.role == Role::Tool) m.view = m.text.size() > 600 ? m.text.substr(0, 600) + "..." : m.text;
     else m.view = m.text;
+#ifdef _WIN32
+    m.view = dan_show_paths(m.view);
+#endif
     m.shown = std::min(m.shown, m.view.size());
   }
 
@@ -5804,11 +5807,20 @@ struct App {
   float active_until = 0;
 
   void notice(const std::string &t) {
+#ifdef _WIN32
+    std::string v = dan_show_paths(t);
+    if (job && to_stash) {
+      stash.push_back({Role::Notice, t, v.size(), v});
+      return;
+    }
+    msgs.push_back({Role::Notice, t, v.size(), v});
+#else
     if (job && to_stash) {
       stash.push_back({Role::Notice, t, t.size(), t});
       return;
     }
     msgs.push_back({Role::Notice, t, t.size(), t});
+#endif
     dirty = true;
     follow = true;
   }
@@ -6838,6 +6850,9 @@ struct App {
     if (has_sel() && !selecting) status = "[text selected - Ctrl+C copies, Ctrl+V pastes]  " + status;
     if (confirming) status = "waiting for your confirmation";
     if (!follow) status += "   [scrolled back - Ctrl+End to return]";
+#ifdef _WIN32
+    status = dan_show_paths(status);
+#endif
     const char *label = maximized ? "Restore (F11)" : "Maximize (F11)";
     int icon = small.height - u(4);
     max_bh = u(26);
@@ -6904,6 +6919,9 @@ struct App {
     if ((int)(time_s * 2) % 2 == 0 && !(editing && ed_focus)) cv.rect(x + (ci - start) * small.adv, base - small.asc, 2, small.height, kGreen);
   }
 
+#ifdef _WIN32
+  std::string confirm_raw, confirm_shown;
+#endif
   void draw_confirm() {
     int pw = std::min(W - 40, u(860));
     int pcols = std::max(20, (pw - 40) / small.adv);
@@ -6913,6 +6931,10 @@ struct App {
     else if (job_confirming()) body = "Requested by " + job->from + ":\n" + body;
     if (chat_tainted && !prompt.on && !review_task && delete_target.empty() && !saving && !(pending.tool == kClick && click_direct))
       body = "This chat holds web or uploaded content, so every action needs your OK.\n" + body;
+#ifdef _WIN32
+    if (body != confirm_raw) confirm_raw = body, confirm_shown = dan_show_paths(body);
+    body = confirm_shown;
+#endif
     Message tmp{Role::Assistant, body, 0, body};
     std::vector<Line> ls;
     wrap(tmp, 0, pcols, false, ls);
@@ -7565,6 +7587,9 @@ struct App {
     int row = small.height + u(5), cols = 16, w = 0;
     if (drawer >= 0) {
       drawer_items(items);
+#ifdef _WIN32
+      for (auto &b : items) b.label = dan_show_paths(b.label);
+#endif
       for (auto &b : items) cols = std::max(cols, glyphs(b.label) + (b.sub ? 1 : 0));
       cols = std::min(cols, 26);
       w = std::min(W - u(8), cols * small.adv + u(34));
@@ -7895,7 +7920,11 @@ struct App {
     std::string title = ed.path.empty() ? "Code editor" : base_name(ed.path) + (ed.modified() ? " *" : "");
     int tb = ty + (u(26) - small.height) / 2 + small.asc;
     int tx = cv.text(small, title, u(14), tb, kGreen, x);
+#ifdef _WIN32
+    if (!ed_note.empty()) cv.text(small, "  " + dan_show_paths(ed_note), tx, tb, kNotice, x);
+#else
     if (!ed_note.empty()) cv.text(small, "  " + ed_note, tx, tb, kNotice, x);
+#endif
     cv.rect(0, ed_y0() - u(4), W, 1, kSep);
     int y0 = ed_y0(), rh = ed_row(), rows = ed_rows(), x0 = ed_x0(), width = ed_cols();
     if (ed.path.empty()) {
@@ -8622,6 +8651,14 @@ struct App {
     size_t sp = line.find(' ');
     std::string cmd = lower(line.substr(0, sp));
     std::string arg = sp == std::string::npos ? "" : trim(line.substr(sp + 1));
+#ifdef _WIN32
+    static const char *const kPathCmds[] = {"/model", "/models", "/custom", "/permissions", "/permission", "/upgrade",
+                                            "/vision", "/upload", "/attach", "/foreground", "/font", "/style", "/files",
+                                            "/save", "/code", "/edit", "/listen", "/persona", "/character", "/voice"};
+    bool paths = (cmd == "/task" || cmd == "/tasks") && lower(arg).rfind("todo ", 0) == 0;
+    for (const char *c : kPathCmds) paths = paths || cmd == c;
+    if (paths) arg = dan_read_paths(arg);
+#endif
     if (cmd == "/help") {
       notice(
           "/memory            show long-term memory\n"

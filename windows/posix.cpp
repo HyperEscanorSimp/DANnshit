@@ -275,6 +275,145 @@ std::string dan_user_path(const std::string &p) {
   return s;
 }
 
+static bool present(const std::wstring &w);
+
+static bool path_stop(char c) { return (unsigned char)c <= ' ' || strchr("\"'`<>|*?[]{};", c) != nullptr; }
+
+static bool path_start(const std::string &s, size_t i) {
+  if (i == 0) return true;
+  char c = s[i - 1];
+  return (unsigned char)c <= ' ' || strchr("\"'`(<[{=:,;*", c) != nullptr;
+}
+
+static bool drive_at(const std::string &s, size_t i) { return i + 1 < s.size() && isalpha((unsigned char)s[i]) && s[i + 1] == ':'; }
+
+// The folders at the top of the home drive, in lower case and longest first.
+static const std::vector<std::string> &top_dirs() {
+  static const std::vector<std::string> dirs = [] {
+    std::vector<std::string> out;
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW((std::wstring(1, root_drive()) + L":\\*").c_str(), &f);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+      if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+      std::string n = lower(utf8(f.cFileName));
+      if (n != "." && n != "..") out.push_back(n);
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+    std::sort(out.begin(), out.end(), [](const std::string &a, const std::string &b) { return a.size() > b.size(); });
+    return out;
+  }();
+  return dirs;
+}
+
+static const char kCommands[] =
+    " addon addons attach audio background backup backups brave character chat chats clear click code copy custom "
+    "doubleclick download draw edit exit files find font foreground forget gpu help hf image listen memory model "
+    "models music new notify now peer peers permission permissions persona personality profile queue quit remember "
+    "remote retry rightclick save sfx skill skills sound speak split style suggest task tasks template theme tools "
+    "update upgrade upload video vision voice web workflow workflows ";
+
+static size_t path_word(const std::string &s, size_t i, size_t e) {
+  int depth = 0;
+  for (size_t k = i; k < e; k++) depth += s[k] == '(' ? 1 : s[k] == ')' ? -1 : 0;
+  while (e < s.size() && !path_stop(s[e])) {
+    if (s[e] == '(') depth++;
+    if (s[e] == ')' && depth-- <= 0) break;
+    e++;
+  }
+  return e;
+}
+
+static size_t trim_path(const std::string &s, size_t from, size_t e) {
+  while (e > from && strchr(".:!,", s[e - 1])) e--;
+  return e;
+}
+
+// Where the path that starts at `i` ends. A space belongs to it when the name with that space is on disk.
+static size_t path_end(const std::string &s, size_t i, size_t from, const std::string &base = "") {
+  char q = i > 0 ? s[i - 1] : 0;
+  if (q == '"' || q == '\'' || q == '`') {
+    size_t e = s.find(q, from), nl = s.find('\n', from);
+    if (e != std::string::npos && (nl == std::string::npos || e < nl)) return e;
+  }
+  size_t e = path_word(s, i, from);
+  for (int tries = 0; tries < 6 && e + 1 < s.size() && s[e] == ' ' && !path_stop(s[e + 1]); tries++) {
+    size_t f = path_word(s, i, e + 1);
+    if (f == e + 1) break;
+    // Look a few words ahead for a name that exists.
+    size_t g = f;
+    bool found = false;
+    for (int k = 0; k < 3 && !found; k++) {
+      std::string more = s.substr(i, trim_path(s, from, g) - i);
+      size_t cut = more.find_first_of("/\\", e - i);
+      std::string head = cut == std::string::npos ? more : more.substr(0, cut);
+      if (present(native(base.empty() ? head : base + head.substr(1)))) found = true;
+      else if (cut != std::string::npos || g + 1 >= s.size() || s[g] != ' ' || path_stop(s[g + 1])) break;
+      else g = path_word(s, i, g + 1);
+    }
+    if (!found && s[i] != '/' && s.substr(e + 1, f - e - 1).find('\\') != std::string::npos && !drive_at(s, e + 1)) found = true, g = f;
+    if (!found) break;
+    e = g;
+  }
+  return trim_path(s, from, e);
+}
+
+std::string dan_show_paths(const std::string &text) {
+  if (text.find('/') == std::string::npos) return text;
+  std::string out;
+  out.reserve(text.size() + 16);
+  for (size_t i = 0; i < text.size();) {
+    if (text[i] != '/' || i + 1 >= text.size() || text[i + 1] == '/' || !path_start(text, i)) {
+      out += text[i++];
+      continue;
+    }
+    size_t from = 0;
+    if (drive_at(text, i + 1) && (i + 3 == text.size() || text[i + 3] == '/' || path_stop(text[i + 3]) || text[i + 3] == ')')) {
+      from = i + 3;
+    } else {
+      for (auto &n : top_dirs()) {
+        size_t after = i + 1 + n.size();
+        if (after > text.size()) continue;
+        size_t k = 0;
+        while (k < n.size() && tolower((unsigned char)text[i + 1 + k]) == (unsigned char)n[k]) k++;
+        if (k < n.size()) continue;
+        if (after < text.size() && text[after] == '/') from = after;
+        else if ((after == text.size() || path_stop(text[after]) || strchr(").:,!", text[after])) &&
+                 !strstr(kCommands, (" " + n + " ").c_str()))
+          from = after;  // A lone /Users, but not a command such as /tools.
+        if (from) break;
+      }
+    }
+    std::wstring w;
+    size_t e = from ? path_end(text, i, from) : 0;
+    if (!from || !to_native(text.substr(i, e - i), w)) {
+      out += text[i++];
+      continue;
+    }
+    out += utf8(w);
+    i = e;
+  }
+  return out;
+}
+
+std::string dan_read_paths(const std::string &text) {
+  if (text.find(':') == std::string::npos && text.find('\\') == std::string::npos) return text;
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size();) {
+    bool drive = drive_at(text, i) && i + 2 < text.size() && (text[i + 2] == '\\' || text[i + 2] == '/');
+    bool home = text[i] == '~' && i + 1 < text.size() && text[i + 1] == '\\';
+    if ((!drive && !home) || !path_start(text, i)) {
+      out += text[i++];
+      continue;
+    }
+    size_t e = path_end(text, i, i + 2, home ? home_dir() : "");
+    out += dan_user_path(text.substr(i, e - i));
+    i = e;
+  }
+  return out;
+}
+
 // ---------- files ----------
 
 static bool is_link_info(DWORD attrs, DWORD tag) {

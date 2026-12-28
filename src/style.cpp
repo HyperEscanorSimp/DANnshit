@@ -141,6 +141,9 @@ string find_named_font(const string &name, string &family) {
   string n = trim(name);
   if (n.size() > 1 && (n[0] == '"' || n[0] == '\'') && n.back() == n[0]) n = n.substr(1, n.size() - 2);
   if (n.empty()) return "";
+#ifdef _WIN32
+  if (n.find('\\') != string::npos) n = dan_user_path(n);
+#endif
   if (n.find('/') != string::npos || n[0] == '~') {
     string p = expand_path(n);
     if (!file_exists(p)) return "";

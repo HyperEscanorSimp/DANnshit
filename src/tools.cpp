@@ -382,6 +382,12 @@ bool executable(const string &p) { return is_file(p) && access(p.c_str(), X_OK) 
 
 string which(const string &name) {
   if (name.empty()) return "";
+#ifdef _WIN32
+  if (name.find('\\') != string::npos) {
+    string p = resolve(name);
+    return executable(p) ? p : "";
+  }
+#endif
   if (name.find('/') != string::npos) {
     string p = resolve(name);
     return executable(p) ? p : "";

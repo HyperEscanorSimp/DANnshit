@@ -370,6 +370,9 @@ int find_model(const std::vector<std::string> &models, const std::string &query,
   while (!q.empty() && (q.back() == '.' || q.back() == '"' || q.back() == '`')) q.pop_back();
   while (!q.empty() && (q[0] == '"' || q[0] == '`' || q[0] == '#')) q.erase(0, 1);
   if (q.rfind("model ", 0) == 0) q = trim(q.substr(6));
+#ifdef _WIN32
+  q = lower(dan_user_path(q));
+#endif
   if (q.empty()) {
     error = "Say which installed model to switch to.";
     return -1;

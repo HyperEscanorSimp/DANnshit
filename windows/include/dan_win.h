@@ -181,6 +181,10 @@ int dan_spawn(char *const argv[], const char *dir, int out, int flags = 0);
 // Hooks used by the few shared sources that differ on Windows.
 std::string dan_user_path(const std::string &p);
 std::string dan_true_case(const std::string &p);
+// Text with DAN's internal paths written the Windows way, such as C:\Users\me.
+std::string dan_show_paths(const std::string &text);
+// A command argument with Windows paths written the way DAN keeps them.
+std::string dan_read_paths(const std::string &text);
 bool dan_find_app(const std::string &want, std::string &label, std::vector<std::string> &argv);
 void dan_notify(const std::string &title, const std::string &body);
 
