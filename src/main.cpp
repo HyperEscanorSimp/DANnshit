@@ -5985,6 +5985,24 @@ struct App {
   // Wraps the chat again from the first message that changed.
   void relayout() {
     dirty = false;
+    if (chat_ready) {
+      laid_cols = cols;
+      laid.assign(msgs.size(), {});
+      lines.truncate(0);
+      size_t bytes = 0;
+      for (size_t i = chat_ready; i < msgs.size(); i++) bytes += msgs[i].view.size() + 2;
+      lines.cps.reserve(bytes);
+      lines.ends.reserve(bytes);
+      lines.rows.reserve(bytes / std::max(1, cols / 2) + (msgs.size() - chat_ready) * 2);
+      for (size_t i = chat_ready; i < msgs.size(); i++) {
+        Message &m = msgs[i];
+        if (!m.stamp) m.stamp = ++view_stamp;
+        bool live = (int)i == active;
+        laid[i] = {(uint32_t)lines.size(), m.stamp, (uint32_t)m.view.size(), m.role, live};
+        wrap(m, (int)i, cols, live, lines);
+      }
+      return;
+    }
     if (laid_cols != cols) laid.clear(), laid_cols = cols;
     size_t i = 0, n = std::min(laid.size(), msgs.size());
     for (; i < n; i++) {
@@ -7176,13 +7194,30 @@ struct App {
 
   // ---------- Chats ----------
 
+  // Messages before this index are loaded, but not yet wrapped for display.
+  size_t chat_ready = 0;
+  static constexpr size_t kChatTail = 160;
+
+  void prepare_message(Message &m) {
+    refresh_view(m, false);
+    m.shown = m.view.size();
+  }
+
+  void finish_chat_open() {
+    if (!chat_ready) return;
+    for (size_t i = 0; i < chat_ready; i++) prepare_message(msgs[i]);
+    chat_ready = 0;
+    laid.clear();
+    relayout();
+    if (follow) scroll = bottom_target();
+    dirty = true;
+  }
+
   void show_chat() {
     clear_sel();
     msgs = store.load_history();
-    for (auto &m : msgs) {
-      refresh_view(m, false);
-      m.shown = m.view.size();
-    }
+    chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
+    for (size_t i = chat_ready; i < msgs.size(); i++) prepare_message(msgs[i]);
     chat_ctx.clear();
     if (msgs.empty()) notice(store.plain_chat() ? "New chat-only conversation. PC actions and tools are off here." : "New chat. Your first message becomes its title.");
     relayout();
@@ -7264,6 +7299,7 @@ struct App {
       for (auto &c : store.chats) ok |= c.id == h.chat;
       if (!ok) return notice("That chat was deleted.");
       go_chat(h.chat);
+      finish_chat_open();
       if (h.msg >= msgs.size() || h.at + h.len > msgs[h.msg].view.size()) return notice("That chat has changed. Search again.");
       relayout();
       for (size_t i = laid[h.msg].line; i < lines.size() && lines[i].msg <= (int)h.msg; i++)
@@ -9829,11 +9865,10 @@ struct App {
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);
     msgs = store.load_history();
-    for (auto &m : msgs) {
-      refresh_view(m, false);
-      m.shown = m.view.size();
+    chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
+    for (size_t i = chat_ready; i < msgs.size(); i++) prepare_message(msgs[i]);
+    for (auto &m : msgs)
       if (m.role == Role::User) remember_input(m.text);
-    }
     if (msgs.empty())
       notice("Everything runs locally on this machine. Type a message below, use the menus at the top, or /help.");
     start_gpu();
@@ -9982,7 +10017,10 @@ struct App {
       if (hidden && confirming && !remote_confirming() && !job_confirming()) reopen_window();
       if (msgs.size() != seen || llm->state() != was || (busy() || task_id) != was_busy) events = true;
       if (out_of_sight()) drawn_at = -1;
-      else if (needs_draw(events)) draw();
+      else if (needs_draw(events)) {
+        draw();
+        if (chat_ready) finish_chat_open();
+      }
       auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - now).count();
       std::vector<pollfd> pfd{{ConnectionNumber(dpy), POLLIN, 0}};
       for (int f : remote.fds()) pfd.push_back({f, POLLIN, 0});
