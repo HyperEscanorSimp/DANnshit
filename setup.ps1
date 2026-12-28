@@ -1,0 +1,187 @@
+# Downloads the build tools, llama.cpp and a default model, builds DAN,
+# and installs it for the current user. No administrator rights are needed.
+param(
+  [switch]$Uninstall,
+  [switch]$Purge,
+  [switch]$SkipModel,
+  [string]$ModelUrl = "",
+  [string]$LlamaTag = "v1.2.0",
+  [switch]$Help
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Fail($m) { Write-Host "setup.ps1: $m" -ForegroundColor Red; exit 1 }
+function Run($exe, [string[]]$a) {
+  & $exe @a | Out-Host
+  if ($LASTEXITCODE -ne 0) { Fail "$exe failed with exit code $LASTEXITCODE." }
+}
+function Fetch($url, $file, $sha) {
+  Run curl.exe @('-fL', '--retry', '3', '-C', '-', '-o', "$file.part", $url)
+  if ($sha -and (Get-FileHash "$file.part" -Algorithm SHA256).Hash -ne $sha) {
+    Remove-Item "$file.part"
+    Fail "The download from $url is damaged. Run setup again."
+  }
+  Move-Item -Force "$file.part" $file
+}
+# DAN sees paths on the home drive as /Users/... and other drives as /D:/...
+function DanPath($p) {
+  $p = $p.Replace('\', '/')
+  $d = $p.Substring(0, 1).ToUpper()
+  $rest = $p.Substring(2).TrimStart('/').TrimEnd('/')
+  if ($d -eq $env:USERPROFILE.Substring(0, 1).ToUpper()) { return "/$rest" }
+  if ($rest) { return "/${d}:/$rest" }
+  return "/${d}:"
+}
+function WriteText($file, $text) { [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false)) }
+
+if ($Help) {
+  Write-Host @"
+Usage: setup.cmd [-SkipModel] [-ModelUrl URL] [-Uninstall [-Purge]]
+
+  (no option)         Download build tools and the model, build and install DAN.
+  -SkipModel          Do not download a model.
+  -ModelUrl URL       Download a different .gguf model.
+  -Uninstall          Remove DAN and its build tools. Keeps settings and models.
+  -Uninstall -Purge   Also remove DAN settings, user data and models.
+"@
+  exit 0
+}
+if ($Purge -and -not $Uninstall) { Fail "-Purge can only be used with -Uninstall." }
+
+$repo = $PSScriptRoot
+Set-Location $repo
+$data = Join-Path $env:LOCALAPPDATA 'matrixchat'
+$config = Join-Path $env:APPDATA 'matrixchat'
+$models = Join-Path $data 'models'
+$app = Join-Path $env:LOCALAPPDATA 'Programs\DAN'
+$exe = Join-Path $app 'matrixchat.exe'
+$tools = Join-Path $app 'tools'
+$start = Join-Path ([Environment]::GetFolderPath('Programs')) 'DAN.lnk'
+$desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DAN.lnk'
+
+Get-Process matrixchat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
+  Fail "DAN is running. Close it and run setup again."
+}
+
+if ($Uninstall) {
+  foreach ($p in $app, $start, $desk, (Join-Path $data 'install'), (Join-Path $data 'tools')) {
+    if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+  }
+  Write-Host "Removed DAN."
+  if ($Purge) {
+    foreach ($p in $data, $config) { if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
+    Write-Host "Removed $data and $config."
+  } else {
+    Write-Host "Settings and models were kept in $config and $data."
+    Write-Host "To remove them too, run: setup.cmd -Uninstall -Purge"
+  }
+  exit 0
+}
+
+if (-not [Environment]::Is64BitOperatingSystem) { Fail "DAN needs 64-bit Windows." }
+New-Item -ItemType Directory -Force $tools, $models | Out-Null
+
+# Portable build tools, unpacked for this user only.
+function Tool($name, $url, $sha, $bin) {
+  $dir = Join-Path $tools $name
+  $path = if ($bin) { Join-Path $dir $bin } else { $dir }
+  if (-not (Test-Path $path)) {
+    Write-Host "Downloading $name..."
+    $zip = Join-Path $tools "$name.zip"
+    if (-not (Test-Path $zip)) { Fetch $url $zip $sha }
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    & tar.exe -xf $zip -C $dir | Out-Host
+    if ($LASTEXITCODE -ne 0) { Remove-Item -Recurse -Force $dir; Fail "Could not unpack $name." }
+    Remove-Item $zip
+  }
+  return $path
+}
+$llvm = 'llvm-mingw-20261215-ucrt-x86_64'
+$cc = Tool 'llvm' "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$llvm.zip" `
+  '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797' "$llvm\bin"
+$ninja = Tool 'ninja' 'https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip' `
+  'f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a' ''
+$cmake = Tool 'cmake' 'https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8-windows-x86_64.zip' `
+  '81aa9964dbabd71fe02e7ec50472fd3ad56138c49944515ece9001efbff8d719' 'cmake-3.31.8-windows-x86_64\bin'
+$dirs = @($cc, $ninja, $cmake)
+if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+  $dirs += Tool 'git' 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip' `
+    'e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28' 'cmd'
+}
+$env:PATH = ($dirs -join ';') + ';' + $env:PATH
+
+if (-not (Test-Path vendor\llama.cpp\CMakeLists.txt)) {
+  Write-Host "Fetching llama.cpp $LlamaTag..."
+  New-Item -ItemType Directory -Force vendor | Out-Null
+  Run git.exe @('clone', '--depth', '1', '--branch', $LlamaTag, 'https://github.com/ggml-org/llama.cpp', 'vendor/llama.cpp')
+}
+
+if (-not $SkipModel) {
+  $custom = [bool]$ModelUrl
+  if (-not $custom) { $ModelUrl = 'https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf' }
+  $name = ($ModelUrl -split '[?#]')[0].Split('/')[-1]
+  if (-not $name) { Fail "Cannot determine a file name from $ModelUrl" }
+  $file = Join-Path $models $name
+  $have = Get-ChildItem $models -Filter *.gguf -File | Select-Object -First 1
+  if (Test-Path $file) { Write-Host "Using existing model $file" }
+  elseif ($have -and -not $custom) { Write-Host "Using existing model $($have.FullName)" }
+  else {
+    Write-Host "Downloading $ModelUrl..."
+    Fetch $ModelUrl $file ''
+  }
+}
+
+# A build folder from another compiler cannot be reused.
+$cache = Join-Path $repo 'build\CMakeCache.txt'
+$cxx = (Join-Path $cc 'clang++.exe').Replace('\', '/')
+if ((Test-Path $cache) -and -not (Select-String -Path $cache -SimpleMatch $cxx -Quiet)) {
+  Remove-Item -Recurse -Force (Join-Path $repo 'build')
+}
+Write-Host "Building DAN..."
+Run cmake.exe @('-S', '.', '-B', 'build', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DMATRIXCHAT_GPU=off',
+  '-DGGML_CCACHE=OFF', "-DCMAKE_C_COMPILER=$((Join-Path $cc 'clang.exe').Replace('\', '/'))", "-DCMAKE_CXX_COMPILER=$cxx",
+  "-DCMAKE_RC_COMPILER=$((Join-Path $cc 'windres.exe').Replace('\', '/'))",
+  "-DCMAKE_MAKE_PROGRAM=$((Join-Path $ninja 'ninja.exe').Replace('\', '/'))")
+Run cmake.exe @('--build', 'build', '--target', 'matrixchat')
+$built = Join-Path $repo 'build\matrixchat.exe'
+if (-not (Test-Path $built)) { Fail "Build did not produce build\matrixchat.exe." }
+
+Copy-Item -Force $built $exe
+foreach ($old in "$exe.previous", "$exe.old") { if (Test-Path $old) { Remove-Item -Force $old } }
+
+# Remember the tools and where this copy came from so /update can rebuild DAN.
+WriteText (Join-Path $data 'tools') (($dirs -join "`n") + "`n")
+WriteText (Join-Path $data 'gpu-build') ''
+$install = Join-Path $data 'install'
+if (Test-Path $install) { Remove-Item $install }
+if (Test-Path (Join-Path $repo '.git')) {
+  $ErrorActionPreference = 'Continue'
+  $branch = git.exe symbolic-ref --quiet --short HEAD 2>$null
+  $commit = git.exe rev-parse HEAD 2>$null
+  if ($branch -and $commit) {
+    $remote = git.exe config --get "branch.$branch.remote" 2>$null
+    $up = "$(git.exe config --get "branch.$branch.merge" 2>$null)" -replace '^refs/heads/', ''
+    if (-not $remote -or $remote -eq '.') { $remote = 'origin'; $up = $branch }
+    if (-not $up) { $up = $branch }
+    WriteText $install "repo=$(DanPath $repo)`nbranch=$branch`nremote=$remote`nupstream=$up`ncommit=$commit`nprevious=`n"
+  }
+  $ErrorActionPreference = 'Stop'
+}
+
+$shell = New-Object -ComObject WScript.Shell
+foreach ($l in $start, $desk) {
+  $s = $shell.CreateShortcut($l)
+  $s.TargetPath = $exe
+  $s.WorkingDirectory = $data
+  $s.IconLocation = "$exe,0"
+  $s.Description = 'Local AI chat'
+  $s.Save()
+}
+
+Write-Host ""
+Write-Host "DAN is installed."
+Write-Host "Models are stored in $models"
+Write-Host "Open DAN from the Start menu or the desktop shortcut, or run:"
+Write-Host "  $exe"

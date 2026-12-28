@@ -193,6 +193,19 @@ static struct Startup {
       freopen("CONOUT$", "w", stdout);
       freopen("CONOUT$", "w", stderr);
     }
+    // The build tools setup.ps1 downloaded, so /update can rebuild DAN.
+    std::wstring list = wenv(L"LOCALAPPDATA") + L"\\matrixchat\\tools";
+    if (FILE *f = _wfsopen(list.c_str(), L"rb", 0x40)) {
+      char line[4096];
+      std::wstring dirs;
+      while (fgets(line, sizeof line, f)) {
+        std::string d = line;
+        while (!d.empty() && (d.back() == '\n' || d.back() == '\r')) d.pop_back();
+        if (d.size() > 2 && d[1] == ':') dirs += wide(d) + L";";
+      }
+      fclose(f);
+      if (!dirs.empty()) SetEnvironmentVariableW(L"PATH", (dirs + wenv(L"PATH")).c_str());
+    }
     // A replaced executable from an earlier update can be deleted now.
     std::wstring self = native(self_path());
     DeleteFileW((self + L".old").c_str());

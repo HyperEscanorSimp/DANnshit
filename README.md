@@ -43,6 +43,12 @@ To remove it:
 ./setup.sh --uninstall --purge  # also deletes settings, history and models
 ```
 
+## Install on Windows
+
+On 64-bit Windows 10 or 11, clone or download this repository and double-click `setup.cmd`. It needs no administrator rights. It downloads the build tools, llama.cpp and the default model, builds DAN, and adds a **DAN** shortcut to the Start menu and the desktop. Clone the repository with Git if you want `/update` to work.
+
+Settings live in `%APPDATA%\matrixchat`, and models and history in `%LOCALAPPDATA%\matrixchat`. DAN shows paths on your home drive without the drive letter, so `C:\Users\me` appears as `/Users/me`. To remove DAN, run `setup.cmd -Uninstall`, or `setup.cmd -Uninstall -Purge` to delete settings and models too.
+
 ## Using it
 
 Small drawers hang from the top edge of the window for **Chats**, **Actions**, **Models**, **Tasks**, **Peers** and **Settings**. Click one to open buttons for common actions and settings. Buttons that need more detail fill in the input box for you to finish. Destructive buttons need a second click. Esc or a click outside closes a drawer. Slash commands still work.
