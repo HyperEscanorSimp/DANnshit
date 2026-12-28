@@ -1923,7 +1923,18 @@ struct App {
     std::string title, yes;
     std::function<void()> accept, reject;
     bool on = false;
+    std::string other_label;
+    std::function<void()> other;
   } prompt;
+
+  void choose_other() {
+    if (!confirming || !prompt.on || !prompt.other) return;
+    auto other = std::move(prompt.other);
+    prompt = Prompt();
+    confirming = false;
+    hide_marker();
+    other();
+  }
 
   void ask_prompt(const std::string &title, const std::string &body, const std::string &yes, std::function<void()> accept) {
     pending = Action();
@@ -6313,16 +6324,11 @@ struct App {
         switch_model(path);
       }
     }
-    if (listing && lister_done) {
+    if (listing && lister_done && !busy() && !task_id && !job) {
       lister.join();
       listing = false;
       if (!repo_err.empty()) notice(repo_err);
-      else {
-        std::string o = repo + ":";
-        for (size_t i = 0; i < repo_files.size(); i++)
-          o += "\n" + std::to_string(i + 1) + ". " + repo_files[i].path + "  " + human_size((double)repo_files[i].size);
-        notice(o + "\nType /hf <n> to download and load one.");
-      }
+      else offer_repo_file();
     }
     if (picking && picker_done && !busy() && !task_id) {
       picker.join();
@@ -6741,7 +6747,8 @@ struct App {
       y += row;
     }
     btn_h = u(34);
-    btn_w = std::min(16 * small.adv, (pw - 40 - 32) / (review_task ? 3 : 2));
+    bool other = prompt.on && prompt.other;
+    btn_w = std::min(16 * small.adv, (pw - 40 - 32) / (review_task || other ? 3 : 2));
     btn_y = py + ph - btn_h - u(16);
     yes_x = px + 20;
     no_x = yes_x + btn_w + 16;
@@ -6751,12 +6758,12 @@ struct App {
     cv.rect(no_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, kPanel);
     cv.text(small, "[N] Cancel", no_x + small.adv, btn_y + (btn_h - small.height) / 2 + small.asc, kNotice);
     always_x = -1000;
-    if (review_task) {
+    if (review_task || other) {
       always_x = no_x + btn_w + 16;
       always_y = btn_y;
       cv.rect(always_x, always_y, btn_w, btn_h, kGreen);
       cv.rect(always_x + 1, always_y + 1, btn_w - 2, btn_h - 2, kPanel);
-      cv.text(small, "[A] Always", always_x + small.adv, always_y + (btn_h - small.height) / 2 + small.asc, kGreen);
+      cv.text(small, other ? prompt.other_label : "[A] Always", always_x + small.adv, always_y + (btn_h - small.height) / 2 + small.asc, kGreen);
     }
   }
 
@@ -8037,6 +8044,77 @@ struct App {
     else switch_model(list[0]);
   }
 
+  int repo_best = -1, repo_chat = -1;
+  std::string repo_want;  // a file named in the /hf link, or "list"
+
+  void hf_command(const std::string &arg) {
+    if (listing) return notice("Still fetching the file list.");
+    repo_chat = -1;
+    int i = index_arg(arg, repo_files.size());
+    if (i >= 0) return download_model(hf_file_url(repo, repo_files[i].path));
+    if (lower(arg) == "list" || (arg.empty() && !repo_files.empty())) return list_repo_files("");
+    std::string target = arg, want;
+    size_t sp = arg.find(' ');
+    if (sp != std::string::npos && lower(trim(arg.substr(sp))) == "list") target = arg.substr(0, sp), want = "list";
+    std::string id = hf_repo_id(target);
+    if (id.empty()) return notice("Usage: /hf owner/repository, for example /hf TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF");
+    for (const char *k : {"/resolve/main/", "/blob/main/"}) {
+      size_t at = target.find(k);
+      if (at != std::string::npos) {
+        want = target.substr(at + std::string(k).size());
+        want = want.substr(0, want.find_first_of("?#"));
+      }
+    }
+    repo = id, repo_want = want, repo_best = -1;
+    repo_err.clear();
+    repo_files.clear();
+    listing = true;
+    lister_done = false;
+    lister = std::thread([this, id] {
+      repo_files = hf_list(id, repo_err);
+      lister_done = true;
+    });
+    notice("Looking up " + id + "...");
+  }
+
+  void offer_repo_file() {
+    Specs sp = read_specs(store.data_dir);
+    std::string why;
+    repo_best = best_gguf(repo_files, sp, why);
+    if (repo_want == "list") return list_repo_files("");
+    if (!repo_want.empty())
+      for (size_t k = 0; k < repo_files.size(); k++)
+        if (repo_files[k].path == repo_want || hf_file_url(repo, repo_files[k].path) == "https://huggingface.co/" + repo + "/resolve/main/" + repo_want)
+          return confirm_repo_file((int)k, "");
+    if (repo_best < 0) return list_repo_files(why);
+    confirm_repo_file(repo_best, why);
+  }
+
+  void confirm_repo_file(int i, const std::string &why) {
+    const RepoFile &f = repo_files[i];
+    std::string url = hf_file_url(repo, f.path), name = url_model_name(url);
+    if (name.empty()) return notice("That file cannot be downloaded.");
+    bool have = file_exists(models_dir(store.data_dir) + "/" + name);
+    std::string body = (have ? "Switch to " : "Download and switch to ") + name + "  (" + human_size((double)f.size) + ")\n\nFrom huggingface.co/" + repo;
+    if (!why.empty()) body += "\n" + why;
+    body += "\nCurrent: " + (model_path.empty() ? "none" : base_name(model_path));
+    if (repo_files.size() > 1) body += "\n\nChoose Other to see all " + std::to_string(repo_files.size()) + " files.";
+    ask_prompt(i == repo_best && !why.empty() ? "Use the best fit for this computer?" : "Use this chat model?", body, have ? "[Y] Switch" : "[Y] Download",
+               [this, url] { download_model(url); });
+    if (repo_files.size() > 1) prompt.other_label = "[O] Other", prompt.other = [this] { list_repo_files(""); };
+  }
+
+  void list_repo_files(const std::string &why) {
+    if (repo_files.empty()) return notice("Look up a repository first with /hf owner/repository.");
+    std::string o = repo + ":" + (why.empty() ? "" : "\n" + why);
+    for (size_t i = 0; i < repo_files.size(); i++)
+      o += "\n" + std::to_string(i + 1) + ". " + repo_files[i].path + "  " + human_size((double)repo_files[i].size) +
+           ((int)i == repo_best ? "  (best fit)" : "");
+    choices.clear();
+    repo_chat = store.chat;
+    notice(o + "\nType a number to pick one.");
+  }
+
   void download_model(const std::string &url) {
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     std::string name = url_model_name(url);
@@ -8356,8 +8434,8 @@ struct App {
           "/model choose      pick a GGUF file (Ctrl+O)\n"
           "/model delete [n]  delete a model file\n"
           "/download [n|url]  download and load a model\n"
-          "/hf <owner/repo>   list a Hugging Face repo's GGUF files\n"
-          "/hf <n>            download a file from that list\n"
+          "/hf <owner/repo>   pick the best GGUF file in a Hugging Face repo for this computer\n"
+          "/hf list           list that repo's files; /hf <n> downloads one\n"
           "/template [name]   choose the prompt format\n"
           "/tools [on|off]    allow or block PC actions\n"
           "/permissions       let some file actions run without asking\n"
@@ -8504,23 +8582,7 @@ struct App {
         download_model(i >= 0 ? kCatalog[i].url : arg);
       }
     } else if (cmd == "/hf") {
-      int i = index_arg(arg, listing ? 0 : repo_files.size());
-      std::string id = hf_repo_id(arg);
-      if (listing) notice("Still fetching the file list.");
-      else if (i >= 0) download_model(hf_file_url(repo, repo_files[i].path));
-      else if (id.empty()) notice("Usage: /hf owner/repository, for example /hf TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF");
-      else {
-        repo = id;
-        repo_err.clear();
-        repo_files.clear();
-        listing = true;
-        lister_done = false;
-        lister = std::thread([this, id] {
-          repo_files = hf_list(id, repo_err);
-          lister_done = true;
-        });
-        notice("Looking up " + id + "...");
-      }
+      hf_command(arg);
     } else if (cmd == "/template") {
       std::string v = lower(arg);
       if (v.empty() || std::find(kFormats.begin(), kFormats.end(), v) == kFormats.end()) {
@@ -8864,6 +8926,7 @@ struct App {
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
+        {"/hf", {"list"}},
         {"/code", {"accept", "ask", "close", "open", "reject", "save"}},
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
@@ -8992,7 +9055,10 @@ struct App {
     cursor = 0;
     clear_sel();
     for (auto &m : msgs) m.shown = m.view.size();
-    if (command(line)) return;
+    if (command(line)) {
+      if (lower(line.substr(0, line.find(' '))) != "/hf") repo_chat = -1;
+      return;
+    }
 
     std::string cf = flow_step || !attachment.empty() ? "" : code_request(line);
     if (!cf.empty()) return code_command(cf == "." ? "" : cf);
@@ -9021,6 +9087,11 @@ struct App {
     std::string sk = attachment.empty() ? skill_request(line) : "";
     if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
     if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, base_models().size()) >= 0) return create_custom(custom_new, line);
+    if (repo_chat >= 0) {
+      int k = repo_chat == store.chat && !listing ? index_arg(line, repo_files.size()) : -1;
+      repo_chat = -1;
+      if (k >= 0) return confirm_repo_file(k, "");
+    }
     if (!choices.empty()) {
       if (choice_chat == store.chat && index_arg(line, choices.size()) >= 0) return pick_choice(line);
       choices.clear();
@@ -9085,6 +9156,10 @@ struct App {
         case XK_a:
         case XK_A:
           if (review_task && !ctrl) decide(true, true);
+          break;
+        case XK_o:
+        case XK_O:
+          if (!ctrl) choose_other();
           break;
         case XK_n:
         case XK_N:
@@ -9350,9 +9425,10 @@ struct App {
               int bx = e.xbutton.x, by = e.xbutton.y;
               if (e.xbutton.button == Button4) panel_off--;
               if (e.xbutton.button == Button5) panel_off++;
-              if (review_task && e.xbutton.button == Button1 && by >= always_y && by < always_y + btn_h &&
+              if ((review_task || (prompt.on && prompt.other)) && e.xbutton.button == Button1 && by >= always_y && by < always_y + btn_h &&
                   bx >= always_x && bx < always_x + btn_w) {
-                decide(true, true);
+                if (prompt.on) choose_other();
+                else decide(true, true);
                 break;
               }
               if (e.xbutton.button == Button1 && by >= btn_y && by < btn_y + btn_h) {
