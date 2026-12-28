@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#elif _WIN32_WINNT < 0x0603
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#endif
+
 #include "llm.h"
 
 #include "gpu.h"
@@ -9,11 +18,23 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <string>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
+
+static void release_mapped_pages(const std::string &path);
 
 Llm::Llm(const Config &cfg) : cfg_(cfg) {
   llama_log_set(
@@ -132,6 +153,7 @@ void Llm::run() {
       do_warm(sys, tools, std::move(h));
       if (warmed_ && fresh_) write_kept();
       warmed_ = fresh_ = false;
+      if (model_) release_mapped_pages(loaded_path_);
     } else {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
@@ -142,6 +164,7 @@ void Llm::run() {
       l.unlock();
       fresh_ = false;
       do_generate(sys, h, tools, budget, chat_tools);
+      if (model_) release_mapped_pages(loaded_path_);
     }
   }
 }
@@ -191,6 +214,59 @@ static std::string piece_of(const llama_vocab *v, llama_token tok, bool special)
   return s;
 }
 
+// Weights that were copied into a faster layout no longer need their file pages.
+// Dropping those pages lowers resident memory. The pages still in use are read back on the next decode.
+static void release_mapped_pages(const std::string &path) {
+  char resolved[4096];
+  const char *want = realpath(path.c_str(), resolved) ? resolved : path.c_str();
+#ifdef __linux__
+  std::ifstream maps("/proc/self/maps");
+  std::string line;
+  while (std::getline(maps, line)) {
+    unsigned long start = 0, end = 0, inode = 0;
+    char perm[8] = {}, dev[32] = {};
+    int at = 0;
+    if (std::sscanf(line.c_str(), "%lx-%lx %7s %*s %31s %lu %n", &start, &end, perm, dev, &inode, &at) < 5 || end <= start)
+      continue;
+    const char *file = line.c_str() + at;
+    while (*file == ' ') file++;
+    if (!*file || (std::strcmp(file, want) && std::strcmp(file, path.c_str()))) continue;
+    madvise(reinterpret_cast<void *>(start), end - start, MADV_DONTNEED);
+  }
+#elif defined(_WIN32)
+  struct stat st {};
+  if (stat(want, &st) != 0) return;
+  const char *base = std::strrchr(want, '/');
+  const char *base2 = std::strrchr(want, '\\');
+  if (!base || (base2 && base2 > base)) base = base2;
+  base = base ? base + 1 : want;
+  SYSTEM_INFO info {};
+  GetSystemInfo(&info);
+  auto *at = static_cast<unsigned char *>(info.lpMinimumApplicationAddress);
+  auto *limit = static_cast<unsigned char *>(info.lpMaximumApplicationAddress);
+  while (at < limit) {
+    MEMORY_BASIC_INFORMATION mem {};
+    if (!VirtualQuery(at, &mem, sizeof mem)) break;
+    if (mem.State == MEM_COMMIT && mem.Type == MEM_MAPPED) {
+      wchar_t mapped[MAX_PATH];
+      DWORD n = K32GetMappedFileNameW(GetCurrentProcess(), mem.BaseAddress, mapped, MAX_PATH);
+      if (n) {
+        const wchar_t *name = mapped + n;
+        while (name > mapped && name[-1] != L'\\' && name[-1] != L'/') name--;
+        wchar_t wide[MAX_PATH];
+        int k = MultiByteToWideChar(CP_UTF8, 0, base, -1, wide, MAX_PATH);
+        if (k > 0 && _wcsicmp(name, wide) == 0) DiscardVirtualMemory(mem.BaseAddress, mem.RegionSize);
+      }
+    }
+    auto *next = static_cast<unsigned char *>(mem.BaseAddress) + mem.RegionSize;
+    if (next <= at) break;
+    at = next;
+  }
+#else
+  (void)want;
+#endif
+}
+
 void Llm::do_load(const std::string &path, const std::string &format) {
   unload();
   auto fail = [&](const std::string &why) {
@@ -227,6 +303,8 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   cp.n_ctx = std::min(cfg_.context, std::max(512, llama_model_n_ctx_train(model_)));
   cp.n_batch = 512;
   cp.n_ubatch = 512;
+  // Sliding-window layers only need the window, plus one batch, not the full context.
+  cp.swa_full = false;
   int hw = (int)std::thread::hardware_concurrency();
   int th = cfg_.threads > 0 ? cfg_.threads : std::max(1, std::min(8, hw));
   cp.n_threads = th;
