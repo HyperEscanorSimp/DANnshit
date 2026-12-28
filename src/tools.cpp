@@ -34,35 +34,29 @@ struct Tool {
   const char *p4 = nullptr, *d4 = nullptr;
 };
 
-const char *const kPath = "Path to the file. Relative paths are relative to the user's home directory; absolute paths start with /.";
-
+// Self-explanatory parameters have no description, which keeps the prompt short.
 const Tool kTools[] = {
-    {"open_app", "Launch an application on the user's computer.", "app", "Name of the application to launch.", nullptr, nullptr},
-    {"open_file", "Open a file in its default application.", "path", kPath, nullptr, nullptr},
-    {"list_files", "List the files and folders inside a directory.", "path",
-     "Directory path, relative to the home directory unless absolute.", nullptr, nullptr},
-    {"read_file", "Read the text contents of a file.", "path", kPath, nullptr, nullptr},
-    {"write_file", "Write text content to a file, creating or overwriting it.", "path", kPath, "content",
-     "Text to write into the file."},
-    {"append_file", "Add text to the end of a file, creating the file if needed.", "path", kPath, "content",
-     "Text to add to the end of the file."},
-    {"edit_file", "Replace one exact passage of text inside an existing file.", "path", kPath, "old_text",
-     "The exact text to replace. It must appear once in the file.", "new_text", "The text to put in its place."},
-    {"create_folder", "Create a new folder.", "path",
-     "Path of the folder to create, relative to the home directory unless absolute.", nullptr, nullptr},
-    {"copy_file", "Copy a file to a new location.", "source",
-     "Path of the file to copy, relative to the home directory unless absolute.", "destination",
-     "Destination path, relative to the home directory unless absolute."},
-    {"move_file", "Move or rename a file.", "source",
-     "Current path of the file, relative to the home directory unless absolute.", "destination",
-     "New path of the file, relative to the home directory unless absolute."},
-    {"delete_file", "Delete a file.", "path", kPath, nullptr, nullptr},
+    {"open_app", "Launch an application on the user's computer.", "app", nullptr, nullptr, nullptr},
+    {"open_file", "Open a file in its default application.", "path",
+     "Relative to the home folder, or absolute.", nullptr, nullptr},
+    {"list_files", "List the files and folders inside a directory.", "path", nullptr, nullptr, nullptr},
+    {"read_file", "Read the text contents of a file.", "path", nullptr, nullptr, nullptr},
+    {"write_file", "Write text content to a file, creating or overwriting it.", "path", nullptr, "content",
+     "Text to write."},
+    {"append_file", "Add text to the end of a file, creating the file if needed.", "path", nullptr, "content",
+     "Text to add."},
+    {"edit_file", "Replace one exact passage of text inside an existing file.", "path", nullptr, "old_text",
+     "The exact text to replace. It must appear once in the file.", "new_text", "Replacement text."},
+    {"create_folder", "Create a new folder.", "path", nullptr, nullptr, nullptr},
+    {"copy_file", "Copy a file to a new location.", "source", "File to copy.", "destination", "Destination path."},
+    {"move_file", "Move or rename a file.", "source", "Current path.", "destination", "New path."},
+    {"delete_file", "Delete a file.", "path", nullptr, nullptr, nullptr},
 #ifdef _WIN32
     {"run_command", "Run a Windows Command Prompt (cmd.exe) command on the user's computer and return its output.", "command",
 #else
     {"run_command", "Run a shell command on the user's computer and return its output.", "command",
 #endif
-     "The shell command to run.", nullptr, nullptr},
+     nullptr, nullptr, nullptr},
     {"set_volume", "Change the system audio volume.", "level",
      "A number from 0 to 100, or one of: up, down, mute, unmute.", nullptr, nullptr},
     {"set_brightness", "Set the screen brightness.", "level", "Brightness level from 0 to 100.", nullptr, nullptr},
