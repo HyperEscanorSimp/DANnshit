@@ -12,6 +12,7 @@
 #include "todo.h"
 #include "update.h"
 #include "prebuilt.h"
+#include <thread>
 #include "web.h"
 #include "upload.h"
 #include "voice.h"
@@ -274,11 +275,18 @@ static void test_prebuilt(const std::string &dir) {
   CHECK(release_remote("https://me@github.com/HyperEscanorSimp/DANnshit"));
   CHECK(!release_remote("https://github.com/someone/DANnshit"));
   CHECK(!release_remote("https://evil.example/x@github.com/HyperEscanorSimp/DANnshit"));
-  CHECK(public_key_in("# nothing yet\n").empty());
+  CHECK(release_url(c) == "https://github.com/hyperescanorsimp/dannshit/releases/download/dan-" + c + "/");
+  CHECK(release_running("{\"total_count\": 1, \"workflow_runs\": [{\"status\": \"in_progress\", \"conclusion\": null}]}") == 1);
+  CHECK(release_running("{\"total_count\":1,\"workflow_runs\":[{\"status\":\"completed\"}]}") == 0);
+  CHECK(release_running("{\n  \"total_count\": 0,\n  \"workflow_runs\": []\n}") == 0);
+  CHECK(release_running("{\"message\": \"API rate limit exceeded\", \"status\": \"403\"}") == -1);
+  std::string flow = "on:\n  push:\n    branches: [main, cursor/x]\n";
+  CHECK(release_branch(flow, "main") && release_branch(flow, "cursor/x"));
+  CHECK(!release_branch(flow, "mai") && !release_branch("", "main"));
 
 #if defined(__linux__) && defined(__x86_64__)
   namespace fs = std::filesystem;
-  if (std::system("command -v openssl >/dev/null && command -v curl >/dev/null") != 0) return;
+  if (std::system("command -v curl >/dev/null") != 0) return;
   std::string root = dir + "/pre", origin = root + "/origin", work = root + "/work", repo = root + "/repo",
               data = root + "/data", exe = root + "/bin/matrixchat", rel = root + "/rel";
   for (auto &d : {work, data, root + "/bin", rel}) fs::create_directories(d);
@@ -299,20 +307,13 @@ static void test_prebuilt(const std::string &dir) {
   save_install(data, in);
   put(data + "/config", "kept");
 
-  for (std::string k : {"good", "bad"})
-    sh("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out " + root + "/" + k + ".key 2>/dev/null && openssl pkey -in " +
-       root + "/" + k + ".key -pubout -out " + root + "/" + k + ".pub");
-  std::string key = get(root + "/good.pub");
-  CHECK(public_key_in(key) == key);
-
   auto next = [&](const std::string &v) {
     source(v);
     sh(g + "commit -qam " + v + " && " + g + "push -q " + origin + " feature");
     return out_of("git -C " + work + " rev-parse HEAD");
   };
   // Publishes a release for `commit` and returns its folder.
-  auto publish = [&](const std::string &commit, const std::string &says, const std::string &signer = "good",
-                     const std::string &glibc = "2.17", const std::string &body = "") {
+  auto publish = [&](const std::string &commit, const std::string &says, const std::string &glibc = "2.17", const std::string &body = "") {
     std::string d = rel + "/dan-" + commit, list = "dan-prebuilt 1\ncommit " + says + "\nglibc " + glibc + "\n";
     fs::create_directories(d);
     for (std::string gpu : {"off", "vulkan"}) {
@@ -322,15 +323,15 @@ static void test_prebuilt(const std::string &dir) {
       list += "build " + gpu + " x64 " + f + " " + std::to_string(fs::file_size(d + "/" + f)) + " " + file_sha256(d + "/" + f) + " -\n";
     }
     put(d + "/manifest.txt", list);
-    sh("openssl dgst -sha256 -sign " + root + "/" + signer + ".key -out " + d + "/manifest.sig " + d + "/manifest.txt");
     return d;
   };
+  int wait = 0;
   auto update = [&](const std::string &gpu = "", const std::string &rebuild = "") {
     Updater u;
     bool installed = false;
     u.init(data, exe);
     u.set_gpu(gpu);
-    u.set_releases("file://" + rel, key);
+    u.set_releases("file://" + rel, wait, 100);
     CHECK((rebuild.empty() ? u.start() : u.rebuild(rebuild)).empty());
     wait_for(u, installed);
     CHECK(installed);
@@ -361,12 +362,13 @@ static void test_prebuilt(const std::string &dir) {
   next("3");
   fallback("3", "no prebuilt update is published");
   v = next("4");
-  publish(v, v, "bad");
-  fallback("4", "signature");
-  v = next("5");
   std::string d = publish(v, v);
-  std::ofstream(d + "/manifest.txt", std::ios::app) << "extra\n";
-  fallback("5", "signature");
+  put(d + "/manifest.txt", "<html>not found</html>");
+  fallback("4", "could not be read");
+  v = next("5");
+  d = publish(v, v);
+  put(d + "/dan-off.gz", "short");
+  fallback("5", "SHA-256");
   v = next("6");
   publish(v, in.commit);
   fallback("6", "another version");
@@ -379,15 +381,43 @@ static void test_prebuilt(const std::string &dir) {
   }
   fallback("7", "SHA-256");
   v = next("8");
-  publish(v, v, "good", "99.0");
+  publish(v, v, "99.0");
   fallback("8", "glibc 99.0");
   v = next("9");
-  publish(v, v, "good", "2.17", "#!/bin/sh\nexit 1\n");
+  publish(v, v, "2.17", "#!/bin/sh\nexit 1\n");
   fallback("9", "did not start");
   // A Vulkan copy keeps Vulkan when it falls back, even if the build folder was set up without it.
   next("10");
   fallback("10", "no prebuilt update", "vulkan");
   CHECK(logged("-DMATRIXCHAT_GPU=vulkan"));
+
+  // A release that appears while DAN waits is used.
+  v = next("11");
+  d = publish(v, v);
+  fs::rename(d, root + "/later");
+  wait = 20000;
+  std::thread later([&] {
+    for (int i = 0; i < 200 && !logged("Waiting for GitHub"); i++) usleep(50000);
+    fs::rename(root + "/later", d);
+  });
+  CHECK(update() == "matrixchat prebuilt-off");
+  later.join();
+  CHECK(logged("Waiting for GitHub") && !logged("cmake"));
+  // A release that never appears ends in a source build.
+  wait = 300;
+  next("12");
+  fallback("12", "no prebuilt update is published");
+  CHECK(logged("Waiting for GitHub"));
+  // So does a newer push, which cancels GitHub's build.
+  wait = 20000;
+  next("13");
+  put(data + "/update.log", "");
+  std::thread newer([&] {
+    for (int i = 0; i < 200 && !logged("Waiting for GitHub"); i++) usleep(50000);
+    next("14");
+  });
+  fallback("13", "A newer version was pushed");
+  newer.join();
   CHECK(get(data + "/config") == "kept");
   fs::remove_all(root);
 #endif

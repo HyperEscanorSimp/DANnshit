@@ -139,12 +139,6 @@ endforeach()
 file(WRITE "${CMAKE_BINARY_DIR}/archs.inc.new" "\"${ARCHS}\"\n")
 configure_file("${CMAKE_BINARY_DIR}/archs.inc.new" "${CMAKE_BINARY_DIR}/archs.inc" COPYONLY)
 
-# The public key that prebuilt updates must be signed with.
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/release/public-key.pem" RELEASE_KEY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/release/public-key.pem")
-file(WRITE "${CMAKE_BINARY_DIR}/release_key.inc.new" "R\"DANKEY(${RELEASE_KEY})DANKEY\"\n")
-configure_file("${CMAKE_BINARY_DIR}/release_key.inc.new" "${CMAKE_BINARY_DIR}/release_key.inc" COPYONLY)
-
 set(CORE src/prebuilt.cpp src/upgrade.cpp src/editor.cpp src/brave.cpp src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp src/vision.cpp src/vision_engine.cpp src/screen.cpp src/specs.cpp src/peers.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/gpu.cpp src/custom.cpp src/train.cpp src/persona.cpp)
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

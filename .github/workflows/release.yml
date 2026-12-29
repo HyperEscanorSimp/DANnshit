@@ -13,36 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    outputs:
-      ready: ${{ steps.key.outputs.ready }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: key
-        env:
-          HAS_KEY: ${{ secrets.DAN_SIGNING_KEY != '' }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [ "$HAS_KEY" = true ] && grep -q 'BEGIN PUBLIC KEY' release/public-key.pem; then
-            echo ready=true >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "::warning::No release will be published. Run release/setup-signing.sh to add the DAN_SIGNING_KEY secret and release/public-key.pem."
-          # Still try the build when the release scripts change.
-          if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
-             [ -n "$(git diff --name-only "$BEFORE" HEAD -- .github/workflows/release.yml release)" ]; then
-            echo ready=test >> "$GITHUB_OUTPUT"
-          else
-            echo ready=false >> "$GITHUB_OUTPUT"
-          fi
-
   build:
-    needs: check
-    if: needs.check.outputs.ready != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -89,9 +60,10 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: [check, build]
-    if: needs.check.outputs.ready == 'true'
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/cursor/matrix-chat-3104'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -103,10 +75,8 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Sign
-        env:
-          DAN_SIGNING_KEY: ${{ secrets.DAN_SIGNING_KEY }}
-        run: release/sign.sh dist "$GITHUB_SHA"
+      - name: Write the manifest
+        run: release/manifest.sh dist "$GITHUB_SHA"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,6 +88,12 @@ jobs:
             exit 0
           fi
           # No --target: GitHub refuses to tag a commit whose workflows differ from main's with this token.
-          # The tag name and the signed manifest both name the commit.
-          gh release create "$tag" dist/*.gz dist/manifest.txt dist/manifest.sig \
-            --title "DAN ${GITHUB_SHA::7}" --notes "Signed prebuilt update for commit $GITHUB_SHA on $GITHUB_REF_NAME." --prerelease --latest=false
+          # The tag name and the manifest both name the commit.
+          gh release create "$tag" dist/*.gz dist/manifest.txt \
+            --title "DAN ${GITHUB_SHA::7}" --notes "Prebuilt update for commit $GITHUB_SHA on $GITHUB_REF_NAME." --prerelease --latest=false
+      - name: Delete old releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: release/prune.sh 5

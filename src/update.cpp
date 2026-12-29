@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -363,22 +364,62 @@ bool Updater::build(const std::vector<string> &conf) {
   return ok;
 }
 
+bool Updater::await_release(const string &commit, const std::function<int()> &fetch) {
+  if (waited_ || wait_ms_ <= 0) return false;
+  waited_ = true;
+  string out;
+  if (releases_.empty()) {
+    if (git({"show", commit + ":.github/workflows/release.yml"}, out) != 0 || !release_branch(out, in_.upstream)) return false;
+    if (git({"log", "-1", "--format=%ct", commit}, out) != 0) return false;
+    long long age = (long long)std::time(nullptr) - std::atoll(out.c_str());
+    // One question to GitHub's API, which allows few. Without an answer, judge by the commit's age.
+    int running = -1;
+    if (run({"curl", "-q", "-fsS", "--proto", "=https", "--connect-timeout", "5", "--max-time", "10", "--max-filesize",
+             "262144", "--", release_run_url(commit)}, out, 15) == 0)
+      running = release_running(out);
+    // A run can take a moment to appear after a push.
+    if (running == 0 && out.find("\"completed\"") == string::npos && age < 120) running = 1;
+    if (running == 0 || (running < 0 && age > 600)) return false;
+  }
+  std::ofstream(log_, std::ios::app) << "Waiting for GitHub to publish the prebuilt update.\n";
+  auto start = std::chrono::steady_clock::now();
+  auto waited = [&] {
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+  };
+  for (int round = 1; waited() < wait_ms_; round++) {
+    long long next = std::min<long long>(waited() + poll_ms_, wait_ms_);
+    while (waited() < next) {
+      if (cancel_) return false;
+      char b[16];
+      int s = (int)(waited() / 1000);
+      std::snprintf(b, sizeof b, " %d:%02d", s / 60, s % 60);
+      stage(string("waiting for GitHub to build this update...") + b);
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min(200, poll_ms_)));
+    }
+    if (fetch() == 0) return true;
+    // A newer push cancels the build of this one.
+    if ((round % 2 == 0 || !releases_.empty()) &&
+        git({"ls-remote", "--heads", in_.remote, "refs/heads/" + in_.upstream}, out, 20) == 0 &&
+        is_sha(out.substr(0, 40)) && out.compare(0, commit.size(), commit) != 0) {
+      std::ofstream(log_, std::ios::app) << "A newer version was pushed, so this one will not be published.\n";
+      return false;
+    }
+  }
+  return false;
+}
+
 string Updater::fetch_prebuilt(const string &commit, const string &gpu, const string &file) {
 #if !defined(__linux__) || !defined(__x86_64__)
   (void)commit, (void)gpu, (void)file;
   return "there are no prebuilt updates for this system.";
 #else
   if (gpu != "off" && gpu != "vulkan") return "there is no prebuilt " + gpu + " version.";
-  string out, base = release_url(commit), key = release_key(), proto = "=https";
+  string out, base = release_url(commit), proto = "=https";
   if (!releases_.empty()) {
-    base = releases_ + "/dan-" + commit + "/", key = key_, proto = "=http,file";
-  } else {
-    if (git({"config", "--get", "remote." + in_.remote + ".url"}, out) != 0 || !release_remote(out))
-      return "this repository publishes no prebuilt updates.";
-    // The first key comes with the update itself. Building that same commit would trust it just as much.
-    if (key.empty() && git({"show", commit + ":release/public-key.pem"}, out) == 0) key = public_key_in(out);
+    base = releases_ + "/dan-" + commit + "/", proto = "=http,file";
+  } else if (git({"config", "--get", "remote." + in_.remote + ".url"}, out) != 0 || !release_remote(out)) {
+    return "this repository publishes no prebuilt updates.";
   }
-  if (key.empty()) return "prebuilt updates have no signing key yet.";
 
   const string dir = data_dir_ + "/prebuilt";
   std::error_code ec;
@@ -386,19 +427,22 @@ string Updater::fetch_prebuilt(const string &commit, const string &gpu, const st
   fs::create_directories(dir, ec);
   auto get = [&](const string &name, long long max, int secs) {
     return run({"curl", "-q", "-fsSL", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "--max-time",
-                std::to_string(secs), "--max-filesize", std::to_string(max), "-o", dir + "/" + name, "--", base + name},
+                std::to_string(secs), "--max-filesize", std::to_string(max), "-w", "%{http_code}", "-o", dir + "/" + name, "--", base + name},
                out, secs + 10, true) == 0;
   };
-  if (!get("manifest.txt", 65536, 30) || !get("manifest.sig", 4096, 30)) return "no prebuilt update is published for this version yet.";
-  std::ofstream(dir + "/key.pem") << key;
-  if (run({"openssl", "dgst", "-sha256", "-verify", dir + "/key.pem", "-signature", dir + "/manifest.sig", dir + "/manifest.txt"},
-          out, 30, true) != 0 || trim(out) != "Verified OK")
-    return "the prebuilt update's signature could not be verified.";
+  auto manifest = [&] { return get("manifest.txt", 65536, 30) ? 0 : 1; };
+  if (manifest() != 0) {
+    // Only a missing file can mean the release is still being built.
+    bool missing = out.size() >= 3 && out.compare(out.size() - 3, 3, "404") == 0;
+    if (!releases_.empty() && base.rfind("file:", 0) == 0) missing = true;
+    if (!missing || !await_release(commit, manifest)) return "no prebuilt update is published for this version yet.";
+  }
   Manifest m;
   std::ifstream mf(dir + "/manifest.txt", std::ios::binary);
   std::stringstream text;
   text << mf.rdbuf();
-  if (!parse_manifest(text.str(), m) || m.commit != commit) return "the prebuilt update is for another version.";
+  if (!parse_manifest(text.str(), m)) return "the prebuilt update's manifest could not be read.";
+  if (m.commit != commit) return "the prebuilt update is for another version.";
   if (!version_at_least(glibc_version(), m.glibc)) return "the prebuilt update needs glibc " + m.glibc + ".";
   const Prebuilt *b = pick_prebuilt(m, gpu, cpu_flags());
   if (!b) return "no prebuilt update fits this computer.";
@@ -567,6 +611,7 @@ void Updater::do_update(const string &gpu) {
   if (!copy_binary(exe_, backup)) return undo("could not save a copy of the current version.");
 
   std::ofstream(log_, std::ios::trunc);
+  waited_ = false;
   std::vector<string> conf = {"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"};
   if (!gpu.empty()) conf.push_back("-DMATRIXCHAT_GPU=" + gpu);
   else if (cached_gpu != old_gpu) conf.push_back("-DMATRIXCHAT_GPU=" + old_gpu);

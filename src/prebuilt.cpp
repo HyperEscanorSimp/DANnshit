@@ -10,10 +10,6 @@
 
 using std::string;
 
-static const char *kKey =
-#include "release_key.inc"
-    ;
-
 static const char *kRepo = "hyperescanorsimp/dannshit";
 
 static bool chars(const string &s, const char *extra, size_t max) {
@@ -25,25 +21,6 @@ static bool chars(const string &s, const char *extra, size_t max) {
 }
 
 static bool hex(const string &s, size_t n) { return s.size() == n && s.find_first_not_of("0123456789abcdef") == string::npos; }
-
-string public_key_in(const string &text) {
-  const string begin = "-----BEGIN PUBLIC KEY-----", end = "-----END PUBLIC KEY-----";
-  std::istringstream in(text);
-  string line, key;
-  bool inside = false, done = false;
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.empty()) continue;
-    if (!inside && !done && line == begin) inside = true;
-    else if (inside && line == end) inside = false, done = true;
-    else if (!inside || line.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") != string::npos)
-      return "";
-    key += line + "\n";
-  }
-  return done && key.size() < 4096 ? key : "";
-}
-
-string release_key() { return public_key_in(kKey); }
 
 bool release_remote(const string &url) {
   string u = url;
@@ -60,6 +37,40 @@ bool release_remote(const string &url) {
 }
 
 string release_url(const string &commit) { return string("https://github.com/") + kRepo + "/releases/download/dan-" + commit + "/"; }
+
+string release_run_url(const string &commit) {
+  return string("https://api.github.com/repos/") + kRepo + "/actions/workflows/release.yml/runs?per_page=1&head_sha=" + commit;
+}
+
+int release_running(const string &report) {
+  auto value = [&](const string &key) {
+    size_t at = report.find("\"" + key + "\":");
+    if (at == string::npos) return string();
+    at = report.find_first_not_of(" \"", at + key.size() + 3);
+    if (at == string::npos) return string();
+    return report.substr(at, report.find_first_of("\",\n", at) - at);
+  };
+  string count = value("total_count");
+  if (count.empty() || count.find_first_not_of("0123456789") != string::npos) return -1;
+  if (count == "0") return 0;
+  string status = value("status");
+  if (status.empty()) return -1;
+  return status == "completed" ? 0 : 1;
+}
+
+bool release_branch(const string &workflow, const string &branch) {
+  size_t at = workflow.find("branches: [");
+  if (at == string::npos || branch.empty()) return false;
+  at += 11;
+  size_t end = workflow.find(']', at);
+  if (end == string::npos) return false;
+  std::istringstream in(workflow.substr(at, end - at));
+  for (string b; std::getline(in, b, ',');) {
+    b.erase(0, b.find_first_not_of(' '));
+    if (b == branch) return true;
+  }
+  return false;
+}
 
 bool version_at_least(const string &have, const string &need) {
   int a = 0, b = 0, c = 0, d = 0;

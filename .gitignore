@@ -2,5 +2,3 @@
 /vendor/
 /models
 *.gguf
-*.key
-.dan-signing-key.pem
