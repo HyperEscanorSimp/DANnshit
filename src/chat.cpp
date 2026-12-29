@@ -361,6 +361,55 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
       return impl_->parts;
     }
   }
+  // Dropping older turns keeps the rendered header and the unchanged tail.
+  auto reuse_tail = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts,
+                        const std::vector<PromptPart> &parts) {
+    if (turns.empty() || roles.size() <= turns.size() || texts.size() != roles.size() || roles[0] != turns[0]->role)
+      return false;
+    size_t drop = roles.size() - turns.size();
+    for (size_t i = 0; i < turns.size(); i++)
+      if (roles[drop + i] != turns[i]->role || texts[drop + i] != turns[i]->text) return false;
+    auto shown_at = [&](size_t i) {
+      if (roles[i] != Role::Assistant) return texts[i];
+      size_t end = texts[i].find("</think>");
+      return end == std::string::npos ? texts[i] : trim(texts[i].substr(end + 8));
+    };
+    std::vector<size_t> at(roles.size(), parts.size());
+    size_t from = 0;
+    for (size_t i = 0; i < roles.size(); i++) {
+      std::string want = shown_at(i);
+      size_t found = parts.size();
+      for (size_t p = from; p < parts.size(); p++)
+        if (parts[p].input && parts[p].text == want) {
+          found = p;
+          break;
+        }
+      if (found == parts.size()) return false;
+      at[i] = found;
+      from = found + 1;
+    }
+    std::vector<PromptPart> out(parts.begin(), parts.begin() + (long)at[0]);
+    out.insert(out.end(), parts.begin() + (long)at[drop], parts.end());
+    remember(std::move(out));
+    save_head();
+    return true;
+  };
+  auto same_setup = [&](const std::string &saved_system, bool saved_tools, bool saved_think, int saved_flags) {
+    return saved_system == system && saved_tools == tools && saved_think == think && saved_flags == chat_tools;
+  };
+  if (impl_->have && same_setup(impl_->system, impl_->tools, impl_->think, impl_->chat_flags) &&
+      reuse_tail(impl_->roles, impl_->texts, impl_->parts))
+    return impl_->parts;
+  if (impl_->prev_have && same_setup(impl_->prev_system, impl_->prev_tools, impl_->prev_think, impl_->prev_flags) &&
+      reuse_tail(impl_->prev_roles, impl_->prev_texts, impl_->prev_parts))
+    return impl_->parts;
+  for (auto &saved : impl_->left)
+    if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && reuse_tail(saved.roles, saved.texts, saved.parts))
+      return impl_->parts;
+  for (auto &saved : impl_->recent)
+    if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && reuse_tail(saved.roles, saved.texts, saved.parts))
+      return impl_->parts;
+
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
   bool python = t->src.find("List of tools: [") != std::string::npos;
   bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
