@@ -208,6 +208,7 @@ void Llm::unload() {
   snap_ = Snap();
   other_ = Snap();
   turn_ = Snap();
+  older_.clear();
   window_ = 0;
   keep_id_.clear();
   kept_.clear();
@@ -998,7 +999,9 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     llama_memory_clear(mem, true);
     common = 0;
     const Snap *best = nullptr;
-    for (const Snap *s : {&snap_, &turn_, &other_, &base_})
+    std::vector<const Snap *> saved{&snap_, &turn_, &other_, &base_};
+    for (auto &s : older_) saved.push_back(&s);
+    for (const Snap *s : saved)
       if (!s->data.empty() && s->toks.size() < prompt.size() && (!best || s->toks.size() > best->toks.size()) &&
           std::equal(s->toks.begin(), s->toks.end(), prompt.begin()))
         best = s;
@@ -1035,7 +1038,9 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (!keep && !cached_.empty()) {
         std::vector<llama_token> finished = cached_;
         const Snap *best = nullptr;
-        for (const Snap *s : {&snap_, &turn_, &other_, &base_})
+        std::vector<const Snap *> saved{&snap_, &turn_, &other_, &base_};
+        for (auto &s : older_) saved.push_back(&s);
+        for (const Snap *s : saved)
           if (!s->data.empty() && s->toks.size() <= finished.size() && (!best || s->toks.size() > best->toks.size()) &&
               std::equal(s->toks.begin(), s->toks.end(), finished.begin()))
             best = s;
@@ -1105,7 +1110,20 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       std::swap(turn_, snap_);
     bool resumed = !continues && !turn_.toks.empty() && common >= turn_.toks.size() &&
                    std::equal(turn_.toks.begin(), turn_.toks.end(), prompt.begin());
-    if (!continues && !resumed && !snap_.toks.empty()) std::swap(snap_, other_);
+    auto starts = [](const std::vector<int32_t> &a, const std::vector<int32_t> &b) {
+      return !a.empty() && a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+    };
+    if (!continues && !resumed && !snap_.toks.empty()) {
+      // A few side prompts or other chats in between should not push out the chat being returned to.
+      if (!other_.toks.empty() && !starts(other_.toks, prompt)) older_.push_back(std::move(other_));
+      other_ = std::move(snap_);
+    }
+    size_t held = 0;
+    for (size_t i = older_.size(); i-- > 0;) {
+      held += older_[i].data.size();
+      if (starts(older_[i].toks, prompt) || older_.size() - i > 3 || held > (128u << 20))
+        older_.erase(older_.begin() + (long)i);
+    }
     if (!acting) turn_ = Snap();
     checkpoint(snap_);
   }

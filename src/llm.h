@@ -122,6 +122,7 @@ class Llm {
     std::vector<uint8_t> data;
   };
   Snap base_, snap_, other_;  // system prompt prefix, latest prompt, and the previous conversation
+  std::vector<Snap> older_;   // checkpoints of a few more conversations, oldest first
   Snap turn_;                 // start of the request whose tool calls are under way
   Snap roll_;                 // latest finished prompt tokens, restored when Esc stops a hybrid model
   void checkpoint(Snap &s);
