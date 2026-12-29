@@ -325,7 +325,7 @@ static int build_jobs(const string &data_dir) {
   (void)data_dir;
   return std::max(1, cores - 1);
 #else
-  long long room = read_specs(data_dir).ram_free / (700LL << 20);
+  long long room = read_specs(data_dir).ram_free / (450LL << 20);
   return (int)std::max(1LL, std::min<long long>(cores, room));
 #endif
 }
