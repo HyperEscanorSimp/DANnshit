@@ -127,6 +127,12 @@ static double others_now(bool may_wait) {
   return l.others;
 }
 
+int media_threads(int wanted, bool gpu) {
+  if (wanted > 0) return wanted;
+  int logical = std::max(1, (int)std::thread::hardware_concurrency()), th = std::min(8, logical);
+  return gpu ? th : prompt_threads(th, logical, others_now(true));
+}
+
 // Picks the threads for one add-on call and follows changes in other programs' load while it runs.
 class Pacer {
  public:

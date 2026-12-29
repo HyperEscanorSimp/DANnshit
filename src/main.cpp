@@ -3881,8 +3881,8 @@ struct App {
     std::string what = subject.substr(0, 600);
     run_job("drawing an image...  (Esc to stop)", [=] {
       room_for_media();
-      image_err = generate_image(engine, model, what, out, threads, &job_pid);
-      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, threads, &job_pid);
+      image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
+      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid);
     }, [=] {
       if (job_cancel) {
         std::remove(out.c_str());
@@ -4131,8 +4131,8 @@ struct App {
     gen_begin("making a video", "eta_video", 50.0f * 4 / cpus * scale);
     run_job("making a video...", [=] {
       room_for_media();
-      media_err = generate_video(engine, data, model, what, out, threads, &job_pid, gen, clip);
-      if (!media_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) media_err = generate_video(cpu_engine, data, model, what, out, threads, &job_pid, gen, clip);
+      media_err = generate_video(engine, data, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid, gen, clip);
+      if (!media_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) media_err = generate_video(cpu_engine, data, model, what, out, media_threads(threads, false), &job_pid, gen, clip);
     }, [=] {
       gen_end(!job_cancel && media_err.empty());
       if (job_cancel) {
@@ -4572,8 +4572,8 @@ struct App {
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
       room_for_media();
-      image_err = generate_image(engine, model, what, out, threads, &job_pid);
-      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, threads, &job_pid);
+      image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
+      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid);
     }, [=] {
       if (job_cancel || !image_err.empty()) {
         std::remove(out.c_str());
@@ -4964,8 +4964,8 @@ struct App {
     gen_begin(music ? "making music" : "making a sound", music ? "eta_music" : "eta_sound", (4.0f + secs) * 4 / cpus);
     run_job("making audio...", [=] {
       room_for_media();
-      media_err = generate_audio(engine, model, what, secs, out, threads, gpu, &job_pid);
-      if (!media_err.empty() && gpu && !cpu_engine.empty() && !job_cancel) media_err = generate_audio(cpu_engine, model, what, secs, out, threads, false, &job_pid);
+      media_err = generate_audio(engine, model, what, secs, out, media_threads(threads, gpu), gpu, &job_pid);
+      if (!media_err.empty() && gpu && !cpu_engine.empty() && !job_cancel) media_err = generate_audio(cpu_engine, model, what, secs, out, media_threads(threads, false), false, &job_pid);
     }, [=] {
       gen_end(!job_cancel && media_err.empty());
       if (job_cancel) {
