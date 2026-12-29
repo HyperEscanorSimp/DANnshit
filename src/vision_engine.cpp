@@ -89,6 +89,29 @@ static const int64_t kGB = 1ll << 30;
 extern "C" void matrixchat_mtmd_set_threads(mtmd_context *ctx, int n);
 #endif
 
+#ifdef MATRIXCHAT_MTMD_ABORT
+extern "C" void matrixchat_mtmd_set_abort(mtmd_context *ctx, bool (*cb)(void *), void *data);
+#endif
+
+// Lets `stop` interrupt image encoding while this is alive.
+struct EncodeStop {
+  mtmd_context *m = nullptr;
+  EncodeStop(mtmd_context *ctx, const mtmd_input_chunk *c, std::atomic<bool> &stop) {
+#ifdef MATRIXCHAT_MTMD_ABORT
+    if (mtmd_input_chunk_get_type(c) != MTMD_INPUT_CHUNK_TYPE_IMAGE) return;
+    m = ctx;
+    matrixchat_mtmd_set_abort(m, [](void *d) { return static_cast<std::atomic<bool> *>(d)->load(); }, &stop);
+#else
+    (void)ctx, (void)c, (void)stop;
+#endif
+  }
+  ~EncodeStop() {
+#ifdef MATRIXCHAT_MTMD_ABORT
+    if (m) matrixchat_mtmd_set_abort(m, nullptr, nullptr);
+#endif
+  }
+};
+
 // Cores kept busy by other programs, measured over the last second or so.
 namespace {
 struct Load {
@@ -613,7 +636,10 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
   for (size_t i = from; i < n && rc == 0; i++) {
     if (stop) break;
     pace.tick();
-    rc = mtmd_helper_eval_chunk_single(v.mctx, v.ctx, mtmd_input_chunks_get(chunks, i), pos, 0, 1024, i + 1 == n, &pos);
+    {
+      EncodeStop guard(v.mctx, mtmd_input_chunks_get(chunks, i), stop);
+      rc = mtmd_helper_eval_chunk_single(v.mctx, v.ctx, mtmd_input_chunks_get(chunks, i), pos, 0, 1024, i + 1 == n, &pos);
+    }
     if (rc == 0 && upto && i + 1 == upto && !stop) {
       v.seen = Impl::Seen();
       size_t size = llama_state_seq_get_size(v.ctx, 0);
