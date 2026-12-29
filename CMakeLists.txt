@@ -87,6 +87,9 @@ else()
 endif()
 find_package(Threads REQUIRED)
 
+# Changing the flags or definitions of llama.cpp, ggml, mtmd, jinja or the shader compiler makes every
+# installed copy of DAN rebuild all of it on its next /update, which can take an hour on a slow computer.
+# Put new flags on the app's own targets instead.
 target_compile_options(mtmd PRIVATE -Os -w -ffunction-sections -fdata-sections)
 
 # Keep the binary small. The inference kernels in ggml stay built for speed,
@@ -148,6 +151,26 @@ if(NOT MATRIXCHAT_GPU STREQUAL "off")
 endif()
 target_include_directories(matrixchat PRIVATE "${CMAKE_BINARY_DIR}")
 target_link_options(matrixchat PRIVATE -Wl,--gc-sections -s)
+# GCC can generate main.cpp's code at link time on every core. See cmake/compile.sh.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32)
+  if(NOT DEFINED DAN_PARALLEL_UI)
+    file(WRITE "${CMAKE_BINARY_DIR}/lto-test.cpp" "#include <string>\nint main(int c, char **v) { return std::string(v[c - 1]).empty(); }\n")
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -Os -flto=auto -Wl,--gc-sections -s lto-test.cpp -o lto-test
+                    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" RESULT_VARIABLE lto_rc OUTPUT_QUIET ERROR_QUIET)
+    if(lto_rc EQUAL 0)
+      execute_process(COMMAND "${CMAKE_BINARY_DIR}/lto-test" RESULT_VARIABLE lto_rc OUTPUT_QUIET ERROR_QUIET)
+    endif()
+    if(lto_rc EQUAL 0)
+      set(DAN_PARALLEL_UI ON CACHE BOOL "Generate main.cpp's code at link time")
+    else()
+      set(DAN_PARALLEL_UI OFF CACHE BOOL "Generate main.cpp's code at link time")
+    endif()
+  endif()
+  if(DAN_PARALLEL_UI)
+    set_target_properties(matrixchat PROPERTIES CXX_COMPILER_LAUNCHER "sh;${CMAKE_CURRENT_SOURCE_DIR}/cmake/compile.sh")
+    target_link_options(matrixchat PRIVATE -flto=auto)
+  endif()
+endif()
 if(WIN32)
   target_link_libraries(matrixchat PRIVATE jinja mtmd llama dan_windows psapi Threads::Threads)
 else()

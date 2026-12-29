@@ -119,6 +119,30 @@ static std::string wait_for(Updater &u, bool &installed) {
   return "timeout";
 }
 
+static void test_build_progress() {
+  BuildProgress p;
+  p.jobs = 2;
+  auto line = [&](const std::string &s, bool dry = false) { p.feed((s + "\n").data(), s.size() + 1, dry); };
+  auto cc = [](int n) { return "[ 5%] Building CXX object CMakeFiles/matrixchat.dir/src/f" + std::to_string(n) + ".cpp.o"; };
+  for (int i = 0; i < 40; i++) line(cc(i), true);
+  CHECK(p.total == 40 && p.started == 0 && p.text(3) == "0:03");
+  for (int i = 0; i < 21; i++) line(cc(i));
+  CHECK(p.text(10) == "50%, file 21 of 40, 0:10");
+  CHECK(p.text(600) == "50%, file 21 of 40, about 13 min left");
+  // Output can arrive in pieces.
+  p.feed("[ 9%] Building CXX obj", 22, false);
+  CHECK(p.started == 21);
+  line("ect a/b.cpp.o");
+  CHECK(p.started == 22);
+  line("[ 40%] Building CXX object sc/third_party/a.cpp.o");
+  CHECK(p.total == 40 + 255 && p.started == 23);
+  line("[100%] Linking CXX executable matrixchat");
+  CHECK(p.text(65) == "finishing, 1:05");
+  p.clear();
+  line("[3/12] Building CXX object a.cpp.obj");
+  CHECK(p.total == 12 && p.started == 1);
+}
+
 static void test_update(const std::string &dir) {
   namespace fs = std::filesystem;
   std::string root = dir + "/up", origin = root + "/origin", work = root + "/work", repo = root + "/repo",
@@ -1082,6 +1106,7 @@ int main() {
   test_switch_model();
   test_done_actions();
   test_edit_tool(dir);
+  test_build_progress();
   test_update(dir);
   test_peers(dir);
   test_split();

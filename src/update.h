@@ -1,5 +1,7 @@
 #pragma once
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <initializer_list>
 #include <vector>
 #include <mutex>
@@ -19,6 +21,24 @@ std::string self_exe();
 bool rename_menu_entry(const std::string &desktop);
 
 enum class UpdateState { Idle, Checking, Building, Ready };
+
+// Follows a build from the lines make or Ninja prints.
+struct BuildProgress {
+  int total = 0, started = 0, jobs = 1;
+  double total_cost = 0, started_cost = 0;
+  bool shaders = false, linking = false;
+  std::string line;
+  std::deque<double> running;
+
+  void clear();
+  // `dry` output only counts the files that will be built.
+  void feed(const char *p, size_t n, bool dry);
+  // For example "42%, file 120 of 273, about 6 min left".
+  std::string text(int secs) const;
+
+ private:
+  void read_line(bool dry);
+};
 
 // Checks for and installs updates from the branch the app was installed from.
 class Updater {
@@ -44,6 +64,8 @@ class Updater {
   void do_update(const std::string &gpu = "");
   void finish(const std::string &msg, bool installed);
   void stage(const std::string &s);
+  bool build(const std::vector<std::string> &conf);
+  void on_build(const char *p, size_t n, bool dry);
   int git(std::initializer_list<std::string> args, std::string &out, int timeout = 60);
   int run(const std::vector<std::string> &args, std::string &out, int timeout, bool log = false);
   std::string verify_repo();
@@ -57,4 +79,7 @@ class Updater {
   std::string stage_, message_;
   bool installed_ = false;
   bool add_gpu_ = false;
+  bool building_ = false;
+  BuildProgress progress_;
+  std::chrono::steady_clock::time_point build_start_;
 };

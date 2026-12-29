@@ -1,4 +1,5 @@
 #include "update.h"
+#include "specs.h"
 #include "store.h"
 
 #include <algorithm>
@@ -11,12 +12,17 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <poll.h>
 #include <sstream>
 #include <sys/prctl.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 using std::string;
@@ -61,8 +67,10 @@ static bool copy_binary(const string &from, const string &to) {
 }
 
 // Runs a program in `dir` and captures its output. A negative result means it was stopped or failed to start.
+// `on_out` sees the output as it arrives. A build runs at low priority so replies stay fast.
 static int spawn(const std::vector<string> &args, const string &dir, string &out, int timeout,
-                 std::atomic<bool> *cancel, std::ofstream *log) {
+                 std::atomic<bool> *cancel, std::ofstream *log,
+                 const std::function<void(const char *, size_t)> &on_out = nullptr) {
   int fd[2];
   if (pipe2(fd, O_CLOEXEC) != 0) return -1;
   std::vector<char *> argv;
@@ -81,6 +89,9 @@ static int spawn(const std::vector<string> &args, const string &dir, string &out
   if (pid == 0) {
     setpgid(0, 0);
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+#ifndef _WIN32
+    if (on_out) setpriority(PRIO_PROCESS, 0, 10);
+#endif
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || chdir(dir.c_str()) != 0) _exit(127);
     int null = open("/dev/null", O_RDONLY);
     dup2(null, 0);
@@ -112,6 +123,7 @@ static int spawn(const std::vector<string> &args, const string &dir, string &out
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     if (log) log->write(buf, n).flush();
+    if (on_out) on_out(buf, n);
     out.append(buf, n);
     if (out.size() > (1u << 20)) out.erase(0, out.size() - (1u << 19));
   }
@@ -219,7 +231,72 @@ int Updater::run(const std::vector<string> &args, string &out, int timeout, bool
   std::ofstream f(log_, std::ios::app);
   for (auto &a : args) f << a << ' ';
   f << '\n';
-  return spawn(args, in_.repo, out, timeout, &cancel_, &f);
+  return spawn(args, in_.repo, out, timeout, &cancel_, &f, [this](const char *p, size_t n) { on_build(p, n, false); });
+}
+
+void BuildProgress::clear() {
+  *this = BuildProgress();
+}
+
+// Rough compile time of a source file, in average files.
+static double file_cost(const string &name) {
+  static const std::unordered_map<string, double> slow = {
+      {"ggml-vulkan.cpp", 21}, {"main.cpp", 8}, {"unicode-data.cpp", 4}, {"ops.cpp", 4}, {"llama-model.cpp", 4}, {"llama-quant.cpp", 3}};
+  auto it = slow.find(name);
+  return it == slow.end() ? 1 : it->second;
+}
+
+void BuildProgress::feed(const char *p, size_t n, bool dry) {
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] == '\n') read_line(dry), line.clear();
+    else if (line.size() < 4096) line += p[i];
+  }
+}
+
+void BuildProgress::read_line(bool dry) {
+  size_t at = line.find("Building C");
+  if (at == string::npos) {
+    if (!dry && line.find("Linking CXX executable matrixchat") != string::npos) linking = true;
+    return;
+  }
+  string name = line.substr(line.find_last_of("/ ") + 1);
+  name = name.substr(0, name.find(".o"));
+  double cost = file_cost(name);
+  if (dry) {
+    total++, total_cost += cost;
+    return;
+  }
+  // The shader compiler is a nested build whose files are unknown until it is configured.
+  if (line.find(" sc/") != string::npos && !shaders) {
+    shaders = true;
+    const int files = 255;
+    if (total < started + files) total += files, total_cost += files;
+  }
+  int done = 0, all = 0;
+  if (std::sscanf(line.c_str(), "[%d/%d]", &done, &all) == 2 && all > total) total_cost += all - total, total = all;
+  started++, started_cost += cost;
+  total = std::max(total, started), total_cost = std::max(total_cost, started_cost);
+  running.push_back(cost);
+  if ((int)running.size() > jobs) running.pop_front();
+}
+
+string BuildProgress::text(int secs) const {
+  auto clock = [&] {
+    char b[32];
+    std::snprintf(b, sizeof b, "%d:%02d", secs / 60, secs % 60);
+    return string(b);
+  };
+  if (linking) return "finishing, " + clock();
+  if (!started) return clock();
+  double done = started_cost;
+  for (double c : running) done -= c / 2;
+  double part = std::min(0.99, done / total_cost);
+  string s = "file " + std::to_string(started) + " of " + std::to_string(total);
+  if (total >= 10) s = std::to_string((int)(part * 100)) + "%, " + s;
+  if (secs < 30 || part < 0.15 || total < 20) return s + ", " + clock();
+  // The link and the largest files come late, so allow a little extra.
+  double left = 1.25 * secs * (1 - part) / part;
+  return s + (left < 60 ? ", under a minute left" : ", about " + std::to_string((int)(left / 60 + 0.5)) + " min left");
 }
 
 int Updater::git(std::initializer_list<string> args, string &out, int timeout) {
@@ -233,11 +310,62 @@ int Updater::git(std::initializer_list<string> args, string &out, int timeout) {
 void Updater::stage(const string &s) {
   std::lock_guard<std::mutex> l(mu_);
   stage_ = s;
+  building_ = false;
+}
+
+void Updater::on_build(const char *p, size_t n, bool dry) {
+  std::lock_guard<std::mutex> l(mu_);
+  progress_.feed(p, n, dry);
+}
+
+// Every core at low priority, but no more compilers than fit in free memory.
+static int build_jobs(const string &data_dir) {
+  int cores = std::max(1, (int)std::thread::hardware_concurrency());
+#ifdef _WIN32
+  (void)data_dir;
+  return std::max(1, cores - 1);
+#else
+  long long room = read_specs(data_dir).ram_free / (700LL << 20);
+  return (int)std::max(1LL, std::min<long long>(cores, room));
+#endif
+}
+
+bool Updater::build(const std::vector<string> &conf) {
+  string out;
+  if (run(conf, out, 600, true) != 0) return false;
+  int jobs = build_jobs(data_dir_);
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    progress_.clear();
+    progress_.jobs = jobs;
+  }
+  std::vector<string> args = {"cmake", "--build", "build", "--target", "matrixchat"};
+#ifndef _WIN32
+  // Count the files first. CMake only merges header dependencies when a build starts, so do that before counting.
+  const string app = "CMakeFiles/matrixchat.dir/";
+  spawn({"make", "-C", "build", "-f", app + "build.make", app + "depend"}, in_.repo, out, 60, &cancel_, nullptr);
+  auto dry = args;
+  dry.insert(dry.end(), {"--", "-n", "-k"});
+  spawn(dry, in_.repo, out, 60, &cancel_, nullptr, [this](const char *p, size_t n) { on_build(p, n, true); });
+#endif
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    building_ = true;
+    build_start_ = std::chrono::steady_clock::now();
+  }
+  args.insert(args.end(), {"-j", std::to_string(jobs)});
+  // Slow computers can need over an hour when llama.cpp itself has to be rebuilt.
+  bool ok = run(args, out, 4 * 3600, true) == 0;
+  std::lock_guard<std::mutex> l(mu_);
+  building_ = false;
+  return ok;
 }
 
 string Updater::progress() {
   std::lock_guard<std::mutex> l(mu_);
-  return stage_;
+  if (!building_) return stage_;
+  auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - build_start_).count();
+  return stage_ + " " + progress_.text((int)secs);
 }
 
 void Updater::finish(const string &msg, bool installed) {
@@ -377,13 +505,8 @@ void Updater::do_update(const string &gpu) {
 
   std::ofstream(log_, std::ios::trunc);
   stage("building update...");
-  int jobs = std::max(1, (int)std::thread::hardware_concurrency() - 1);
   std::vector<string> conf = {"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"};
   if (!gpu.empty()) conf.push_back("-DMATRIXCHAT_GPU=" + gpu);
-  auto build = [&](const std::vector<string> &c) {
-    return run(c, out, 600, true) == 0 &&
-           run({"cmake", "--build", "build", "--target", "matrixchat", "-j", std::to_string(jobs)}, out, 3600, true) == 0;
-  };
   bool ok = false;
   if (gpu.empty() && add_gpu_ && old_gpu == "off") {
     std::ofstream(data_dir_ + "/gpu-build");
