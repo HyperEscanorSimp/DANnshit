@@ -1310,6 +1310,23 @@ int main() {
   std::vector<const Message *> grown{&u, &reply, &bye};
   ChatTemplate chatml_fresh("", "", "<s>", "</s>", "chatml");
   CHECK(join(chatml.render("S", grown, false, false)) == join(chatml_fresh.render("S", grown, false, false)));
+  {
+    const char *trims = "{% for m in messages %}<{{ m.role }}>{{ m.content | trim }}</>{% endfor %}<assistant>";
+    Message spaced{Role::User, "  Hi\n", 0, ""};
+    std::vector<std::string> formats(kFormats.begin() + 1, kFormats.end());
+    formats.push_back("");
+    for (auto &f : formats)
+      for (bool tools : {false, true}) {
+        ChatTemplate c(trims, "", "<s>", "</s>", f);
+        for (const Message *last : {&u, &spaced, &bye}) {
+          c.render("S", grown, tools, false);
+          if (last != &spaced) c.render("S", {&u}, tools, false);
+          std::vector<const Message *> again{&u, &reply, last};
+          ChatTemplate want(trims, "", "<s>", "</s>", f);
+          CHECK(join(c.render("S", again, tools, false)) == join(want.render("S", again, tools, false)));
+        }
+      }
+  }
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_markers();

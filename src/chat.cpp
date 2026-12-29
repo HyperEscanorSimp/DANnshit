@@ -343,7 +343,10 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
       }
       size_t last = impl_->parts.size();
       while (last > 0 && !impl_->parts[last - 1].input) last--;
-      if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back()) {
+      const std::string &next = turns.back()->text;
+      // Templates may trim the text, so only text without outer spaces is swapped in place.
+      if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back() && !next.empty() &&
+          (unsigned char)next.front() > ' ' && (unsigned char)next.back() > ' ') {
         impl_->parts[last - 1].text = turns.back()->text;
         impl_->texts.back() = turns.back()->text;
         return impl_->parts;
@@ -553,6 +556,66 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     for (auto &p : parts->val_str.parts) out.push_back({p.val, p.is_input()});
     return out;
   };
+
+  // Sending the last user message again can keep an earlier render of the same turns,
+  // even after another prompt replaced the current one. Only that message is rendered.
+  if (turns.size() > 1 && turns.back()->role == Role::User) {
+    auto resend = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts,
+                      const std::vector<PromptPart> &parts) {
+      if (roles.size() != turns.size() || roles.back() != Role::User) return false;
+      for (size_t i = 0; i + 1 < turns.size(); i++)
+        if (roles[i] != turns[i]->role || texts[i] != turns[i]->text) return false;
+      size_t at = parts.size();
+      while (at > 0 && !parts[at - 1].input) at--;
+      if (at == 0 || parts[--at].text != texts.back()) return false;
+      // Skip templates that put the system text inside the last user turn.
+      for (size_t i = at; i-- > 0;) {
+        if (!parts[i].input) continue;
+        if (parts[i].text == shown(turns[turns.size() - 2])) break;
+        if (parts[i].text != "user") return false;
+      }
+      try {
+        Message old{Role::User, texts.back(), 0, ""};
+        auto before = build(native_tools, {&old}, false);
+        auto after = build(native_tools, {turns.back()}, false);
+        // The message must render alone exactly as it did in the chat.
+        size_t b = before.size(), a = after.size();
+        while (b > 0 && !before[b - 1].input) b--;
+        while (a > 0 && !after[a - 1].input) a--;
+        if (a < 2 || a != b || at == 0 || before[--b].text != texts.back() || before.size() - b != parts.size() - at)
+          return false;
+        a--;
+        auto equal = [](const PromptPart &x, const PromptPart &y) { return x.input == y.input && x.text == y.text; };
+        for (size_t i = 0; i < b; i++)
+          if (!equal(before[i], after[i])) return false;
+        const std::string &lead = before[b - 1].text, &had = parts[at - 1].text;
+        if (before[b - 1].input != parts[at - 1].input || had.size() < lead.size() ||
+            had.compare(had.size() - lead.size(), lead.size(), lead) != 0)
+          return false;
+        for (size_t i = 1; at + i < parts.size(); i++)
+          if (!equal(before[b + i], parts[at + i])) return false;
+        std::vector<PromptPart> out(parts.begin(), parts.begin() + (long)at);
+        out.insert(out.end(), after.begin() + (long)a, after.end());
+        remember(std::move(out));
+        save_head();
+        return true;
+      } catch (const std::exception &) {
+        return false;
+      }
+    };
+    if (impl_->have && same_setup(impl_->system, impl_->tools, impl_->think, impl_->chat_flags) &&
+        resend(impl_->roles, impl_->texts, impl_->parts))
+      return impl_->parts;
+    if (impl_->prev_have && same_setup(impl_->prev_system, impl_->prev_tools, impl_->prev_think, impl_->prev_flags) &&
+        resend(impl_->prev_roles, impl_->prev_texts, impl_->prev_parts))
+      return impl_->parts;
+    for (auto &saved : impl_->left)
+      if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && resend(saved.roles, saved.texts, saved.parts))
+        return impl_->parts;
+    for (auto &saved : impl_->recent)
+      if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && resend(saved.roles, saved.texts, saved.parts))
+        return impl_->parts;
+  }
 
   // A new turn can keep the rendered start when the earlier turns have not changed.
   // The last user turn and anything after it are rendered again, because some templates
