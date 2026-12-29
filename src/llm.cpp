@@ -861,10 +861,22 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   size_t request = turns.size();
   while (request > 0 && turns[request - 1]->role != Role::User) request--;
   request = request ? request - 1 : 0;
+  // Offer one-off tools inside the latest request when the model allows it, so the chat is not read again.
+  Message offered;
+  const Message *asked = turns.empty() ? nullptr : turns[request];
+  if (tools && chat_tools && asked && asked->role == Role::User) {
+    std::string late = chat_->late_tools(chat_tools);
+    if (!late.empty()) {
+      offered = *asked;
+      offered.text += late;
+      turns[request] = &offered;
+      chat_tools = 0;
+    }
+  }
 
   // Keep the most recent turns that fit in the context window.
   // The window start stays put between turns and then jumps ahead, so the cache stays valid.
-  bool same = window_ < turns.size() && turns[window_]->text == window_text_;
+  bool same = window_ < turns.size() && (turns[window_] == &offered ? asked : turns[window_])->text == window_text_;
   size_t start = same && turns.size() - window_ <= 40 ? window_ : 0;
   if (turns.size() - start > 40) start = turns.size() - 20;
   start = std::min(start, request);
@@ -972,7 +984,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   }
   if (!turns.empty() && (same || start > 0 || window_ == 0)) {
     window_ = start;
-    window_text_ = turns[start]->text;
+    window_text_ = (turns[start] == &offered ? asked : turns[start])->text;
   }
   roll_ = Snap();
   if (warming_ && (mark < 64 || mark >= prompt.size() || (int)prompt.size() > n_ctx - 32)) return;

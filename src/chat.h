@@ -45,6 +45,9 @@ class ChatTemplate {
   const std::vector<std::string> &stops() const { return stops_; }
   std::vector<PromptPart> render(const std::string &system, const std::vector<const Message *> &turns, bool tools,
                                  bool think, int chat_tools = 0);
+  // The ChatTool definitions in `chat_tools` as text to add to the latest request, so the system prompt and
+  // earlier turns stay the same. "" when this template needs them listed with the other tools.
+  std::string late_tools(int chat_tools) const;
 
  private:
   struct Impl;

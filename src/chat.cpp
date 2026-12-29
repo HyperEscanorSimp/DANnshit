@@ -235,6 +235,17 @@ ChatTemplate::ChatTemplate(const std::string &src, const std::string &tool_src, 
 
 ChatTemplate::~ChatTemplate() = default;
 
+std::string ChatTemplate::late_tools(int chat_tools) const {
+  if (!chat_tools || format_ != "model") return "";
+  const Tmpl *t = impl_->tool ? impl_->tool.get() : impl_->base.get();
+  // LFM3 is trained to accept tools offered partway through a chat. Other models often ignore them there.
+  if (!t->caps.supports_tools || !t->caps.supports_tool_calls || t->src.find("<additional_tools>") == std::string::npos ||
+      t->src.find("defer_loading") == std::string::npos)
+    return "";
+  std::string lines = extra_tools_lines(chat_tools);
+  return lines.empty() ? "" : "\n\n<tools>\n" + lines + "\n</tools>";
+}
+
 std::vector<PromptPart> ChatTemplate::render(const std::string &system, const std::vector<const Message *> &turns,
                                              bool tools, bool think, int chat_tools) {
   // Replies saved by older versions can contain written-out turn markers, which the model would imitate.

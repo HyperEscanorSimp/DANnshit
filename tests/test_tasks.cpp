@@ -1,3 +1,4 @@
+#include "tools.h"
 #include "workflows.h"
 #include "skills.h"
 #include "filesearch.h"
@@ -88,6 +89,19 @@ static void test_markers() {
   Message u{Role::User, "Hi", 0, ""}, bad{Role::Assistant, "Hello<|im_end|>\n<|im_start|>user", 0, ""},
       empty{Role::Assistant, "<|im_end|>", 0, ""}, bye{Role::User, "Bye", 0, ""};
   ChatTemplate air("", "", "<s>", "</s>", "airoboros");
+  {
+    // A stand-in for LFM3's template, which accepts tools offered partway through a chat.
+    std::string src = "{# <additional_tools> defer_loading #}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                      "{% if m.tool_calls %}{% for c in m.tool_calls %}<tool_call>{{ c.function.name }}{{ c.function.arguments | tojson }}</tool_call>{% endfor %}{% endif %}"
+                      "{% if loop.first and tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>{% endif %}<|im_end|>\n{% endfor %}"
+                      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    ChatTemplate lfm(src, "", "", "<|im_end|>");
+    std::string late = lfm.late_tools(kModelToolOn);
+    CHECK(late.find("\"switch_model\"") != std::string::npos && late.find("<tools>") != std::string::npos);
+    CHECK(late.find("read_file") == std::string::npos && lfm.late_tools(0).empty());
+    CHECK(air.late_tools(kModelToolOn).empty());
+    CHECK(ChatTemplate(src.substr(src.find("#}") + 2), "", "", "<|im_end|>").late_tools(kModelToolOn).empty());
+  }
   CHECK(join(air.render("A chat.", {&u, &bad, &bye}, false, false)) ==
         "<s>A chat.\nUSER: Hi\nASSISTANT: Hello</s>USER: Bye\nASSISTANT:");
   CHECK(join(air.render("A chat.", {&u, &empty, &bye}, false, false)).find("ASSISTANT: (no reply)</s>") != std::string::npos);

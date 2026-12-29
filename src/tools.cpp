@@ -641,10 +641,13 @@ string file_write_summary(const Action &act, const string &path) {
   return write_summary(path, act.b, act.summary.rfind("Overwrite", 0) == 0, make);
 }
 
-static vector<string> tool_list(int chat_tools) {
+static vector<string> tool_list(int chat_tools, bool extra_only = false) {
   vector<string> v;
-  auto add = [&](const Tool &t) { v.push_back("{\"type\": \"function\", \"function\": " + schema(t) + "}"); };
-  for (auto &t : kTools) add(t);
+  auto add = [&](const Tool &t) {
+    v.push_back(extra_only ? schema(t) : "{\"type\": \"function\", \"function\": " + schema(t) + "}");
+  };
+  if (!extra_only)
+    for (auto &t : kTools) add(t);
   if (chat_tools & kTaskToolOn) add(kTaskTool);
   if (chat_tools & kModelToolOn) add(kModelTool);
   if (chat_tools & kClickToolOn) add(kClickTool);
@@ -656,6 +659,8 @@ static vector<string> tool_list(int chat_tools) {
 }
 
 string tools_json(int chat_tools) { return "[" + join(tool_list(chat_tools), ", ") + "]"; }
+
+string extra_tools_lines(int chat_tools) { return join(tool_list(chat_tools, true), "\n"); }
 
 string with_tools(const string &system, int chat_tools) {
   vector<string> wrapped = tool_list(chat_tools);

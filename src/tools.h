@@ -34,6 +34,8 @@ inline bool chat_only(const std::string &tool) {
 }
 // Tool definitions as an OpenAI-style JSON array. `chat_tools` adds ChatTool flags.
 std::string tools_json(int chat_tools = 0);
+// Only the definitions of the ChatTool flags in `chat_tools`, one per line.
+std::string extra_tools_lines(int chat_tools);
 // Wraps the system prompt with the tool definitions for templates without tool support.
 std::string with_tools(const std::string &system, int chat_tools = 0);
 // Extracts the first tool call from raw model output.
