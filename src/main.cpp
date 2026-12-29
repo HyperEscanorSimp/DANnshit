@@ -2009,6 +2009,7 @@ struct App {
   void cancel_job() {
     job_cancel = true;
     if (job_stoppable) eye.cancel = true, ear.cancel = true;
+    if (job_done && job_status.rfind("preparing speech", 0) == 0) player.stop();
     stop_rec = true;
     int p = job_pid;
     if (p > 0) kill(p, SIGTERM);
@@ -3748,15 +3749,22 @@ struct App {
       return;
     }
     spoken_text.clear();
+    std::function<void(const std::string &, int)> live;
+    if (player.arm()) {
+      playing_media = false;
+      live = [this](const std::string &pcm, int rate) { player.feed(pcm, rate); };
+    }
     run_job("preparing speech...  (Esc to stop)", [=] {
-      ear.speak(m.path, m.mmproj, t, who, wav, threads, voice_err);
+      ear.speak(m.path, m.mmproj, t, who, wav, threads, voice_err, live);
     }, [=] {
+      if (job_cancel || !voice_err.empty()) player.stop();
       if (job_cancel) return;
       if (!voice_err.empty()) return notice(voice_err);
       spoken_text = t;
       spoken_voice = who;
       spoken_model = m.path;
       playing_media = false;
+      if (player.finish()) return;
       std::string e = player.play(wav);
       if (!e.empty()) notice(e);
     }, true);
@@ -7154,7 +7162,8 @@ struct App {
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
     if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
     if (working && !gen_kind.empty()) status = gen_status();
-    else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
+    else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
+                               : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
     if (active >= 0 && coding) status = "writing a code suggestion...  (Esc to stop)";
     else if (active >= 0 && theming) status = "designing a " + theme_want + " theme...  (Esc to stop)";
     else if (active >= 0) {

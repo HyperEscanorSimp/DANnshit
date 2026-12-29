@@ -3,6 +3,7 @@
 #include "gpu.h"
 #include "llm.h"
 #include "specs.h"
+#include "voice.h"
 
 #include "chat.h"
 #include "chat-tts-norm.h"
@@ -719,7 +720,8 @@ bool VisionEngine::listen(const std::string &model, const std::string &mmproj, c
 }
 
 bool VisionEngine::speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
-                         const std::string &out, int threads, std::string &error) {
+                         const std::string &out, int threads, std::string &error,
+                         const std::function<void(const std::string &, int)> &live) {
   Parker done_with{[this] { park(); }};
   Parker drop{[this] { drop_file_pages(impl_.get()); }};
   if (!load(model, mmproj, threads, error)) return false;
@@ -800,6 +802,8 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
   inp.speaker_ref = ref;
   inp.lang = "";
   inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
+  // LFM3-Audio decodes each frame as it goes either way, so streaming gives the same audio.
+  inp.stream = live && info.type == MTMD_GEN_AUDIO_TYPE_LFM3A && info.n_channels == 1 && info.sample_rate > 0;
   if (mtmd_helper_gen_audio_set_input(g, &inp) != 0) return done("The voice model could not read that text.");
   for (;;) {
     if (cancel) return done("Stopped.");
@@ -813,11 +817,31 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
   llama_token t = llama_sampler_sample(v.smpl, v.ctx, -1);
   const float *h = llama_get_embeddings_ith(v.ctx, -1);
   bool stop = false;
+  std::string wav;  // everything streamed so far, header first
+  size_t sent = 0;
+  auto pull = [&] {
+    int32_t r = 0;
+    const char *d = nullptr;
+    size_t n = 0;
+    if (mtmd_helper_gen_audio_get_output(g, &r, &d, &n, nullptr) != 0) return false;
+    if (n) wav.append(d, n);
+    if (sent && wav.size() > sent) live(wav.substr(sent), r), sent = wav.size();
+    return true;
+  };
+  const double began = secs(), expect = inp.stream ? speech_length(text) : 0;
   for (int i = 0; i < limit && !stop; i++) {
     if (cancel) return done("Stopped.");
     pace.tick();
     const float *next = nullptr;
     if (mtmd_helper_gen_audio_step_gen(g, t, h, &next, &stop) != 0) return done("The voice model failed while speaking.");
+    if (inp.stream) {
+      if (!pull()) return done("The voice model failed while speaking.");
+      if (!sent && !stop && wav.size() > 44 &&
+          speech_ready((double)(wav.size() - 44) / 2 / info.sample_rate, secs() - began, expect)) {
+        live(wav.substr(44), info.sample_rate);
+        sent = wav.size();
+      }
+    }
     if (!next) break;
     h = next;
     if (!stop) t = llama_sampler_sample(v.smpl, v.ctx, -1);
@@ -826,7 +850,14 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
   const char *data = nullptr;
   size_t len = 0;
   int64_t samples = 0;
-  if (mtmd_helper_gen_audio_get_output(g, &rate, &data, &len, &samples) != 0 || !data || samples <= 0)
+  if (inp.stream) {
+    if (mtmd_helper_gen_audio_flush(g) != 0 || !pull() || wav.size() <= 44) return done("The voice model produced no audio.");
+    auto put = [&](size_t at, uint32_t n) {
+      for (int k = 0; k < 4; k++) wav[at + k] = (char)(n >> (8 * k));
+    };
+    put(4, (uint32_t)wav.size() - 8), put(40, (uint32_t)wav.size() - 44);
+    data = wav.data(), len = wav.size();
+  } else if (mtmd_helper_gen_audio_get_output(g, &rate, &data, &len, &samples) != 0 || !data || samples <= 0)
     return done("The voice model produced no audio.");
   std::ofstream f(out, std::ios::binary);
   f.write(data, (std::streamsize)len);

@@ -2,6 +2,7 @@
 #include "vision.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <thread>
 
@@ -19,9 +20,11 @@ class VisionEngine {
   // Transcribes speech in an audio file.
   bool listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads, std::string &text,
               std::string &error);
-  // Speaks `text` into a WAV file.
+  // Speaks `text` into a WAV file. With `live`, a model that can stream also hands over the same mono 16-bit
+  // audio while it is generated, starting once playback will not run out.
   bool speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
-             const std::string &out, int threads, std::string &error);
+             const std::string &out, int threads, std::string &error,
+             const std::function<void(const std::string &, int)> &live = nullptr);
   // Starts loading the model in the background ahead of use. With an image `file`, also reads that image
   // so a later ask_file about it only has to read the question.
   void preload(const std::string &model, const std::string &mmproj, int threads, const std::string &file = "",

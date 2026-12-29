@@ -14,6 +14,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -179,11 +188,157 @@ std::string Player::play(const std::string &file) {
 }
 
 void Player::stop() {
-  if (!t_.joinable()) return;
+  if (!t_.joinable()) {
+    std::lock_guard<std::mutex> l(mu_);
+    armed_ = false;
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    armed_ = false, quit_ = true;
+  }
+  cv_.notify_all();
   for (int i = 0; i < 50 && on_; i++) {
     int id = pid_;
     if (id > 0) kill(id, SIGTERM);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   t_.join();
+}
+
+double speech_length(const std::string &text) {
+  double n = 0;
+  for (unsigned char ch : text) n += std::isdigit(ch) ? 6 : (ch & 0xC0) == 0x80 ? 0 : ch >= 0xE0 ? 3 : 1;
+  return n / 12 + 1;  // slower than most speech, so the buffer errs on the long side
+}
+
+bool speech_ready(double have, double spent, double expect) {
+  if (have < 1.5 || spent <= 0) return false;
+  double cost = spent / have * 1.15;  // seconds of work per second of audio, with room for slowdowns
+  double left = std::max(expect - have, cost > 1 ? 1.0 : 0.0);
+  return have >= std::max(0.0, cost - 1) * left + 0.5;
+}
+
+static std::vector<std::string> stream_cmd(int rate) {
+#ifdef _WIN32
+  (void)rate;
+  return {};
+#else
+  std::string r = std::to_string(rate), p;
+  if (!(p = find_program("paplay")).empty())
+    return {p, "--raw", "--format=s16le", "--rate=" + r, "--channels=1", "--client-name=DAN"};
+  if (!(p = find_program("pw-play")).empty()) return {p, "--raw", "--format", "s16", "--rate", r, "--channels", "1", "-"};
+  if (!(p = find_program("aplay")).empty()) return {p, "-q", "-t", "raw", "-f", "S16_LE", "-r", r, "-c", "1", "-"};
+  return {};
+#endif
+}
+
+bool Player::arm() {
+  stop();
+  std::lock_guard<std::mutex> l(mu_);
+  queue_.clear();
+  fed_ = closed_ = quit_ = failed_ = false;
+  armed_ = !stream_cmd(24000).empty();
+  return armed_;
+}
+
+void Player::feed(const std::string &pcm, int rate) {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!armed_ || failed_) return;
+    queue_ += pcm;
+    if (!fed_) {
+      fed_ = on_ = true;
+      t_ = std::thread([this, cmd = stream_cmd(rate)] {
+        stream(cmd);
+        on_ = false;
+      });
+    }
+  }
+  cv_.notify_all();
+}
+
+bool Player::finish() {
+  bool ok;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    closed_ = true, armed_ = false;
+    ok = fed_ && !failed_;
+  }
+  cv_.notify_all();
+  return ok;
+}
+
+void Player::stream(std::vector<std::string> cmd) {
+#ifdef _WIN32
+  (void)cmd;
+#else
+  auto fail = [&] {
+    std::lock_guard<std::mutex> l(mu_);
+    failed_ = !quit_;
+    queue_.clear();
+  };
+  int sv[2];
+  if (cmd.empty() || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return fail();
+  std::vector<char *> argv;
+  for (auto &a : cmd) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+  pid_t pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    int null = open("/dev/null", O_WRONLY);
+    dup2(sv[1], 0);
+    dup2(null, 1);
+    dup2(null, 2);
+    execv(argv[0], argv.data());
+    _exit(127);
+  }
+  close(sv[1]);
+  if (pid < 0) {
+    close(sv[0]);
+    return fail();
+  }
+  pid_ = pid;
+  int st = 0;
+  bool gone = false;
+  auto quitting = [&] {
+    std::lock_guard<std::mutex> l(mu_);
+    return quit_;
+  };
+  for (;;) {
+    std::string chunk;
+    {
+      std::unique_lock<std::mutex> l(mu_);
+      while (queue_.empty() && !closed_ && !quit_) {
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+          gone = true;
+          break;
+        }
+        cv_.wait_for(l, std::chrono::milliseconds(200));
+      }
+      if (gone || quit_ || queue_.empty()) break;
+      chunk.swap(queue_);
+    }
+    for (size_t at = 0; at < chunk.size() && !quitting();) {
+      ssize_t n = send(sv[0], chunk.data() + at, chunk.size() - at, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) at += (size_t)n;
+      else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+        pollfd f{sv[0], POLLOUT, 0};
+        poll(&f, 1, 50);
+      } else break;
+    }
+    if (waitpid(pid, &st, WNOHANG) == pid) {
+      gone = true;
+      break;
+    }
+  }
+  close(sv[0]);
+  while (!gone && waitpid(pid, &st, WNOHANG) == 0) {
+    if (quitting()) kill(pid, SIGTERM);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  pid_ = 0;
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) fail();
+#endif
 }

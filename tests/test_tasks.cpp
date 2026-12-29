@@ -1494,6 +1494,9 @@ int main() {
   test_specs();
   test_vision(dir);
   {
+    CHECK(!speech_ready(1.0, 0.2, 10) && speech_ready(2.0, 1.0, 10));
+    CHECK(!speech_ready(4.0, 6.4, 16) && speech_ready(10.0, 16.0, 16));
+    CHECK(speech_length("Call 5551234") > speech_length("Call someone"));
     std::string d = dir + "/matrixchat.desktop";
     std::ofstream(d) << "[Desktop Entry]\nName=MatrixChat\nExec=\"matrixchat\"\n";
     CHECK(rename_menu_entry(d));
