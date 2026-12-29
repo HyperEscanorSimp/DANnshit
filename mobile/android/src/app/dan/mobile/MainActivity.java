@@ -60,6 +60,13 @@ public class MainActivity extends Activity {
     s.setGeolocationEnabled(false);
     web.setWebViewClient(new WebViewClient() {
       @Override
+      public boolean onRenderProcessGone(WebView v, android.webkit.RenderProcessGoneDetail d) {
+        recreate();
+        return true;
+      }
+
+
+      @Override
       public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
         return true;
       }
@@ -93,6 +100,12 @@ public class MainActivity extends Activity {
     } catch (Exception e) {
       throw new IllegalStateException(e);
     }
+  }
+
+  // Going back keeps a download or reply running.
+  @Override
+  public void onBackPressed() {
+    moveTaskToBack(true);
   }
 
   @Override

@@ -32,19 +32,20 @@ input::placeholder{color:#1f7a3c}
 progress{width:100%;accent-color:#33ff66}
 [hidden]{display:none!important}
 </style></head><body>
-<header><h1>DAN</h1><button id="mRemote">Desktop</button><button id="mPhone">Phone</button><button id="more" aria-label="More">...</button></header>
+<header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mRemote">Desktop</button><button id="more" aria-label="More">...</button></header>
 <div id="menu" hidden></div>
 
 <form id="login" class="panel" hidden>
-<p>Connect to DAN on your computer. Turn on Tailscale on both devices, then type /remote tailscale in the desktop app.</p>
+<p>Optional: connect to DAN on your computer. Turn on Tailscale on both devices, then type /remote tailscale in the desktop app.</p>
 <input id="addr" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="100.x.y.z:8765" aria-label="DAN address">
 <input id="key" type="password" autocomplete="off" placeholder="Access key" aria-label="Access key">
 <button class="y" id="go">Connect</button>
 <p class="err" id="lerr"></p>
+<button type="button" id="alone">Chat on this phone instead</button>
 </form>
 
 <div id="setup" class="panel" hidden>
-<p>Chat on this phone without your computer. This needs a one-time model download.</p>
+<p>Chat with DAN on this phone. No computer is needed. Download the model once, and after that chat works offline.</p>
 <button class="y" id="dl">Download model (230 MB)</button>
 <input id="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Or paste an https:// link to a .gguf" aria-label="Model link">
 <progress id="bar" max="1" value="0" hidden></progress>
@@ -69,12 +70,12 @@ function call(op,args){return new Promise((ok,no)=>{const id=++seq;calls[id]={ok
 if(window.DANNative)DANNative.post(m);else webkit.messageHandlers.dan.postMessage(m)})}
 window.danReply=r=>{const c=calls[r.id];delete calls[r.id];if(c)r.error?c.no(r.error):c.ok(r.data||{})};
 window.danEvent=e=>{
-if(e.type=='progress'){const f=e.total>0?e.done/e.total:0;$('bar').value=f;$('serr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
+if(e.type=='progress'){if(e.done<0){$('serr').textContent='Connection lost. Retrying...';return}const f=e.total>0?e.done/e.total:0;$('bar').value=f;$('serr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
 if(e.type=='piece'&&busy){raw+=e.text;hist[hist.length-1]=clean(raw);render()}
 if(e.type=='hidden'){hidden=true;clearTimeout(timer)}
 if(e.type=='shown'){hidden=false;tick()}};
 
-let S={mode:'remote',addr:'',hist:[]},tok='',hist=[],raw='',busy=false,halted=false,loaded=false,hasModel=false,dl=false;
+let S={mode:'phone',addr:'',hist:[]},tok='',hist=[],raw='',busy=false,halted=false,loaded=false,hasModel=false,dl=false;
 let remote=[],rstatus='',cid=0,timer=0,note='',last='',hidden=false,gen=0;
 const save=()=>call('save',{state:JSON.stringify(Object.assign(S,{hist}))}).catch(()=>{});
 
@@ -114,7 +115,7 @@ $('status').textContent=note||(R?rstatus:busy?(loaded?'thinking...':'loading mod
 $('sbtn').textContent=!R&&busy?'Stop':'Send'}
 
 function mode(m){S.mode=m;note='';save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
-$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=()=>mode('phone');
+$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=$('alone').onclick=()=>mode('phone');
 
 $('more').onclick=()=>{const M=$('menu');if(!M.hidden){M.hidden=true;return}M.textContent='';
 const add=(t,f,sure)=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>{if(sure){sure=false;b.textContent='Tap again to remove';return}M.hidden=true;f()};M.appendChild(b)};

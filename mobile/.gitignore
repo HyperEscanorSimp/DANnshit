@@ -1,4 +1,8 @@
 /build/
+*.apk
+*.keystore
+*.jks
+*.p12
 /ios/DAN.xcodeproj/xcuserdata/
 /ios/DAN.xcodeproj/project.xcworkspace/
 .DS_Store

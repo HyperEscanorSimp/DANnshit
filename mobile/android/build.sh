@@ -94,12 +94,14 @@ javac -nowarn -Xlint:-options --release 11 -cp "$JAR" -d "$PKG/classes" @"$PKG/s
 
 # A personal signing key, kept so later builds can update the installed app.
 KEY=${DAN_KEYSTORE:-$HOME_DIR/android.keystore}
+DAN_KEYSTORE_PASS=${DAN_KEYSTORE_PASS:-danmobile}
+export DAN_KEYSTORE_PASS
 if [ ! -f "$KEY" ]; then
   mkdir -p "$(dirname "$KEY")"
-  (umask 077 && keytool -genkeypair -keystore "$KEY" -storepass danmobile -keypass danmobile \
-    -alias dan -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DAN" >/dev/null 2>&1)
+  (umask 077 && keytool -genkeypair -keystore "$KEY" -storepass:env DAN_KEYSTORE_PASS -keypass:env DAN_KEYSTORE_PASS \
+    -alias dan -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=DAN" >/dev/null 2>&1)
 fi
-"$BT/apksigner" sign --ks "$KEY" --ks-pass pass:danmobile --out "$APK" "$PKG/aligned.apk"
+"$BT/apksigner" sign --ks "$KEY" --ks-pass env:DAN_KEYSTORE_PASS --out "$APK" "$PKG/aligned.apk"
 rm -f "$APK.idsig"
 
 echo "Built $APK"

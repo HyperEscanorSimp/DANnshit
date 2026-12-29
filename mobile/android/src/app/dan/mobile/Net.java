@@ -124,48 +124,113 @@ final class Net {
     if (c != null) new Thread(c::disconnect).start();
   }
 
-  /** Downloads a GGUF model to `dest`, following HTTPS redirects only. */
+  /** A failure that trying again will not fix. */
+  private static final class Fatal extends IOException {
+    Fatal(String m) {
+      super(m);
+    }
+  }
+
+  /** Downloads a GGUF model to `dest`, following HTTPS redirects only and resuming after network drops. */
   void download(String link, File dest, Progress progress) throws IOException {
     if (!modelLink(link)) throw new IOException("Use an https:// link to a .gguf file.");
     File part = new File(dest.getPath() + ".part");
+    part.delete();
+    try {
+      int failures = 0;
+      for (;;) {
+        long before = part.length();
+        try {
+          fetch(link, part, progress);
+          break;
+        } catch (Fatal e) {
+          throw e;
+        } catch (IOException e) {
+          if (cancelled) throw e;
+          if (part.length() > before + (1 << 20)) failures = 0;
+          if (++failures > 5) throw new IOException("Download failed. Check your internet connection and try again.");
+          progress.update(-1, -1);
+          for (int i = 0; i < failures * 10 && !cancelled; i++) {
+            try {
+              Thread.sleep(100);
+            } catch (InterruptedException x) {
+              throw e;
+            }
+          }
+          if (cancelled) throw e;
+        }
+      }
+      if (cancelled) throw new IOException("Download cancelled.");
+      if (!part.renameTo(dest)) throw new IOException("Could not save the model.");
+    } catch (IOException e) {
+      if (cancelled) throw new IOException("Download cancelled.");
+      throw e;
+    } finally {
+      downloading = null;
+      part.delete();
+    }
+  }
+
+  private void fetch(String link, File part, Progress progress) throws IOException {
+    long done = part.length();
     HttpURLConnection c = null;
     try {
       URL url = URI.create(link).toURL();
+      int s;
       for (int hops = 0; ; hops++) {
-        if (!url.getProtocol().equals("https")) throw new IOException("The download left HTTPS.");
+        if (!url.getProtocol().equals("https")) throw new Fatal("The download left HTTPS.");
         c = (HttpURLConnection) url.openConnection();
         downloading = c;
+        if (cancelled) throw new IOException("Download cancelled.");
         c.setInstanceFollowRedirects(false);
         c.setConnectTimeout(15000);
         c.setReadTimeout(30000);
         c.setRequestProperty("Accept-Encoding", "identity");
-        int s = c.getResponseCode();
+        if (done > 0) c.setRequestProperty("Range", "bytes=" + done + "-");
+        s = c.getResponseCode();
         if (s >= 300 && s < 400 && hops < 8) {
           String next = c.getHeaderField("Location");
-          if (next == null) throw new IOException("Download failed.");
+          if (next == null) throw new Fatal("Download failed.");
           @SuppressWarnings("deprecation") URL to = new URL(url, next);
           url = to;
           c.disconnect();
           continue;
         }
-        if (s != 200) throw new IOException("Download failed (HTTP " + s + ").");
+        if (s >= 500 || s == 429) throw new IOException("HTTP " + s);
+        if (s == 416 && done > 0) {
+          part.delete();
+          throw new IOException("HTTP 416");
+        }
+        if (s != 200 && !(s == 206 && done > 0)) throw new Fatal("Download failed (HTTP " + s + ").");
         break;
       }
-      long total = c.getContentLengthLong(), done = 0, shown = 0;
-      if (total > MAX_MODEL) throw new IOException("That model is too large for a phone.");
-      if (total > 0 && dest.getParentFile().getUsableSpace() < total + (64 << 20))
-        throw new IOException("Not enough free space for that model.");
+      long len = c.getContentLengthLong(), total = len;
+      if (s == 206) {
+        String range = c.getHeaderField("Content-Range");
+        if (range == null || !range.startsWith("bytes " + done + "-")) {
+          part.delete();
+          throw new IOException("Bad range.");
+        }
+        String all = range.substring(range.indexOf('/') + 1);
+        total = all.matches("[0-9]{1,15}") ? Long.parseLong(all) : len > 0 ? done + len : -1;
+      } else {
+        done = 0;
+      }
+      if (total > MAX_MODEL) throw new Fatal("That model is too large for a phone.");
+      if (total > 0 && part.getParentFile().getUsableSpace() < total - done + (64 << 20))
+        throw new Fatal("Not enough free space for that model.");
+      long shown = 0;
       byte[] head = new byte[4];
-      try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+      try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part, done > 0)) {
         byte[] buf = new byte[1 << 16];
         for (int n; (n = in.read(buf)) > 0; ) {
           if (cancelled) throw new IOException("Download cancelled.");
           for (int i = 0; done + i < 4 && i < n; i++) head[(int) done + i] = buf[i];
           if (done < 4 && done + n >= 4 && !new String(head, StandardCharsets.US_ASCII).equals("GGUF"))
-            throw new IOException("That file is not a GGUF model.");
+            throw new Fatal("That file is not a GGUF model.");
           out.write(buf, 0, n);
           done += n;
-          if (done > MAX_MODEL) throw new IOException("That model is too large for a phone.");
+          if (done > MAX_MODEL) throw new Fatal("That model is too large for a phone.");
           long now = System.currentTimeMillis();
           if (now - shown > 250) {
             shown = now;
@@ -173,16 +238,11 @@ final class Net {
           }
         }
       }
-      if (cancelled) throw new IOException("Download cancelled.");
-      if (done < 4 || (total > 0 && done != total)) throw new IOException("The download was cut off.");
-      if (!part.renameTo(dest)) throw new IOException("Could not save the model.");
-    } catch (IOException e) {
-      if (cancelled) throw new IOException("Download cancelled.");
-      throw e;
+      if (total > 0 && done != total) throw new IOException("The download was cut off.");
+      if (done < 4) throw new Fatal("That file is not a GGUF model.");
     } finally {
       downloading = null;
       if (c != null) c.disconnect();
-      part.delete();
     }
   }
 }

@@ -1,9 +1,9 @@
 # DAN for phones
 
-A small phone app for DAN. It has two modes:
+A small phone app for DAN. It works on its own and is separate from the desktop app: desktop installs and updates never download it. It has two modes:
 
-- **Desktop** chats with DAN running on your computer through its existing [remote access](../README.md#remote-access). Messages, replies and action confirmations are the same ones the remote web page shows.
-- **Phone** chats with a small model that runs on the phone itself, with no computer needed. The default model is LFM2 350M (about 230 MB) and downloads the first time you use this mode. You can paste an `https://` link to another `.gguf` model instead. Phone mode is plain chat only.
+- **Phone** is where the app opens. It chats with a small model that runs on the phone itself, with no computer needed. The default model is LFM2 350M (about 230 MB). After that one-time download, chat works offline. You can paste an `https://` link to another `.gguf` model instead. Phone mode is plain chat only.
+- **Desktop** optionally chats with DAN running on your computer through its existing [remote access](../README.md#remote-access). Messages, replies and action confirmations are the same ones the remote web page shows.
 
 ## Connecting to your desktop
 
@@ -15,7 +15,19 @@ The app remembers the address and the sign-in session, which is kept in the phon
 
 ## Android
 
-You need an Android 8 or newer phone with a 64-bit ARM processor. Build the app on your Linux computer:
+You need an Android 8 or newer phone with a 64-bit ARM processor.
+
+### Install the ready-made app
+
+1. On the phone, download [DAN.apk](https://github.com/HyperEscanorSimp/DANnshit/releases/download/android-1.1/DAN.apk).
+2. Open it and allow installs from your browser when Android asks.
+3. Open DAN, tap **Download model (230 MB)**, and start chatting when it finishes.
+
+The APK is published as its own release, tagged `android-<version>`, so the cleanup of desktop releases leaves it alone.
+
+### Build it yourself
+
+Build the app on your Linux computer:
 
 ```sh
 sudo apt install cmake git curl default-jdk zip unzip
@@ -29,7 +41,7 @@ Install it in either way:
 - Copy `DAN.apk` to the phone, open it, and allow installs from that source when Android asks.
 - Turn on USB debugging on the phone, plug it in, and run `mobile/android/build.sh --install`.
 
-The build signs the app with a personal key in `~/.local/share/dan-mobile/android.keystore`. Keep that file so later builds install over the old one.
+The build signs the app with a personal key in `~/.local/share/dan-mobile/android.keystore`. Keep that file so later builds install over the old one. Set `DAN_KEYSTORE` and `DAN_KEYSTORE_PASS` to use another key. Android installs an update only when it is signed with the same key, so uninstall a copy signed with a different key first.
 
 ## iOS
 
