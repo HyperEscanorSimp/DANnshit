@@ -932,6 +932,41 @@ static void test_persona() {
   CHECK(persona_request("set the character picture to /tmp/a.png") == "picture /tmp/a.png");
   CHECK(persona_request("Generate a character picture") == "generate");
   CHECK(persona_request("How are you today?").empty() && persona_request("Use the other door").empty());
+
+  std::string t = "Look at this!\n\n[Picture: a misty lake at dawn]";
+  CHECK(take_scene_tag(t) == "a misty lake at dawn" && t == "Look at this!");
+  t = "*[image: <lora:x:1> red barn]* Nice.";
+  CHECK(take_scene_tag(t) == "lora:x:1 red barn" && t == "Nice.");
+  t = "Hi <picture>old stone bridge</picture>";
+  CHECK(take_scene_tag(t) == "old stone bridge" && t == "Hi");
+  t = "Hi\n[Pict";
+  CHECK(take_scene_tag(t, true).empty() && t == "Hi");
+  t = "See [1] and [note: x]";
+  CHECK(take_scene_tag(t).empty() && t == "See [1] and [note: x]");
+  t = "[Picture: short visual description of what the picture shows]";
+  CHECK(take_scene_tag(t).empty() && t.empty());
+  CHECK(scene_action("*sends you a photo of the snowy harbor* Pretty, right?") == "the snowy harbor");
+  CHECK(scene_action("Did you send a photo of the harbor?").empty());
+  CHECK(asks_for_scene("Can you send me a picture of your cat?") && asks_for_scene("send a selfie"));
+  CHECK(!asks_for_scene("I took a picture yesterday") && !asks_for_scene("stop sending pictures"));
+  CHECK(asked_scene("Send me a picture of a red barn?", "Here you go!") == "a red barn");
+  CHECK(asked_scene("Send me a picture of a red barn?", "Sorry, I can't.").empty());
+  CHECK(asked_scene("Send me a picture of your cat", "Sure").empty());
+  std::string told = "We climb the last ridge and the whole valley opens below us, with a silver river winding past the old castle walls.";
+  CHECK(fits_scene("a silver river below an old castle", "Look!", told));
+  CHECK(!fits_scene("numbers on a whiteboard", "add 1 and 2", "That is 3.") && !fits_scene("coffee on a park bench", "Hi", told));
+  std::string what;
+  CHECK(scene_file(scene_record("2026-ab.png", "a red barn"), &what) == "2026-ab.png" && what == "a red barn");
+  CHECK(scene_file("[chat picture] ../x.png a barn").empty() && scene_file("Done.").empty());
+  CHECK(!unsafe_scene("children playing in a park", "Sam", "We went to the park."));
+  CHECK(!unsafe_scene("a misty lake at dawn", "Old Bram", "Tell me a story."));
+  CHECK(unsafe_scene("a naked teenager", "", ""));
+  CHECK(unsafe_scene("nude figure on a bed", "She is 15 years old.", ""));
+  CHECK(unsafe_scene("nude figure on a bed", "a fifteen-year-old", ""));
+  CHECK(unsafe_scene("a portrait in a bedroom", "Ivy", "I'm 14 and this is sexy"));
+  CHECK(unsafe_scene("nude figure on a bed", "Ivy", "", "back in middle school"));
+  CHECK(unsafe_scene("loli portrait", "", ""));
+  CHECK(!unsafe_scene("a sexy adult woman in a red dress", "Ivy, 30 years old", "Hello."));
 }
 
 static void test_custom() {

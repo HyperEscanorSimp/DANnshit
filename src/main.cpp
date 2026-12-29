@@ -395,8 +395,19 @@ struct Lines {
   }
 };
 
+// Pictures characters send in chat take a fixed number of lines.
+static constexpr int kSceneRows = 10;
+static std::string scene_dir, scene_loading;
+static bool scene_tags = false;  // hide picture tags in replies
+static bool is_scene(const Message &m) { return m.role == Role::Tool && m.text.rfind("[chat picture] ", 0) == 0; }
+
 static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
   if (m.view.empty() && !live) return;
+  if (is_scene(m)) {
+    for (int i = 0; i < kSceneRows; i++) out.rows.push_back({(uint32_t)out.cps.size(), 0, idx});
+    out.rows.push_back({(uint32_t)out.cps.size(), 0, -1});
+    return;
+  }
   const char *prefix = m.role == Role::User ? "> " : m.role == Role::Notice ? "# " : m.role == Role::Tool ? "$ " : "";
   uint32_t start = (uint32_t)out.cps.size();
   for (; *prefix; prefix++) out.add((unsigned char)*prefix, 0);
@@ -1502,10 +1513,15 @@ struct App {
       std::vector<Message> kept;
       std::vector<size_t> kept_src;
       for (size_t i = 0; i < history.size(); i++)
-        if (history[i].role != Role::Tool) kept.push_back(std::move(history[i])), kept_src.push_back(src[i]);
+        if (history[i].role != Role::Tool) {
+          if (history[i].role == Role::Assistant) take_scene_tag(history[i].text);  // so the model does not copy old tags
+          kept.push_back(std::move(history[i])), kept_src.push_back(src[i]);
+        }
       history.swap(kept);
       src.swap(kept_src);
     }
+    scene_turn = plain && !merge && !chat_remote && has_persona() && !history.empty() && history.back().role == Role::User;
+    if (scene_turn) offer_scene(history.back().text);
     note_prompt(history, src);
     eye.drop_ahead();
     llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
@@ -1531,6 +1547,7 @@ struct App {
     std::string s = (has_persona() ? persona_prompt(persona) : store.personality) + "\nKeep replies short unless the user asks for detail.\n"
                     "This is chat-only mode. You cannot create or change files, run programs, or control the computer. "
                     "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
+    if (!legacy_format() && scenes_on() && has_persona() && !installed_for("image").empty()) s += kScenePrompt;
     if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
     if (!store.memory.empty()) {
       s += "\n\nThings you remember about the user:";
@@ -1555,6 +1572,7 @@ struct App {
         if (m.role == Role::Notice) continue;
         if (i++ < from || (p && m.role == Role::Tool)) continue;
         history.push_back({m.role, m.text, 0, ""});
+        if (p && m.role == Role::Assistant) take_scene_tag(history.back().text);
       }
     // Fold fetched content as the next message will see it.
     history.push_back({Role::User, "A", 0, ""});
@@ -3887,6 +3905,7 @@ struct App {
     std::string out = dir + "/" + stamp + "-" + random_hex(2) + ".png";
     int threads = store.cfg.threads;
     std::string what = subject.substr(0, 600);
+    drop_scene();
     run_job("drawing an image...  (Esc to stop)", [=] {
       room_for_media();
       image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
@@ -4119,6 +4138,7 @@ struct App {
   void make_video(const std::string &subject) {
     std::string engine = image_engine(store.data_dir), model = video_model(), cpu_engine = engine;
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
+    if (!engine.empty() && !model.empty()) drop_scene();
     if (engine.empty() || model.empty()) return offer_video("Making videos needs the video generation add-on.");
     std::string bad = video_problem(model);
     if (!bad.empty()) return notice(bad);
@@ -4578,6 +4598,7 @@ struct App {
     int threads = store.cfg.threads, id = store.chat;
     std::error_code ec;
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
+    drop_scene();
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
       room_for_media();
       image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
@@ -4604,9 +4625,10 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description>, /persona picture <path>, /persona generate, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description>, /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
+      if (scene_chat == store.chat) drop_scene();
       drop_persona(store.data_dir, store.chat);
       persona = Persona(), avatar = Image();
       dirty = true;
@@ -4642,6 +4664,7 @@ struct App {
       return set_persona_picture(rest);
     }
     if (sub == "generate" || sub == "draw") return draw_persona_picture();
+    if (sub == "pictures" || sub == "images" || sub == "scenes") return scenes_command(lower(rest));
     std::string want = sub == "preset" ? rest : arg;
     int i = index_arg(want, ps.size());
     if (i < 0) i = find_preset(want);
@@ -4649,6 +4672,286 @@ struct App {
     p.preset = ps[i].id, p.name = ps[i].name, p.desc = ps[i].desc;
     keep_persona();
     notice("This chat's character is " + p.name + ", the " + lower(ps[i].label) + ".");
+  }
+
+  // ---------- Pictures a character sends while chatting ----------
+
+  std::thread scene_thread;
+  std::atomic<int> scene_pid{0};
+  std::atomic<bool> scene_done{false}, scene_stop{false};
+  std::string scene_err, scene_name;
+  Image scene_img;
+  int scene_chat = 0;     // the chat whose picture is being drawn
+  int scene_told = 0;     // the chat already told that pictures need the add-on
+  int scene_fails = 0;
+  int scene_held = 0;  // the drawing process held still during a reply
+  bool scene_cpu = true;
+  bool scene_turn = false, scene_asked = false, scene_open = false;
+  std::vector<std::pair<std::string, Image>> scene_cache;
+
+  bool legacy_format() const { return !format_used.empty() && format_used != "model"; }
+  bool scenes_on() const { return store.cfg.get("scenes", "on") != "off"; }
+
+  // Decides whether this reply may bring a picture.
+  void offer_scene(std::string &ask) {
+    scene_asked = asks_for_scene(ask);
+    scene_open = false;
+    if (!scenes_on()) return;
+    if (installed_for("image").empty()) {
+      if (scene_asked && scene_told != store.chat) {
+        scene_told = store.chat;
+        notice("Characters can send pictures once image generation is installed. /draw download adds it.");
+      }
+      return;
+    }
+    if (scene_chat) {
+      if (scene_asked) notice("Another picture is still being drawn. Ask again when it is done.");
+      return;
+    }
+    if (scene_asked) {
+      scene_open = true;
+      ask += "\n\n(If you send a picture, end your reply with [Picture: short visual description].)";
+      return;
+    }
+    if (scene_fails >= 2) return;
+    // No picture for four turns after the last one.
+    int turns = 0, first = 1;
+    for (size_t i = msgs.size(); i-- > 0;) {
+      if (msgs[i].role == Role::User) turns++;
+      else if (is_scene(msgs[i])) {
+        first = 5;
+        break;
+      }
+    }
+    if (turns < first) return;
+    if (legacy_format()) {
+      // These models take nearly every offer, so they get one every fourth turn.
+      if ((turns - first) % 4) return;
+      ask += kSceneOffer;
+    }
+    scene_open = true;
+  }
+
+  void scene_after(const std::string &raw) {
+    if (!scene_turn) return;
+    scene_turn = false;
+    if (!scene_open || scene_chat || !plain_mode()) return;
+    std::string text = visible_text(raw, false);
+    std::string what = take_scene_tag(text);
+    if (!what.empty() && !scene_asked && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
+    if (what.empty()) what = scene_action(text);
+    if (what.empty() && scene_asked) what = asked_scene(last_ask(chat_ctx), text);
+    if (what.empty()) return;
+    Persona &p = who();
+    std::string people = p.name + ". " + p.desc + ". " + p.look + ". " + store.user_profile, recent, older;
+    int seen = 0;
+    for (size_t i = msgs.size(); i-- > 0 && seen < 60;) {
+      if (msgs[i].role != Role::User && msgs[i].role != Role::Assistant) continue;
+      (seen++ < 4 ? recent : older) += msgs[i].text + "\n";
+    }
+    if (unsafe_scene(what, people, recent, older)) {
+      if (scene_asked) notice("DAN will not draw that picture.");
+      return;
+    }
+    std::string engine = image_engine(store.data_dir), model = image_model(), cpu_engine = engine;
+    if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
+    if (engine.empty() || model.empty()) return;
+    bool gpu = engine != cpu_engine;
+    scene_cpu = !gpu, scene_held = 0;
+    room_for_media();
+    Specs sp = read_specs(store.data_dir);
+    if (!gpu && sp.ram_total > 0 && sp.ram_free < bytes_of(model) + (512ll << 20)) {
+      if (scene_asked) notice("There is not enough free memory to draw a picture while chatting.");
+      return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(scene_dir, ec);
+    char stamp[32];
+    time_t now = time(nullptr);
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&now));
+    scene_name = std::string(stamp) + "-" + random_hex(3) + ".png";
+    scene_loading = scene_name;
+    scene_chat = store.chat;
+    scene_done = scene_stop = false;
+    scene_pid = 0;
+    scene_err.clear();
+    scene_img = Image();
+    // Half the cores at low priority keeps the chat responsive.
+    int cpu = std::max(1, model_threads(store.cfg.threads) / 2), fast = gpu ? media_threads(store.cfg.threads, true) : cpu;
+    std::string out = scene_dir + "/" + scene_name;
+    scene_thread = std::thread([=] {
+      if (!gpu) lower_priority();
+      std::string err = generate_image(engine, model, what, out, fast, &scene_pid);
+      if (!err.empty() && gpu && !cpu_engine.empty() && !scene_stop) {
+        lower_priority();
+        err = generate_image(cpu_engine, model, what, out, cpu, &scene_pid);
+      }
+      if (err.empty() && !scene_stop && !load_image(out, scene_img)) err = "The picture could not be read.";
+      scene_err = err;
+      scene_done = true;
+    });
+    // The entry is saved now so the picture keeps its place. Without its file it stays hidden.
+    Message m{Role::Tool, scene_record(scene_name, what), 0, ""};
+    prepare_message(m);
+    store.append_history(m);
+    msgs.push_back(std::move(m));
+    dirty = true;
+  }
+
+  void hide_scene() {
+    scene_loading.clear();
+    drop_layout(scene_chat);
+    for (auto &m : job ? stash : msgs)
+      if (is_scene(m) && scene_file(m.text) == scene_name) prepare_message(m);
+    dirty = true;
+    drawn_at = -1;
+  }
+
+  void kill_scene() {
+    int p = scene_pid;
+    if (p > 0) kill(p, SIGKILL);
+  }
+
+  void drop_scene() {
+    if (!scene_chat || scene_stop) return;
+    scene_stop = true;
+    kill_scene();
+    hide_scene();
+  }
+
+  // Waits for the drawing thread and settles its result.
+  void end_scene() {
+    if (!scene_chat) return;
+    while (!scene_done) {
+      if (scene_stop) kill_scene();
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    scene_thread.join();
+    std::string out = scene_dir + "/" + scene_name;
+    bool here = scene_chat == store.chat && !job;
+    if (scene_stop || !scene_err.empty()) {
+      std::remove(out.c_str());
+      if (!scene_stop) {
+        hide_scene();
+        scene_fails++;
+        if (here)
+          quiet_notice(scene_err + (scene_fails == 2 ? "\nCharacters will only send pictures you ask for until DAN restarts or you type /persona pictures on." : ""));
+      }
+    } else {
+      scene_fails = 0;
+      last_image = out;
+      keep_scene(scene_name, std::move(scene_img));
+    }
+    scene_img = Image();
+    scene_loading.clear();
+    scene_chat = 0;
+    drawn_at = -1;
+  }
+
+  void tick_scene() {
+    if (!scene_chat) return;
+    if (scene_done) end_scene();
+    else if (scene_stop) kill_scene();
+    else if (scene_cpu) {
+      // On the CPU a reply gets the whole machine, and drawing goes on afterwards.
+      int p = scene_pid;
+      bool hold = llm->state() == LlmState::Busy && !llm->on_gpu();
+      if (hold && p > 0 && scene_held != p) hold_process(p, true), scene_held = p;
+      else if (!hold && scene_held) {
+        if (scene_held == p) hold_process(p, false);
+        scene_held = 0;
+      }
+    }
+  }
+
+  bool scene_here() const { return scene_chat && scene_chat == store.chat && !job && !scene_loading.empty(); }
+
+  void stop_scene() {
+    if (!scene_chat || scene_loading.empty()) return notice("No picture is being drawn.");
+    drop_scene();
+    notice("Stopped drawing the picture.");
+  }
+
+  void scenes_command(const std::string &a) {
+    if (a == "stop" || a == "cancel") return stop_scene();
+    if (a == "on" || a == "off") {
+      store.cfg.extra["scenes"] = a;
+      store.save_config();
+      scene_fails = 0;
+      if (a == "off") {
+        drop_scene();
+        return notice("Characters will no longer send pictures.");
+      }
+      if (installed_for("image").empty()) return offer_image("Characters need the image generation add-on to send pictures.");
+      return notice("Characters will now and then send pictures that fit the chat.");
+    }
+    notice(std::string("Pictures from characters are ") + (scenes_on() ? "on" : "off") +
+           (installed_for("image").empty() ? ", but image generation is not installed." : ".") +
+           " /persona pictures on|off changes this, and /persona pictures stop or Esc stops one being drawn.");
+  }
+
+  void keep_scene(const std::string &name, Image &&img) {
+    if (scene_cache.size() >= 12) scene_cache.erase(scene_cache.begin());
+    scene_cache.emplace_back(name, std::move(img));
+  }
+
+  int scene_side() const { return std::max(1, std::min(kSceneRows * lh - u(4), cols * big.adv)); }
+
+  void draw_scene(const Message &m, int y) {
+    std::string name = scene_file(m.text);
+    int x = text_x, side = scene_side(), top = text_top();
+    auto box = [&](int bx, int by, int bw, int bh, uint32_t c) {
+      int a = std::max(by, top), b = std::min(by + bh, view_h);
+      if (b > a) cv.rect(bx, a, bw, b - a, c);
+    };
+    if (name == scene_loading) {
+      box(x, y, side, side, kEdge);
+      box(x + 1, y + 1, side - 2, side - 2, kBox);
+      int cx = x + side / 2, cy = y + side / 2 - small.height, r = std::max(8, side / 10), d = std::max(3, side / 28);
+      int head = (int)(time_s * 10) % 10;
+      for (int i = 0; i < 10; i++) {
+        float ang = i * 0.6283f;
+        int age = (head - i + 10) % 10;
+        box(cx + (int)(std::sin(ang) * r) - d / 2, cy - (int)(std::cos(ang) * r) - d / 2, d, d, fade(kGreen, 256 - age * 23));
+      }
+      auto label = [&](const std::string &t, int base, uint32_t c) {
+        cv.text(small, t, std::max(x + u(4), cx - (int)t.size() * small.adv / 2), base, c, x + side - u(4));
+      };
+      label("Drawing picture...", cy + r + small.height + u(8), kGreen);
+      label("Click to cancel", cy + r + small.height * 2 + u(10), kDim);
+      return;
+    }
+    const Image *im = nullptr;
+    for (auto &c : scene_cache)
+      if (c.first == name) im = &c.second;
+    if (!im) {
+      Image loaded;
+      if (!load_image(scene_dir + "/" + name, loaded)) loaded = Image();
+      keep_scene(name, std::move(loaded));
+      im = &scene_cache.back().second;
+    }
+    if (im->rgb.empty()) return;
+    int w = side, h = std::max(1, side * im->h / im->w);
+    if (h > side) h = side, w = std::max(1, side * im->w / im->h);
+    for (int j = std::max(0, top - y); j < h && y + j < view_h; j++) {
+      const unsigned char *row = im->rgb.data() + (size_t)(j * im->h / h) * im->w * 3;
+      uint32_t *dst = cv.px + (size_t)(y + j) * W;
+      for (int i = 0; i < w && x + i < W; i++) {
+        const unsigned char *c = row + (i * im->w / w) * 3;
+        dst[x + i] = (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+      }
+    }
+  }
+
+  bool scene_click(int x, int y) {
+    if (y < text_top() || y >= view_h || x < text_x || x >= text_x + scene_side()) return false;
+    if (dirty) relayout();
+    int li = (int)std::floor((float)(y - line_y(0)) / lh);
+    if (li < 0 || li >= (int)lines.size() || lines[li].msg < 0 || !is_scene(msgs[lines[li].msg])) return false;
+    std::string name = scene_file(msgs[lines[li].msg].text);
+    if (name == scene_loading) stop_scene();
+    else show_image(scene_dir + "/" + name);
+    return true;
   }
 
   // ---------- Custom AIs ----------
@@ -4970,6 +5273,7 @@ struct App {
     int threads = store.cfg.threads;
     int cpus = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
     gen_begin(music ? "making music" : "making a sound", music ? "eta_music" : "eta_sound", (4.0f + secs) * 4 / cpus);
+    drop_scene();
     run_job("making audio...", [=] {
       room_for_media();
       media_err = generate_audio(engine, model, what, secs, out, media_threads(threads, gpu), gpu, &job_pid);
@@ -5085,6 +5389,7 @@ struct App {
     if (!std::filesystem::is_directory(dir, ec)) return notice("The " + kind + " add-on is not installed.");
     ask_prompt("Remove the " + kind + " add-on?", "Delete the " + kind + " add-on files in " + dir + "." +
                (kind == "image" ? "\n\nImages you drew are kept." : ""), "[Y] Remove", [this, kind, dir] {
+      if (kind == "image" || kind == "video") drop_scene(), end_scene();
       if (kind == "vision") {
         eye.unload();
         clear_addons();
@@ -6055,12 +6360,17 @@ struct App {
     m.stamp = ++view_stamp;
     if (m.role == Role::Assistant) {
       m.view = visible_text(m.text, streaming);
+      if (scene_tags) take_scene_tag(m.view, streaming);
       for (size_t k; (k = m.view.find("**")) != std::string::npos;) m.view.erase(k, 2);
     }
     else if (untrusted(m)) {
       size_t a = std::strlen(kUntrusted) + 1, e = m.text.find(kHidden);
       m.view = m.text.substr(std::min(a, m.text.size()), e == std::string::npos ? e : e - a);
       if (m.view.size() > 900) m.view = m.view.substr(0, 900) + "...";
+    }
+    else if (is_scene(m)) {
+      std::string what, f = scene_file(m.text, &what);
+      m.view = !f.empty() && (f == scene_loading || file_exists(scene_dir + "/" + f)) ? "Picture: " + what : "";
     }
     else if (m.role == Role::Tool) m.view = m.text.size() > 600 ? m.text.substr(0, 600) + "..." : m.text;
     else m.view = m.text;
@@ -6860,7 +7170,12 @@ struct App {
             if (!e.text.empty()) notice(e.text);
             else if (!stopped) {
               handle_tool_call(raw);
-              if (speaking_on() && !busy() && !job && !chat_remote) to_speak = trim(visible_text(raw, false));
+              scene_after(raw);
+              if (speaking_on() && !busy() && !job && !chat_remote) {
+                to_speak = visible_text(raw, false);
+                if (scene_tags) take_scene_tag(to_speak);
+                to_speak = trim(to_speak);
+              }
             }
           }
           break;
@@ -6939,11 +7254,12 @@ struct App {
     if (!up.empty()) quiet_notice(up);
     if (installed) restart_at = time_s + 2;
     if (restart_at >= 0 && time_s >= restart_at && !task_id && !busy() && waiting.empty() && urgent.empty() &&
-        input.empty() && !dl.active() && !picking && !listing && !ed.modified()) {
+        input.empty() && !dl.active() && !scene_chat && !picking && !listing && !ed.modified()) {
       restart = true;
       running = false;
       return;
     }
+    tick_scene();
     gpu_check();
     drain_queue();
     time_t now = time(nullptr);
@@ -7131,6 +7447,13 @@ struct App {
       const Line &l = lines[li];
       if (l.msg < 0) continue;
       const Message &m = msgs[l.msg];
+      if (is_scene(m)) {
+        int first_row = l.msg < (int)laid.size() ? (int)laid[l.msg].line : li;
+        if (li > tip) break;
+        draw_scene(m, line_y(first_row));
+        li = first_row + kSceneRows - 1;
+        continue;
+      }
       if (sel) draw_selection(li, y);
       Role role = m.role;
       uint32_t col = role == Role::User ? kUser : role == Role::Notice ? kNotice : role == Role::Tool ? kTool : kGreen;
@@ -7159,6 +7482,7 @@ struct App {
       case LlmState::Ready: status = model_desc; break;
       case LlmState::Busy: status = std::string("thinking") + std::string(1 + (int)(time_s * 3) % 3, '.') + eta_text() + "  (Esc to stop)"; break;
     }
+    if (scene_here() && llm->state() != LlmState::Busy) status = "drawing a picture...  (Esc to stop)";
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
     if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
     if (working && !gen_kind.empty()) status = gen_status();
@@ -7548,6 +7872,7 @@ struct App {
     clear_sel();
     chat_ctx.clear();
     KeptLayout kept = drop_layout(store.chat);
+    scene_tags = store.plain_chat();
     bool same = reuse_layout(kept);
     if (!same) {
       msgs = store.load_history();
@@ -7598,6 +7923,12 @@ struct App {
       } else if (w.empty() || w == "on" || w == "off") {
         bool on = w.empty() ? !store.plain_chat() : w == "on";
         store.set_plain(on);
+        if (!on && scene_chat == store.chat) drop_scene();
+        if (scene_tags != on) {
+          scene_tags = on;
+          for (size_t i = chat_ready; i < msgs.size(); i++)
+            if (msgs[i].role == Role::Assistant && msgs[i].text.find_first_of("[<") != std::string::npos) prepare_message(msgs[i]);
+        }
         notice(on ? "Chat-only mode is on for this chat. PC actions and tools are off." : "Chat-only mode is off. PC actions and tools work in this chat again.");
       } else return notice("Usage: /chat only on|off|new");
       return;
@@ -7615,6 +7946,7 @@ struct App {
                     waiting.end());
       if (split && split->chat == id) split_command("cancel");
       bool here = id == store.chat;
+      if (scene_chat == id) drop_scene(), scene_chat = -1;
       store.delete_chat(id);
       drop_layout(id);
       places.erase(std::remove_if(places.begin(), places.end(), [id](const ChatPlace &place) { return place.chat == id; }),
@@ -7782,6 +8114,8 @@ struct App {
           run(avatar.rgb.empty() ? "Upload picture" : "Change picture", "/persona picture");
           if (drawer_can_draw && !p.empty()) run("Generate picture", "/persona generate");
           if (!avatar.rgb.empty()) stay("Remove picture", "/persona picture remove");
+          if (has_persona()) toggle("Character sends pictures", scenes_on() && drawer_can_draw, "/persona pictures");
+          if (scene_here()) run("Stop drawing picture", "/persona pictures stop");
         }
         nested = false;
         fill("Search chats", "/find ");
@@ -8744,7 +9078,7 @@ struct App {
   float drawn_at = -1;
   bool needs_draw(bool events) {
     if (events || drawn_at < 0 || animated() || frame_ms() < 80) return true;
-    if (busy() || task_id || dl.active() || player.playing() || picking || listing) return true;
+    if (scene_here() || busy() || task_id || dl.active() || player.playing() || picking || listing) return true;
     return (int)(time_s * 2) != (int)(drawn_at * 2);
   }
 
@@ -9252,6 +9586,7 @@ struct App {
           "/personality       show the current personality\n"
           "/personality <txt> set a new personality (or 'reset')\n"
           "/persona [preset]  give a chat-only chat its own character, name and picture\n"
+          "/persona pictures on|off  let characters send pictures in chat\n"
           "/model [n|path]    list models or switch to one\n"
           "/custom new <name> create and fine-tune your own AI from a dataset\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
@@ -9600,6 +9935,7 @@ struct App {
       waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [this](const Waiting &w) { return w.kind == Waiting::Chat && w.job.empty() && w.chat == store.chat; }),
                     waiting.end());
       if (split && split->chat == store.chat) split_command("cancel");
+      if (scene_chat == store.chat) drop_scene();
       msgs.clear();
       store.clear_history();
       llm->drop_prompt();
@@ -9764,7 +10100,7 @@ struct App {
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
-        {"/persona", {"desc", "generate", "name", "picture", "preset", "reset", "show"}},
+        {"/persona", {"desc", "generate", "name", "picture", "pictures", "preset", "reset", "show"}},
         {"/personality", {"reset"}},
         {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
@@ -10096,6 +10432,7 @@ struct App {
         else if (player.playing()) player.stop();
         else if (task_id) abort_task();
         else if (dl.active()) dl.cancel();
+        else if (scene_here()) stop_scene();
         return;
       case XK_BackSpace:
         if (cursor) {
@@ -10220,6 +10557,8 @@ struct App {
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);
+    scene_dir = store.data_dir + "/images";
+    scene_tags = store.plain_chat();
     msgs = store.load_history();
     shown_chat = store.chat;
     chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
@@ -10298,6 +10637,7 @@ struct App {
             if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);
             if (e.xbutton.button == Button1) {
               clear_sel();
+              if (!editing && scene_click(e.xbutton.x, e.xbutton.y)) break;
               if (e.xbutton.y < view_h) {
                 Pos p = pos_at(e.xbutton.x, e.xbutton.y);
                 if (p.msg >= 0 && e.xbutton.time - last_click < 400) {
@@ -10399,6 +10739,8 @@ struct App {
       working = looking = false;
     }
     hide_marker();
+    drop_scene();
+    end_scene();
     if (working && job_done) {
       cancel_job();
       worker.join();

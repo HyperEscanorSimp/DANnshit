@@ -85,7 +85,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/chats` | List your chats |
 | `/chat new` or `/new` | Start a new chat (also Ctrl+T) |
 | `/chat only on\|off\|new` | Chat-only mode for simple conversations, with PC actions and tools off. Also in the Chats drawer |
-| `/persona [preset\|name\|desc\|picture\|generate\|reset]` | Give a chat-only chat its own character. Pick a preset or write a custom one, set a name and description, and upload a picture. If image generation is installed, `generate` draws the picture from the name and description. The name and picture show at the top of the chat, and the AI stays in character. The vision add-on describes the picture once and the description is cached. Also under Personality in the Chats drawer, or in plain text such as "use the detective personality", "name your character Ivy" or "describe your character as a cheerful baker" |
+| `/persona [preset\|name\|desc\|picture\|generate\|pictures\|reset]` | Give a chat-only chat its own character. Pick a preset or write a custom one, set a name and description, and upload a picture. If image generation is installed, `generate` draws the picture from the name and description. The name and picture show at the top of the chat, and the AI stays in character. The vision add-on describes the picture once and the description is cached. Also under Personality in the Chats drawer, or in plain text such as "use the detective personality", "name your character Ivy" or "describe your character as a cheerful baker" |
 | `/chat <n>` | Open another chat |
 | `/chat delete [n]` | Delete a chat |
 | `/find <words>` | Search all chats |
@@ -284,6 +284,8 @@ Voice is an optional add-on. `/voice download` or **Add voice** in the Models dr
 ## Image generation
 
 Image generation is an optional add-on. `/draw download` or **Add image generation** in the Models drawer downloads an image model and the stable-diffusion.cpp engine after you confirm. `/draw <description>` or a request such as "generate an image of a red fox" draws a 512x512 image and shows it. Images are saved in `~/.local/share/matrixchat/images`. `/draw show` shows the last one again and `/draw open` opens it in your image viewer. The bundled engine needs Linux Mint 22, Ubuntu 24.04 or newer; on other systems DAN uses `sd-cli` from your PATH.
+
+In chat-only chats with a character, the character now and then sends a picture that fits the conversation, at most one every five messages unless you ask for one, as in "send me a picture of the harbor". The picture is drawn in the background while a loading placeholder holds its place, so you can keep chatting. This works with any model, including ones without tool calling. Other tools and PC actions stay off. Click the placeholder or press Esc to cancel, and click a finished picture to enlarge it. Pictures stay in the chat's history. `/persona pictures on|off` or **Character sends pictures** under Personality in the Chats drawer turns this on or off.
 
 ## Video generation
 
