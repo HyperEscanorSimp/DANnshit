@@ -7318,7 +7318,7 @@ struct App {
     dirty = true;
   }
 
-  // Finished layout of the chat that was open before this one.
+  // Finished layouts of the chats left most recently, oldest first.
   struct KeptLayout {
     int chat = 0;
     int cols = 0;
@@ -7327,7 +7327,36 @@ struct App {
     std::vector<Message> msgs;
     Lines lines;
     std::vector<Laid> laid;
-  } left_layout;
+    size_t memory() const {
+      return (size_t)bytes * 2 + msgs.size() * (sizeof(Message) + sizeof(Laid)) + lines.rows.size() * sizeof(Lines::Row) +
+             lines.cps.size() * 8;
+    }
+  };
+  std::vector<KeptLayout> left_layouts;
+
+  KeptLayout drop_layout(int id) {
+    for (size_t i = 0; i < left_layouts.size(); i++)
+      if (left_layouts[i].chat == id) {
+        KeptLayout kept = std::move(left_layouts[i]);
+        left_layouts.erase(left_layouts.begin() + (long)i);
+        return kept;
+      }
+    return {};
+  }
+
+  void keep_layout(KeptLayout &&kept) {
+    if (kept.chat && kept.chat != store.chat) {
+      drop_layout(kept.chat);
+      left_layouts.push_back(std::move(kept));
+    }
+    size_t total = 0;
+    for (const KeptLayout &k : left_layouts) total += k.memory();
+    // The chat just left is always kept. Older ones go once they pass four chats or 48 MB.
+    while (left_layouts.size() > 1 && (left_layouts.size() > 4 || total > (48u << 20))) {
+      total -= left_layouts[0].memory();
+      left_layouts.erase(left_layouts.begin());
+    }
+  }
   int shown_chat = 0;
 
   // Scroll place of each chat that has been left.
@@ -7410,54 +7439,66 @@ struct App {
 
   KeptLayout take_layout() {
     KeptLayout kept;
-    if (!shown_chat || job || chat_ready || laid_cols != cols || laid.size() != msgs.size()) return kept;
-    for (const Message &m : msgs)
-      if (m.role == Role::Notice) return kept;
+    if (!shown_chat || job || chat_ready || active >= 0 || laid_cols != cols) return kept;
+    bool exists = false;
+    for (const auto &chat : store.chats) exists |= chat.id == shown_chat;
+    if (!exists) return kept;
+    if (dirty) relayout();
+    if (laid.size() != msgs.size()) return kept;
+    // Notices are not saved, so trailing ones such as the startup greeting are dropped.
+    size_t n = msgs.size();
+    while (n > 0 && msgs[n - 1].role == Role::Notice) n--;
+    if (!n) return kept;
+    for (size_t i = 0; i < n; i++)
+      if (msgs[i].role == Role::Notice) return kept;
+    struct stat st {};
+    if (stat(store.chat_path(shown_chat).c_str(), &st) != 0) return kept;
     kept.chat = shown_chat;
     kept.cols = cols;
-    struct stat st {};
-    if (stat(store.chat_path(shown_chat).c_str(), &st) != 0) return KeptLayout();
     kept.bytes = (long long)st.st_size;
     kept.mtime = (long long)st.st_mtime;
+    if (n < msgs.size()) {
+      lines.truncate(laid[n].line);
+      laid.resize(n);
+      msgs.resize(n);
+    }
     kept.msgs = std::move(msgs);
     kept.lines = std::move(lines);
     kept.laid = std::move(laid);
     return kept;
   }
 
-  bool restore_layout() {
-    if (left_layout.chat != store.chat || left_layout.cols != cols || left_layout.msgs.size() != msgs.size() ||
-        left_layout.laid.size() != msgs.size())
+  bool restore_layout(KeptLayout &kept) {
+    if (kept.chat != store.chat || kept.cols != cols || kept.msgs.size() != msgs.size() ||
+        kept.laid.size() != msgs.size())
       return false;
     for (size_t i = 0; i < msgs.size(); i++)
-      if (msgs[i].role != left_layout.msgs[i].role || msgs[i].text != left_layout.msgs[i].text) return false;
+      if (msgs[i].role != kept.msgs[i].role || msgs[i].text != kept.msgs[i].text) return false;
     for (size_t i = 0; i < msgs.size(); i++) {
       prepare_message(msgs[i]);
-      if (msgs[i].view != left_layout.msgs[i].view) return false;
+      if (msgs[i].view != kept.msgs[i].view) return false;
     }
-    lines = std::move(left_layout.lines);
-    laid = std::move(left_layout.laid);
+    lines = std::move(kept.lines);
+    laid = std::move(kept.laid);
     for (size_t i = 0; i < msgs.size(); i++) {
       msgs[i].stamp = laid[i].stamp;
       msgs[i].shown = msgs[i].view.size();
     }
     laid_cols = cols;
     chat_ready = 0;
-    left_layout = {};
     return true;
   }
 
-  bool reuse_layout() {
+  bool reuse_layout(KeptLayout &kept) {
     struct stat st {};
-    if (left_layout.chat != store.chat || left_layout.cols != cols || left_layout.msgs.empty()) return false;
+    if (kept.chat != store.chat || kept.cols != cols || kept.msgs.empty()) return false;
     if (stat(store.chat_path(store.chat).c_str(), &st) != 0) return false;
-    if (left_layout.bytes != (long long)st.st_size || left_layout.mtime != (long long)st.st_mtime) return false;
-    msgs = std::move(left_layout.msgs);
-    lines = std::move(left_layout.lines);
-    laid = std::move(left_layout.laid);
+    if (kept.bytes != (long long)st.st_size || kept.mtime != (long long)st.st_mtime) return false;
+    msgs = std::move(kept.msgs);
+    lines = std::move(kept.lines);
+    laid = std::move(kept.laid);
     laid_cols = cols;
     chat_ready = 0;
-    left_layout = {};
     return true;
   }
 
@@ -7467,10 +7508,11 @@ struct App {
     KeptLayout leaving = take_layout();
     clear_sel();
     chat_ctx.clear();
-    bool same = reuse_layout();
+    KeptLayout kept = drop_layout(store.chat);
+    bool same = reuse_layout(kept);
     if (!same) {
       msgs = store.load_history();
-      same = restore_layout();
+      same = restore_layout(kept);
       if (same) relayout();
       else {
         chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
@@ -7480,7 +7522,7 @@ struct App {
       }
     }
     shown_chat = store.chat;
-    left_layout = std::move(leaving);
+    keep_layout(std::move(leaving));
     show_place(back, same);
   }
 
@@ -7535,7 +7577,7 @@ struct App {
       if (split && split->chat == id) split_command("cancel");
       bool here = id == store.chat;
       store.delete_chat(id);
-      if (left_layout.chat == id) left_layout = {};
+      drop_layout(id);
       places.erase(std::remove_if(places.begin(), places.end(), [id](const ChatPlace &place) { return place.chat == id; }),
                    places.end());
       llm->drop_prompt();
