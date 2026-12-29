@@ -699,7 +699,7 @@ void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> hi
   if (hybrid_ && base_.toks.size() == n && std::equal(base_.toks.begin(), base_.toks.end(), pa.begin())) return;
   size_t common = 0;
   while (common < cached_.size() && common < n && cached_[common] == pa[common]) common++;
-  if (common && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) common = 0;
+  if (common && !rewind(common)) common = 0;
   if (!common) llama_memory_clear(mem, true);
   cached_.resize(common);
   if (!decode(pa.data() + common, (int)(n - common), (int)common)) {
@@ -709,6 +709,15 @@ void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> hi
   }
   if (hybrid_) checkpoint(base_);
   warmed_ = true;
+}
+
+// Keeps the first n tokens of the chat, or returns false when they have to be read again.
+bool Llm::rewind(size_t n) {
+  llama_memory_t mem = llama_get_memory(ctx_);
+  // Sliding-window layers reuse old slots, and seq_rm reports success even when tokens they still need are gone.
+  llama_pos window = llama_model_n_swa(model_), first = llama_memory_seq_pos_min(mem, 0);
+  if (!hybrid_ && window > 0 && first > std::max(0, (llama_pos)n - window)) return false;
+  return llama_memory_seq_rm(mem, 0, (llama_pos)n, -1);
 }
 
 void Llm::checkpoint(Snap &s) {
@@ -877,7 +886,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   if (common == prompt.size()) common--;
   llama_memory_t mem = llama_get_memory(ctx_);
   bool reset = cached_.empty();
-  if (common < cached_.size() && !llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) reset = true;
+  if (common < cached_.size() && !rewind(common)) reset = true;
   if (reset) {
     llama_memory_clear(mem, true);
     common = 0;
