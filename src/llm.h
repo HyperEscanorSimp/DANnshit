@@ -102,6 +102,10 @@ class Llm {
   int prompt_left_ = 0;
   void update_eta(int done, int limit);
   ThreadTuner tuner_;
+  int cores_ = 0;          // threads for prompts on the CPU, or 0 when fixed
+  CpuUse use_;             // when other programs' CPU use was last measured from
+  double others_ = 0, others_at_ = 0;
+  void note_use(const CpuUse &from, const CpuUse &to);
   std::thread thread_;
 
   struct llama_model *model_ = nullptr;

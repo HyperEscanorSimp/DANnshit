@@ -37,6 +37,8 @@
 #include <psapi.h>
 #endif
 
+static CpuUse cpu_use();
+
 Llm::Llm(const Config &cfg) : cfg_(cfg) {
   llama_log_set(
       [](ggml_log_level level, const char *text, void *d) {
@@ -141,7 +143,15 @@ void Llm::emit(LlmEvent::Kind k, std::string t) {
 void Llm::run() {
   for (;;) {
     std::unique_lock<std::mutex> l(mu_);
-    cv_.wait(l, [this] { return quit_ || has_gen_ || has_warm_ || pending_unload_ || !pending_load_.empty(); });
+    auto todo = [this] { return quit_ || has_gen_ || has_warm_ || pending_unload_ || !pending_load_.empty(); };
+    // While idle, keep a recent measure of how busy other programs are, so the next prompt need not wait for one.
+    while (cores_ > 1 && !todo()) {
+      if (cv_.wait_for(l, std::chrono::seconds(3), todo)) break;
+      l.unlock();
+      note_use(use_, cpu_use());
+      l.lock();
+    }
+    cv_.wait(l, todo);
     if (pending_unload_) {
       unload();
       pending_unload_ = false;
@@ -155,7 +165,9 @@ void Llm::run() {
       p.swap(pending_load_);
       std::string f = pending_format_;
       l.unlock();
+      CpuUse from = cpu_use();
       do_load(p, f);
+      if (cores_ > 1) note_use(from, cpu_use());
     } else if (has_warm_) {
       has_warm_ = false;
       std::string sys = std::move(pending_system_);
@@ -166,6 +178,7 @@ void Llm::run() {
       if (warmed_ && fresh_) write_kept();
       warmed_ = fresh_ = false;
       if (model_ && repacked_) release_mapped_pages(loaded_path_);
+      if (cores_ > 1) use_ = cpu_use();
     } else {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
@@ -177,6 +190,7 @@ void Llm::run() {
       fresh_ = false;
       do_generate(sys, h, tools, budget, chat_tools);
       if (model_ && repacked_) release_mapped_pages(loaded_path_);
+      if (cores_ > 1) use_ = cpu_use();
     }
   }
 }
@@ -210,6 +224,9 @@ void Llm::unload() {
   head_n_ = 0;
   head_key_.clear();
   prompt_rate_ = gen_rate_ = typical_ = 0;
+  cores_ = 0;
+  others_ = others_at_ = 0;
+  use_ = CpuUse();
 }
 
 static double now_s() {
@@ -316,6 +333,40 @@ int model_threads(int wanted) {
 #endif
   if (cores <= 0) cores = logical;
   return std::max(1, std::min({8, cores, logical}));
+}
+
+static CpuUse cpu_use() {
+  CpuUse u;
+#ifdef _WIN32
+  FILETIME idle, kern, user, c, e, pk, pu;
+  if (!GetSystemTimes(&idle, &kern, &user) || !GetProcessTimes(GetCurrentProcess(), &c, &e, &pk, &pu)) return u;
+  auto s = [](const FILETIME &f) { return (double)(((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7; };
+  u.all = s(kern) + s(user) - s(idle);  // kernel time includes idle time
+  u.own = s(pk) + s(pu);
+#elif defined(__linux__)
+  FILE *f = std::fopen("/proc/stat", "r");
+  if (!f) return u;
+  unsigned long long v[7] = {0};
+  int got = std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]);
+  std::fclose(f);
+  timespec own;
+  long hz = sysconf(_SC_CLK_TCK);
+  if (got < 7 || hz <= 0 || clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &own) != 0) return u;
+  u.all = (double)(v[0] + v[1] + v[2] + v[5] + v[6]) / hz;
+  u.own = own.tv_sec + own.tv_nsec / 1e9;
+#else
+  return u;
+#endif
+  u.at = now_s();
+  return u;
+}
+
+void Llm::note_use(const CpuUse &from, const CpuUse &to) {
+  double o = to.others_since(from);
+  if (o < 0) return;
+  others_ = o;
+  others_at_ = to.at;
+  use_ = to;
 }
 
 // On x86 the copy only speeds up Q4_0. Other types answer at the same speed and prepare prompts as fast or
@@ -452,6 +503,7 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   chat_.reset(new ChatTemplate(src, tool_src, tok_text(llama_vocab_bos(vocab)), tok_text(llama_vocab_eos(vocab)), fmt));
 
   on_gpu_ = mp.n_gpu_layers > 0;
+  cores_ = on_gpu_ ? 0 : th;
   struct stat st {};
   if (!keep_file_.empty() && stat(path.c_str(), &st) == 0) {
     char desc[256] = {0};
@@ -477,6 +529,28 @@ std::string Llm::take_gpu_note() {
 
 bool Llm::decode(const int32_t *toks, int n, int pos) {
   int nb = (int)llama_n_batch(ctx_);
+  // Prompts pick their own thread count. The batches stay the same, so the results do too.
+  bool adapt = cores_ > 1 && n >= 64;
+  struct Restore {
+    Llm *l;
+    bool fewer = false;
+    ~Restore() {
+      if (!l) return;
+      l->tuner_.start(fewer);
+      llama_set_n_threads(l->ctx_, l->tuner_.threads(), l->tuner_.threads());
+    }
+  } restore{adapt ? this : nullptr};
+  CpuUse mark;
+  if (adapt) {
+    mark = cpu_use();
+    note_use(use_, mark);
+    if (others_at_ == 0 && n >= 256 && mark.at > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      CpuUse later = cpu_use();
+      note_use(mark, later);
+      mark = later;
+    }
+  }
   for (int off = 0; off < n; off += nb) {
     int cnt = std::min(nb, n - off);
     llama_batch_ext_clear(batch_);
@@ -489,6 +563,11 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
     // A hybrid model cannot drop a half-finished token, and copying its state after every token slows long
     // replies. Esc waits for the token instead.
     finish_step_ = hybrid_ && cnt == 1;
+    if (adapt) {
+      int th = prompt_threads(cores_, (int)std::thread::hardware_concurrency(), others_);
+      restore.fewer = th < cores_;
+      llama_set_n_threads(ctx_, th, th);
+    }
     double t0 = now_s();
     try {
       if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) return false;
@@ -496,6 +575,10 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
       return false;
     }
     cached_.insert(cached_.end(), toks + off, toks + off + cnt);
+    if (adapt) {
+      CpuUse now = cpu_use();
+      if (now.others_since(mark) >= 0) note_use(mark, now), mark = now;
+    }
     if (hybrid_ && cnt > 1) checkpoint(roll_);
     double dt = now_s() - t0;
     if (cnt == 1 && dt > 0) single_ = single_ > 0 ? single_ * 0.8 + dt * 0.2 : dt;

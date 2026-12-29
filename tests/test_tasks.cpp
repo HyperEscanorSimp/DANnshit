@@ -112,8 +112,16 @@ static void test_threads() {
   CHECK(t.threads() == 3);
   run(t, 600, 1, 1.33);
   CHECK(t.threads() == 4);
+  t.start(true);
+  CHECK(t.threads() == 3);
+  run(t, 600, 1, 1.33);
+  CHECK(t.threads() == 4);
   ThreadTuner one(1);
   CHECK(run(one, 20, 1, 1) == 20 && one.threads() == 1);
+  CHECK(prompt_threads(4, 4, 0.2) == 4 && prompt_threads(4, 4, 0.8) == 3 && prompt_threads(4, 4, 3.9) == 2);
+  CHECK(prompt_threads(8, 16, 4) == 8 && prompt_threads(1, 1, 1) == 1);
+  CpuUse a{10, 100, 5}, b{12, 108, 11};
+  CHECK(b.others_since(a) == 1 && a.others_since(a) < 0 && b.others_since(CpuUse()) < 0);
 }
 
 static void sh(const std::string &c) {

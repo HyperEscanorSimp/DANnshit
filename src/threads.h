@@ -8,6 +8,15 @@ class ThreadTuner {
  public:
   explicit ThreadTuner(int cores = 1) : cores_(std::max(1, cores)) {}
   int threads() const { return cores_ - (fewer_ ? 1 : 0); }
+  // Starts a reply with the choice that reading its prompt settled on.
+  void start(bool fewer) {
+    if (cores_ < 2 || (fewer == fewer_ && !trying_)) return;
+    fewer_ = fewer;
+    trying_ = false;
+    n_ = slow_ = 0;
+    wait_ = 32;
+    avg_[0] = avg_[1] = 0;
+  }
   // Reports how long the last token took. Returns true when threads() changed.
   bool token(double seconds) {
     if (cores_ < 2 || seconds <= 0) return false;
@@ -44,3 +53,23 @@ class ThreadTuner {
   bool fewer_ = false, trying_ = false;
   double avg_[2] = {0, 0};  // seconds per token with all cores, and with one fewer
 };
+
+// CPU time used so far, in seconds, by the whole computer and by this process.
+struct CpuUse {
+  double at = 0, all = 0, own = 0;  // at == 0 when unknown
+  // Cores kept busy by other programs since `from`, or -1 when the gap is too short to tell.
+  double others_since(const CpuUse &from) const {
+    double gap = at - from.at;
+    if (from.at <= 0 || at <= 0 || gap < 0.2) return -1;
+    return std::max(0.0, ((all - from.all) - (own - from.own)) / gap);
+  }
+};
+
+// Threads for reading a prompt. Leaves room for other busy programs, since llama.cpp's threads stall
+// whenever one of them has to wait for a core. Never drops below half of `threads`.
+inline int prompt_threads(int threads, int logical, double others) {
+  if (threads < 2 || others < 0.6) return threads;
+  int spare = std::max(0, logical - threads);
+  int give = std::max(1, (int)(others + 0.4)) - spare;
+  return std::max(std::max(1, (threads + 1) / 2), threads - std::max(0, give));
+}
