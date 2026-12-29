@@ -133,6 +133,24 @@ final class Net {
 
   /** Downloads a GGUF model to `dest`, following HTTPS redirects only and resuming after network drops. */
   void download(String link, File dest, Progress progress) throws IOException {
+    download(link, dest, "", progress);
+  }
+
+  static String sha256(File f) throws IOException {
+    try (InputStream in = new java.io.FileInputStream(f)) {
+      java.security.MessageDigest d = java.security.MessageDigest.getInstance("SHA-256");
+      byte[] buf = new byte[1 << 16];
+      for (int n; (n = in.read(buf)) > 0; ) d.update(buf, 0, n);
+      StringBuilder b = new StringBuilder();
+      for (byte x : d.digest()) b.append(String.format(Locale.ROOT, "%02x", x));
+      return b.toString();
+    } catch (java.security.NoSuchAlgorithmException e) {
+      throw new IOException(e);
+    }
+  }
+
+  /** With a non-empty `sha256`, a file that does not match is discarded. */
+  void download(String link, File dest, String sha256, Progress progress) throws IOException {
     if (!modelLink(link)) throw new IOException("Use an https:// link to a .gguf file.");
     File part = new File(dest.getPath() + ".part");
     part.delete();
@@ -160,6 +178,8 @@ final class Net {
           if (cancelled) throw e;
         }
       }
+      if (!sha256.isEmpty() && !sha256.equals(sha256(part)))
+        throw new IOException("The download did not match the expected model, so it was removed.");
       if (cancelled) throw new IOException("Download cancelled.");
       if (!part.renameTo(dest)) throw new IOException("Could not save the model.");
     } catch (IOException e) {

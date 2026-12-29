@@ -41,14 +41,64 @@ public class MainActivity extends Activity {
   // One queue for the whole process, since the engine holds a single model.
   private static final ExecutorService engine = Executors.newSingleThreadExecutor();
   private final ExecutorService downloads = Executors.newSingleThreadExecutor();
-  private boolean engineUsed;
+  private boolean engineUsed, imageUsed;
+  private final Net imageNet = new Net();
+  private final ExecutorService imageDownloads = Executors.newSingleThreadExecutor();
+  private volatile boolean drawing;
+
+  private static boolean imageSupported() {
+    return Build.VERSION.SDK_INT >= 28 && ImageEngine.supported();
+  }
+
+  private boolean adult() {
+    return prefs.getBoolean("adult", false);
+  }
+
+  private File file(Images.Model m) {
+    return new File(getNoBackupFilesDir(), m.file);
+  }
+
+  private File picture(boolean adult) {
+    return new File(getNoBackupFilesDir(), adult ? "last-adult.jpg" : "last.jpg");
+  }
+
+  private JSONObject imageState() throws Exception {
+    boolean a = adult();
+    Images.Model m = Images.pick(a);
+    JSONObject o = new JSONObject().put("adult", a).put("name", m.name).put("bytes", m.bytes)
+        .put("ready", file(m).isFile()).put("supported", imageSupported())
+        .put("stored", file(Images.STANDARD).isFile() || file(Images.ADULT).isFile());
+    if (a) o.put("words", Images.allowedWords());
+    File pic = picture(a);
+    if (pic.isFile()) o.put("image", dataUrl(java.nio.file.Files.readAllBytes(pic.toPath())));
+    return o;
+  }
+
+  private static String dataUrl(byte[] jpeg) {
+    return "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP);
+  }
+
+  private void saveToGallery(File pic) throws Exception {
+    if (Build.VERSION.SDK_INT < 29) throw new Exception("Saving needs Android 10 or newer.");
+    android.content.ContentValues v = new android.content.ContentValues();
+    v.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "DAN-" + System.currentTimeMillis() + ".jpg");
+    v.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+    v.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/DAN");
+    android.net.Uri uri = getContentResolver()
+        .insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+    if (uri == null) throw new Exception("Could not save the image.");
+    try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+      java.nio.file.Files.copy(pic.toPath(), out);
+    }
+  }
 
   @Override
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
     prefs = getSharedPreferences("dan", MODE_PRIVATE);
     model = new File(getNoBackupFilesDir(), "model.gguf");
-    new File(model.getPath() + ".part").delete();
+    for (File f : new File[] {model, file(Images.STANDARD), file(Images.ADULT)})
+      new File(f.getPath() + ".part").delete();
 
     web = new WebView(this);
     web.setBackgroundColor(Color.BLACK);
@@ -123,6 +173,9 @@ public class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     net.cancelDownload();
+    imageNet.cancelDownload();
+    if (imageUsed) ImageEngine.stop();
+    imageDownloads.shutdown();
     if (engineUsed) {
       Engine.stop();
       engine.execute(Engine::unload);
@@ -173,7 +226,11 @@ public class MainActivity extends Activity {
     });
   }
 
-  private void keepAwake(boolean on) {
+  private int awake;
+
+  private synchronized void keepAwake(boolean hold) {
+    awake = Math.max(0, awake + (hold ? 1 : -1));
+    boolean on = awake > 0;
     runOnUiThread(() -> {
       if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -198,7 +255,7 @@ public class MainActivity extends Activity {
         switch (m.getString("op")) {
           case "init":
             reply(id, new JSONObject().put("state", prefs.getString("state", ""))
-                .put("token", readToken()).put("model", model.isFile()), null);
+                .put("token", readToken()).put("model", model.isFile()).put("images", imageState()), null);
             break;
           case "save":
             prefs.edit().putString("state", m.getString("state")).apply();
@@ -271,6 +328,101 @@ public class MainActivity extends Activity {
               if (engineUsed) Engine.unload();
               model.delete();
               return null;
+            });
+            break;
+          case "imageAdult":
+            if (drawing) throw new Exception("Stop the image first.");
+            prefs.edit().putBoolean("adult", m.getBoolean("on")).apply();
+            reply(id, imageState(), null);
+            break;
+          case "imageDownload": {
+            Images.Model im = Images.pick(adult());
+            imageNet.beginDownload();
+            keepAwake(true);
+            run(imageDownloads, id, () -> {
+              try {
+                imageNet.download(im.url, file(im), im.sha256, (done, total) -> {
+                  try {
+                    event("imageDownload", new JSONObject().put("done", done).put("total", total));
+                  } catch (Exception ignored) {
+                  }
+                });
+                return imageState();
+              } finally {
+                keepAwake(false);
+              }
+            });
+            break;
+          }
+          case "imageCancel":
+            imageNet.cancelDownload();
+            reply(id, null, null);
+            break;
+          case "draw": {
+            boolean a = adult();
+            Images.Model im = Images.pick(a);
+            String prompt = m.getString("prompt");
+            String why = Images.refuse(prompt, a);
+            if (!why.isEmpty()) {
+              reply(id, null, why);
+              break;
+            }
+            if (!imageSupported() || !file(im).isFile()) {
+              reply(id, null, "Download the image model first.");
+              break;
+            }
+            ImageEngine.init();
+            imageUsed = true;
+            ImageEngine.resetStop();
+            drawing = true;
+            keepAwake(true);
+            run(engine, id, () -> {
+              try {
+                int[] px = new int[Images.SIZE * Images.SIZE];
+                long seed = new java.util.Random().nextInt(Integer.MAX_VALUE);
+                check(ImageEngine.draw(utf8(file(im).getPath()), utf8(Images.prepare(prompt, a)), utf8(im.negative),
+                    Images.SIZE, im.steps, im.cfg, utf8(im.sampler), seed, px, new ImageEngine.Sink() {
+                      @Override
+                      public void progress(String stage, int done, int total) {
+                        try {
+                          event("drawing", new JSONObject().put("stage", stage).put("done", done).put("total", total));
+                        } catch (Exception ignored) {
+                        }
+                      }
+                    }));
+                android.graphics.Bitmap b =
+                    android.graphics.Bitmap.createBitmap(px, Images.SIZE, Images.SIZE, android.graphics.Bitmap.Config.ARGB_8888);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out);
+                b.recycle();
+                java.nio.file.Files.write(picture(a).toPath(), out.toByteArray());
+                return new JSONObject().put("image", dataUrl(out.toByteArray()));
+              } finally {
+                drawing = false;
+                keepAwake(false);
+              }
+            });
+            break;
+          }
+          case "drawStop":
+            if (imageUsed) ImageEngine.stop();
+            reply(id, null, null);
+            break;
+          case "imageSave": {
+            File pic = picture(adult());
+            run(io, id, () -> {
+              saveToGallery(pic);
+              return null;
+            });
+            break;
+          }
+          case "imageRemove":
+            run(engine, id, () -> {
+              for (Images.Model im : new Images.Model[] {Images.STANDARD, Images.ADULT}) file(im).delete();
+              picture(false).delete();
+              picture(true).delete();
+              prefs.edit().putBoolean("adult", false).apply();
+              return imageState();
             });
             break;
           default:

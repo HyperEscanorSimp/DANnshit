@@ -1,14 +1,15 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>DAN</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%}
 body{margin:0;background:#000;color:#33ff66;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid #0f3d1c}
-h1{font-size:16px;margin:0 auto 0 4px;font-weight:normal;color:#b6ff7a}
+header{display:flex;align-items:center;gap:5px;padding:8px 8px;border-bottom:1px solid #0f3d1c}
+header button{padding:8px 8px;font-size:13px}
+h1{font-size:16px;margin:0 auto 0 2px;font-weight:normal;color:#b6ff7a}
 button{background:#000;color:#33ff66;border:1px solid #33ff66;border-radius:10px;padding:8px 12px;font:inherit;font-size:14px;cursor:pointer}
 button.on,button.y{background:#33ff66;color:#000}
 button:disabled{opacity:.4}
@@ -30,9 +31,18 @@ input::placeholder{color:#1f7a3c}
 .panel p{margin:0;color:#b8ffc9;font-size:14px}
 .err{color:#d8e86a!important}
 progress{width:100%;accent-color:#33ff66}
+#pics{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px;width:min(540px,100%);align-self:center}
+#pics p{margin:0;color:#b8ffc9;font-size:14px}
+#pic{width:100%;border-radius:10px;display:block}
+#draw{display:flex;gap:8px;padding:8px 10px 10px}
+#draw input{flex:1}
+#optin{border:1px solid #d8e86a;padding:12px;display:flex;flex-direction:column;gap:8px}
+#optin label{font-size:14px;color:#b8ffc9}
+#optin input{width:auto;margin-right:6px}
+details{font-size:13px;color:#b8ffc9}
 [hidden]{display:none!important}
 </style></head><body>
-<header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mRemote">Desktop</button><button id="more" aria-label="More">...</button></header>
+<header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mImage" hidden>Images</button><button id="mRemote">Desktop</button><button id="more" aria-label="More">...</button></header>
 <div id="menu" hidden></div>
 
 <form id="login" class="panel" hidden>
@@ -53,6 +63,22 @@ progress{width:100%;accent-color:#33ff66}
 <p class="err" id="serr"></p>
 </div>
 
+<div id="pics" hidden>
+<p id="iinfo"></p>
+<button class="y" id="idl"></button>
+<progress id="ibar" max="1" value="0" hidden></progress>
+<button id="icancel" hidden>Cancel download</button>
+<div id="optin" hidden><p>Adult mode downloads DreamShaper 8 LCM (1.6 GB). It draws fictional adults from text only. Prompts about minors or real people are blocked, and only a fixed list of words is accepted.</p>
+<label><input type="checkbox" id="iagree">I am 21 or older and want adult content.</label>
+<button id="iyes" disabled>Turn on adult mode</button><button id="ino">Cancel</button></div>
+<p class="err" id="ierr"></p>
+<img id="pic" alt="Generated image" hidden>
+<button id="isave" hidden>Save to gallery</button>
+<details id="iwords" hidden><summary>Allowed words</summary><p id="iwordlist"></p></details>
+</div>
+<form id="draw" hidden><input id="prompt" maxlength="400" autocomplete="off" enterkeyhint="go" placeholder="Describe an image..." aria-label="Image description">
+<button class="y" id="dbtn">Draw</button></form>
+
 <div id="log" hidden></div>
 <div id="confirm" hidden><div class="n">Allow this action?</div><pre id="ctext"></pre>
 <button class="y" id="yes">Allow</button><button id="no">Cancel</button></div>
@@ -72,6 +98,8 @@ window.danReply=r=>{const c=calls[r.id];delete calls[r.id];if(c)r.error?c.no(r.e
 window.danEvent=e=>{
 if(e.type=='progress'){if(e.done<0){$('serr').textContent='Connection lost. Retrying...';return}const f=e.total>0?e.done/e.total:0;$('bar').value=f;$('serr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
 if(e.type=='piece'&&busy){raw+=e.text;hist[hist.length-1]=clean(raw);render()}
+if(e.type=='imageDownload'){if(e.done<0){$('ierr').textContent='Connection lost. Retrying...';return}$('ibar').value=e.total>0?e.done/e.total:0;$('ierr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
+if(e.type=='drawing'&&drawing&&!dstop){dtext=stage(e);$('ierr').textContent=dtext}
 if(e.type=='hidden'){hidden=true;clearTimeout(timer)}
 if(e.type=='shown'){hidden=false;tick()}};
 
@@ -99,13 +127,14 @@ catch(e){if(e&&g==gen){rstatus='Disconnected. Retrying...';render();timer=setTim
 
 function flash(t){note=t;render();setTimeout(()=>{if(note==t){note='';render()}},4000)}
 
-function view(){const R=S.mode=='remote',chat=R?!!tok:hasModel;
-$('mRemote').className=R?'on':'';$('mPhone').className=R?'':'on';
-$('login').hidden=!(R&&!tok);$('setup').hidden=!(!R&&!hasModel);$('menu').hidden=true;
+function view(){const R=S.mode=='remote',I=S.mode=='image',chat=I?false:R?!!tok:hasModel;
+$('mRemote').className=R?'on':'';$('mPhone').className=S.mode=='phone'?'on':'';$('mImage').className=I?'on':'';
+pics();
+$('login').hidden=!(R&&!tok);$('setup').hidden=!(S.mode=='phone'&&!hasModel);$('menu').hidden=true;
 for(const i of['log','status','send'])$(i).hidden=!chat;$('confirm').hidden=true;last='';$('log').textContent='';
 if(chat)render()}
 
-function render(){const R=S.mode=='remote';if(R?!tok:!hasModel)return;
+function render(){const R=S.mode=='remote';if(S.mode=='image'||(R?!tok:!hasModel))return;
 const list=R?remote:hist.map((t,i)=>({r:i%2?'a':'u',t})).filter(m=>m.t);
 const k=JSON.stringify(list);
 if(k!=last){const L=$('log'),end=!last||L.scrollHeight-L.scrollTop-L.clientHeight<80;last=k;L.textContent='';
@@ -114,12 +143,14 @@ $('confirm').hidden=!(R&&cid);
 $('status').textContent=note||(R?rstatus:busy?(loaded?'thinking...':'loading model...'):'on this phone');
 $('sbtn').textContent=!R&&busy?'Stop':'Send'}
 
-function mode(m){S.mode=m;note='';save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
-$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=$('alone').onclick=()=>mode('phone');
+function mode(m){S.mode=m;note='';$('optin').hidden=true;save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
+$('mImage').onclick=()=>mode('image');$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=$('alone').onclick=()=>mode('phone');
 
 $('more').onclick=()=>{const M=$('menu');if(!M.hidden){M.hidden=true;return}M.textContent='';
 const add=(t,f,sure)=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>{if(sure){sure=false;b.textContent='Tap again to remove';return}M.hidden=true;f()};M.appendChild(b)};
-if(S.mode=='remote'){if(tok)add('Sign out',async()=>{try{await api('/api/logout',{})}catch(e){}drop('Signed out.')})}
+if(S.mode=='image'){if(I.supported&&!idl&&!drawing){add(I.adult?'Turn off adult mode':'Adult mode...',()=>{if(I.adult)setAdult(false);else{$('iagree').checked=false;$('iyes').disabled=true;$('optin').hidden=false;$('pics').scrollTop=0}});
+if(I.stored)add('Remove image models',async()=>{I=await call('imageRemove');$('ierr').textContent='';pics()},true)}}
+else if(S.mode=='remote'){if(tok)add('Sign out',async()=>{try{await api('/api/logout',{})}catch(e){}drop('Signed out.')})}
 else if(hasModel){add('New chat',()=>{if(busy)return flash('Stop the reply first.');hist=[];save();render()});
 add('Remove model',async()=>{if(busy)return flash('Stop the reply first.');await call('removeModel');hasModel=loaded=false;view()},true)}
 if(!M.children.length)add('Close',()=>{});M.hidden=false};
@@ -133,6 +164,7 @@ catch(x){$('lerr').textContent=x||'Could not sign in.'}finally{$('go').disabled=
 $('send').onsubmit=async e=>{e.preventDefault();
 if(S.mode=='phone'&&busy){halted=true;return call('stop')}
 const t=$('msg').value.trim();if(!t)return;
+if(S.mode=='phone'&&drawing)return flash('Wait for the image to finish.');
 if(S.mode=='remote'){try{const j=await api('/api/send',{text:t});$('msg').value='';if(j.queued)flash('Queued.');tick()}catch(x){if(x)flash(x)}return}
 $('msg').value='';busy=true;halted=false;raw='';hist.push(t,'');render();
 try{if(!loaded){await call('load');loaded=true;render()}if(!halted)await call('chat',{turns:hist.slice(0,-1)})}
@@ -150,6 +182,34 @@ try{await call('download',{url:u});hasModel=true;loaded=false;$('url').value='';
 catch(x){downloading(false);$('serr').textContent=x}};
 $('cancel').onclick=()=>call('cancelDownload');
 
-(async()=>{const i=await call('init');try{Object.assign(S,JSON.parse(i.state||'{}'))}catch(e){}
-hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
+// Image generation. The shell picks the model and checks each prompt.
+let I=null,idl=false,drawing=false,dstop=false,dtext='',clock=0,t0=0;
+function mb(b){return b>=1e9?(b/1e9).toFixed(1)+' GB':Math.round(b/1e7)*10+' MB'}
+function stage(e){const s=(e.stage||'').toLowerCase(),n=e.total>0?' '+e.done+'/'+e.total:'';
+return s.includes('sampl')?'Drawing'+n+'...':s.includes('load')?'Loading model...':s.includes('prepar')?'Preparing...':s.includes('decod')||s.includes('vae')?'Finishing...':'Working...'}
+function pics(){const on=S.mode=='image'&&!!I;$('pics').hidden=!on;$('draw').hidden=!(on&&I.ready&&I.supported);if(!on)return;
+$('iinfo').textContent=!I.supported?'Image generation needs Android 9 or newer and a newer phone processor.':I.ready?(I.adult?'Adult mode: ':'')+I.name+', on this phone':'Draw images on this phone. This needs a one-time download of '+I.name+'.';
+$('idl').hidden=I.ready||idl||!I.supported;$('idl').textContent='Download image model ('+mb(I.bytes)+')';
+$('ibar').hidden=$('icancel').hidden=!idl;
+$('pic').hidden=$('isave').hidden=!I.image;if(I.image&&$('pic').getAttribute('src')!=I.image)$('pic').src=I.image;if(!I.image)$('pic').removeAttribute('src');
+$('iwords').hidden=!I.adult;$('iwordlist').textContent=I.words||'';$('dbtn').textContent=drawing?'Stop':'Draw'}
+async function getImageModel(){idl=true;$('ibar').value=0;$('ierr').textContent='Starting download...';pics();
+try{I=await call('imageDownload');$('ierr').textContent=''}catch(x){$('ierr').textContent=x}idl=false;pics()}
+async function setAdult(on){$('optin').hidden=true;$('ierr').textContent='';
+try{I=await call('imageAdult',{on});$('prompt').value='';pics();if(on&&!I.ready)getImageModel()}catch(x){$('ierr').textContent=x}}
+$('idl').onclick=getImageModel;$('icancel').onclick=()=>call('imageCancel');
+$('iagree').onchange=()=>$('iyes').disabled=!$('iagree').checked;
+$('iyes').onclick=()=>{if($('iagree').checked)setAdult(true)};$('ino').onclick=()=>$('optin').hidden=true;
+$('isave').onclick=async()=>{try{await call('imageSave');$('ierr').textContent='Saved to Pictures/DAN.'}catch(x){$('ierr').textContent=x}};
+$('draw').onsubmit=async e=>{e.preventDefault();
+if(drawing){dstop=true;$('ierr').textContent='Stopping...';return call('drawStop')}
+const t=$('prompt').value.trim();if(!t)return;if(busy){$('ierr').textContent='Wait for the reply to finish.';return}
+drawing=true;dstop=false;dtext='Starting...';t0=Date.now();$('ierr').textContent=dtext;pics();
+clock=setInterval(()=>{if(!dstop)$('ierr').textContent=dtext+' '+Math.round((Date.now()-t0)/1000)+'s'},1000);
+try{const r=await call('draw',{prompt:t});I.image=r.image;$('ierr').textContent='Done in '+Math.max(1,Math.round((Date.now()-t0)/1000))+'s.'}
+catch(x){$('ierr').textContent=x}
+clearInterval(clock);drawing=false;pics()};
+
+(async()=>{const i=await call('init');I=i.images||null;$('mImage').hidden=!I;try{Object.assign(S,JSON.parse(i.state||'{}'))}catch(e){}
+if(S.mode=='image'&&!I)S.mode='phone';hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
 </script></body></html>

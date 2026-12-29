@@ -75,11 +75,27 @@ cmake -S "$MOBILE/engine" -B "$OUT/native-$ABI" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections" -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections" >/dev/null
 cmake --build "$OUT/native-$ABI" --target dan -j "$JOBS"
 
+# stable-diffusion.cpp for image generation, the same version the desktop app uses.
+SD=$REPO/vendor/stable-diffusion.cpp
+if [ ! -f "$SD/ggml/CMakeLists.txt" ]; then
+  echo "Fetching stable-diffusion.cpp..."
+  rm -rf "$SD"
+  git clone --depth 1 --branch master-1352-400a530 https://github.com/leejet/stable-diffusion.cpp "$SD"
+  git -C "$SD" submodule update --init --depth 1 ggml
+fi
+ARCH=
+if [ "$ABI" = arm64-v8a ]; then ARCH=-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16; fi
+cmake -S "$MOBILE/image" -B "$OUT/image-$ABI" -DCMAKE_BUILD_TYPE=Release $ARCH \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI="$ABI" -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static \
+  -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections" -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections" >/dev/null
+cmake --build "$OUT/image-$ABI" --target danimg -j "$JOBS"
+
 PKG=$OUT/pkg
 rm -rf "$PKG"
 mkdir -p "$PKG/classes" "$PKG/dex" "$PKG/assets" "$PKG/lib/$ABI"
 cp "$MOBILE/ui/index.html" "$PKG/assets/"
-cp "$OUT/native-$ABI/libdan.so" "$PKG/lib/$ABI/"
+cp "$OUT/native-$ABI/libdan.so" "$OUT/image-$ABI/libdanimg.so" "$PKG/lib/$ABI/"
 
 "$BT/aapt2" compile --dir "$HERE/res" -o "$PKG/res.zip"
 "$BT/aapt2" link -o "$PKG/unsigned.apk" -I "$JAR" --manifest "$HERE/AndroidManifest.xml" \
@@ -89,7 +105,7 @@ javac -nowarn -Xlint:-options --release 11 -cp "$JAR" -d "$PKG/classes" @"$PKG/s
 # shellcheck disable=SC2046
 "$BT/d8" --release --min-api 26 --lib "$JAR" --output "$PKG/dex" $(find "$PKG/classes" -name '*.class')
 (cd "$PKG/dex" && zip -q "$PKG/unsigned.apk" classes.dex)
-(cd "$PKG" && zip -q -0 "$PKG/unsigned.apk" "lib/$ABI/libdan.so")
+(cd "$PKG" && zip -q -9 "$PKG/unsigned.apk" "lib/$ABI/libdan.so" "lib/$ABI/libdanimg.so")
 "$BT/zipalign" -f -P 16 4 "$PKG/unsigned.apk" "$PKG/aligned.apk"
 
 # A personal signing key, kept so later builds can update the installed app.
