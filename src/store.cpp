@@ -156,7 +156,7 @@ void Store::init() {
 
 void Store::save_config() {
   std::ostringstream o;
-  o << "# matrixchat settings. Leave model empty to use the first installed .gguf model.\n"
+  o << "# DAN settings. Leave model empty to use the first installed .gguf model.\n"
     << "model=" << cfg.model << "\n"
     << "# Prompt format: auto, chatml, alpaca, vicuna, llama2, mistral or zephyr.\n"
     << "template=" << cfg.format << "\n"

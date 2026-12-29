@@ -18,8 +18,12 @@ struct Install {
 Install load_install(const std::string &data_dir, const std::string &exe);
 void save_install(const std::string &data_dir, const Install &in);
 std::string self_exe();
-// Renames an older MatrixChat menu entry to DAN. Returns true if it changed the file.
+// Renames an older MatrixChat menu entry to DAN and ties it to DAN's window. Returns true if it changed the file.
 bool rename_menu_entry(const std::string &desktop);
+// Does the same for every launcher of this app in the user's menu, desktop and autostart folders.
+void fix_menu_entries();
+// The branch as shown to the user, or "" when it still carries the app's old name.
+std::string shown_branch(const std::string &branch);
 
 enum class UpdateState { Idle, Checking, Building, Ready };
 

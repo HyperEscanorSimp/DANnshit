@@ -1485,8 +1485,19 @@ int main() {
     CHECK(rename_menu_entry(d));
     std::stringstream ss;
     ss << std::ifstream(d).rdbuf();
-    CHECK(ss.str() == "[Desktop Entry]\nName=DAN\nExec=\"matrixchat\"\n");
+    CHECK(ss.str() == "[Desktop Entry]\nName=DAN\nExec=\"matrixchat\"\nStartupWMClass=DAN\n");
     CHECK(!rename_menu_entry(d));
+    std::ofstream(d) << "[Desktop Entry]\nName=Matrix Chat\nStartupWMClass=matrixchat\n[Desktop Action x]\nName=MatrixChat\n";
+    CHECK(rename_menu_entry(d));
+    std::stringstream s2;
+    s2 << std::ifstream(d).rdbuf();
+    CHECK(s2.str() == "[Desktop Entry]\nName=DAN\nStartupWMClass=DAN\n[Desktop Action x]\nName=MatrixChat\n");
+    std::ofstream(d) << "[Desktop Entry]\nName=Mine\n[Desktop Action x]\nName=x\n";
+    CHECK(rename_menu_entry(d));
+    std::stringstream s3;
+    s3 << std::ifstream(d).rdbuf();
+    CHECK(s3.str() == "[Desktop Entry]\nName=Mine\nStartupWMClass=DAN\n[Desktop Action x]\nName=x\n");
+    CHECK(shown_branch("cursor/matrix-chat-3104").empty() && shown_branch("main") == "main");
     std::remove(d.c_str());
   }
   std::remove((dir + "/tasks.json").c_str());

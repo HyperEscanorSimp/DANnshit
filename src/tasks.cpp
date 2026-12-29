@@ -78,7 +78,7 @@ void Tasks::load(const std::string &data_dir) {
       }
     }
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "matrixchat: could not read tasks: %s\n", e.what());
+    std::fprintf(stderr, "DAN: could not read tasks: %s\n", e.what());
   }
 }
 

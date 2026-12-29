@@ -38,7 +38,7 @@ git pull
 
 `.github/workflows/release.yml` builds each pushed version on Ubuntu 22.04 (glibc 2.35) for the CPU levels in `release/cpu-levels.txt`, with and without Vulkan, and publishes them as a GitHub release. Nothing needs to be set up. Each release has a `manifest.txt` naming its commit and the SHA-256 of every build. DAN downloads only from this repository over HTTPS and trusts these releases as it trusts the code on the branch. The workflow keeps its newest 5 releases and deletes older ones. Windows, ARM and CUDA installs keep building from source.
 
-Updating replaces only the app. Your settings, history, memory, recurring tasks and models stay in place. The command and data folders keep their original `matrixchat` names, so installs from before the app was called DAN update normally and `/update` also renames their menu entry to DAN.
+Updating replaces only the app. Your settings, history, memory, recurring tasks and models stay in place. The command and data folders keep their original `matrixchat` names, so installs from before the app was called DAN update normally and `/update` also renames their launchers to DAN.
 
 To remove it:
 

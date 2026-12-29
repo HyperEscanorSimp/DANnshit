@@ -190,30 +190,103 @@ void save_install(const string &data_dir, const Install &in) {
   std::rename((p + ".tmp").c_str(), p.c_str());
 }
 
-bool rename_menu_entry(const string &desktop) {
+// "matrixchat" for "Matrix Chat", "matrix-chat" and the like.
+static string squash(const string &s) {
+  string o;
+  for (char c : lower(s))
+    if (c != ' ' && c != '-' && c != '_') o += c;
+  return o;
+}
+
+string shown_branch(const string &branch) { return squash(branch).find("matrixchat") == string::npos ? branch : ""; }
+
+static bool rename_entry(const string &desktop, bool known) {
   struct stat st;
   if (lstat(desktop.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 65536) return false;
   std::ifstream f(desktop);
   std::stringstream ss;
   ss << f.rdbuf();
-  string s = ss.str();
-  const string old = "\nName=MatrixChat\n";
-  size_t at = s.find(old);
-  if (at == string::npos) return false;
-  s.replace(at, old.size(), "\nName=DAN\n");
+  string in = ss.str(), s, line;
+  bool entry = false, found = false, wm = false, ours = known, changed = false;
+  size_t end = string::npos;  // where the [Desktop Entry] group ends
+  for (size_t at = 0; at < in.size();) {
+    size_t nl = in.find('\n', at);
+    nl = nl == string::npos ? in.size() : nl + 1;
+    line = in.substr(at, nl - at);
+    at = nl;
+    string t = trim(line);
+    size_t eq = t.find('=');
+    if (!t.empty() && t[0] == '[') {
+      if (entry) end = s.size();
+      entry = t == "[Desktop Entry]";
+      found |= entry;
+    } else if (entry && eq != string::npos) {
+      string k = trim(t.substr(0, eq)), v = trim(t.substr(eq + 1)), n = squash(v);
+      if ((k == "Name" || k.rfind("Name[", 0) == 0) && n == "matrixchat") {
+        line = k + "=DAN\n", changed = true;
+      } else if (k == "StartupWMClass") {
+        wm = true;
+        if (n == "matrixchat") line = "StartupWMClass=DAN\n", changed = true;
+      } else if (k == "Exec") {
+        string cmd = !v.empty() && v[0] == '"' ? v.substr(1, v.find('"', 1) - 1) : v.substr(0, v.find(' '));
+        if (fs::path(cmd).filename() == "matrixchat") ours = true;
+      }
+    }
+    s += line;
+  }
+  if (!found || !ours) return false;
+  if (!wm) {
+    if (end == string::npos) end = s.size();
+    s.insert(end, s[end - 1] == '\n' ? "StartupWMClass=DAN\n" : "\nStartupWMClass=DAN\n");
+    changed = true;
+  }
+  if (!changed) return false;
   string tmp = desktop + ".tmp";
   unlink(tmp.c_str());
   int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, st.st_mode & 0777);
   if (fd < 0) return false;
+  chmod(tmp.c_str(), st.st_mode & 0777);  // desktop launchers must stay executable
   bool ok = write(fd, s.data(), s.size()) == (ssize_t)s.size();
   close(fd);
   if (ok && std::rename(tmp.c_str(), desktop.c_str()) == 0) {
     string dir = fs::path(desktop).parent_path().string(), out;
-    spawn({"update-desktop-database", dir}, dir, out, 5, nullptr, nullptr);
+    if (fs::path(dir).filename() == "applications") spawn({"update-desktop-database", dir}, dir, out, 5, nullptr, nullptr);
     return true;
   }
   unlink(tmp.c_str());
   return false;
+}
+
+bool rename_menu_entry(const string &desktop) { return rename_entry(desktop, true); }
+
+void fix_menu_entries() {
+#ifndef _WIN32
+  const char *h = std::getenv("HOME");
+  if (!h || !*h) return;
+  string home = h;
+  auto xdg = [&](const char *k, const char *def) {
+    const char *v = std::getenv(k);
+    return v && *v == '/' ? string(v) : home + def;
+  };
+  string config = xdg("XDG_CONFIG_HOME", "/.config"), desk = home + "/Desktop";
+  std::ifstream dirs(config + "/user-dirs.dirs");
+  string line;
+  const string key = "XDG_DESKTOP_DIR=\"";
+  while (std::getline(dirs, line)) {
+    line = trim(line);
+    if (line.rfind(key, 0) != 0 || line.size() <= key.size() || line.back() != '"') continue;
+    string d = line.substr(key.size(), line.size() - key.size() - 1);
+    if (d.rfind("$HOME/", 0) == 0) d = home + d.substr(5);
+    if (!d.empty() && d[0] == '/') desk = d;
+  }
+  rename_entry(home + "/.local/share/applications/matrixchat.desktop", true);
+  for (const string &dir : {home + "/.local/share/applications", xdg("XDG_DATA_HOME", "/.local/share") + "/applications",
+                            config + "/autostart", desk}) {
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), stop; !ec && it != stop; it.increment(ec))
+      if (it->path().extension() == ".desktop") rename_entry(it->path().string(), false);
+  }
+#endif
 }
 
 Updater::~Updater() {
@@ -507,7 +580,8 @@ void Updater::do_check() {
   if (!is_sha(sha) || sha == in_.commit) return finish("", false);
   // A local build that is ahead of the remote is not out of date.
   if (git({"merge-base", "--is-ancestor", sha, in_.commit}, out, 10) == 0) return finish("", false);
-  finish("An update is available on " + in_.branch + ". Type /update to install it.", false);
+  string b = shown_branch(in_.branch);
+  finish("An update is available" + (b.empty() ? "" : " on " + b) + ". Type /update to install it.", false);
 }
 
 string Updater::rebuild(const string &gpu) {
@@ -553,8 +627,10 @@ string Updater::verify_repo() {
   std::error_code ec;
   if (!fs::exists(in_.repo + "/.git", ec)) return "The source folder " + in_.repo + " is missing.";
   string out;
-  if (git({"symbolic-ref", "--quiet", "--short", "HEAD"}, out) != 0 || out != in_.branch)
-    return "The source folder is no longer on " + in_.branch + ", the branch this app was installed from.";
+  if (git({"symbolic-ref", "--quiet", "--short", "HEAD"}, out) != 0 || out != in_.branch) {
+    string b = shown_branch(in_.branch);
+    return "The source folder is no longer on " + (b.empty() ? "" : b + ", ") + "the branch this app was installed from.";
+  }
   if (git({"status", "--porcelain", "--untracked-files=no"}, out) != 0) return "Could not read the source folder.";
   if (!out.empty()) return "The source folder has local changes. Commit or discard them before updating.";
   return "";
@@ -574,15 +650,16 @@ void Updater::do_update(const string &gpu) {
   stage("downloading update...");
   string ref = "refs/remotes/" + in_.remote + "/" + in_.upstream;
   if (git({"fetch", "--quiet", in_.remote, "+refs/heads/" + in_.upstream + ":" + ref}, out, 180) != 0)
-    return fail("could not download " + in_.upstream + ". " + tail_of(out, 200));
+    return fail("could not download " + (shown_branch(in_.upstream).empty() ? string("the update") : in_.upstream) + ". " + tail_of(out, 200));
   if (git({"rev-parse", ref}, target) != 0 || !is_sha(target)) return fail("could not read the downloaded version.");
-  if (target == in_.commit) return finish("DAN is up to date (" + in_.branch + ").", false);
+  string b = shown_branch(in_.branch), current = b.empty() ? "DAN is up to date." : "DAN is up to date (" + b + ").";
+  if (target == in_.commit) return finish(current, false);
   if (git({"merge-base", "--is-ancestor", target, in_.commit}, out) == 0)
-    return finish("DAN is up to date (" + in_.branch + ").", false);
+    return finish(current, false);
   }
   if (target != head) {
     if (git({"merge-base", "--is-ancestor", head, target}, out) != 0)
-      return fail("the source folder has commits that are not on " + in_.upstream + ".");
+      return fail("the source folder has commits that are not on " + (shown_branch(in_.upstream).empty() ? string("the remote branch") : in_.upstream) + ".");
     if (git({"merge", "--ff-only", "--quiet", target}, out) != 0) return fail("could not apply the update. " + tail_of(out, 200));
   }
 

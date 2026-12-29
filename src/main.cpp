@@ -9211,10 +9211,7 @@ struct App {
   }
 
   // Updates from older versions replace only the binary, so the new binary renames the menu entry.
-  static void fix_menu_entry() {
-    if (const char *home = std::getenv("HOME"))
-      rename_menu_entry(std::string(home) + "/.local/share/applications/matrixchat.desktop");
-  }
+  static void fix_menu_entry() { fix_menu_entries(); }
 
   bool command(const std::string &line) {
     if (!run_command(line)) return false;
@@ -9542,7 +9539,8 @@ struct App {
       if (a.empty()) {
         fix_menu_entry();
         std::string err = updater.start(wants_gpu_build());
-        notice(err.empty() ? "Updating from " + updater.install().branch + " in the background..." : err);
+        std::string b = shown_branch(updater.install().branch);
+        notice(err.empty() ? "Updating" + (b.empty() ? "" : " from " + b) + " in the background..." : err);
       } else if (a == "rollback") {
         std::string err = updater.rollback();
         if (err.empty()) {
@@ -10144,18 +10142,18 @@ struct App {
   int run() {
     dpy = XOpenDisplay(nullptr);
     if (!dpy) {
-      std::fprintf(stderr, "matrixchat: cannot open X display\n");
+      std::fprintf(stderr, "DAN: cannot open X display\n");
       return 1;
     }
     int scr = DefaultScreen(dpy);
     if (DefaultDepth(dpy, scr) < 24) {
-      std::fprintf(stderr, "matrixchat: a 24-bit display is required\n");
+      std::fprintf(stderr, "DAN: a 24-bit display is required\n");
       return 1;
     }
     FT_Init_FreeType(&ft);
     apply_style();
     if (!big.face || !small.face) {
-      std::fprintf(stderr, "matrixchat: no usable font found; set MATRIXCHAT_FONT to a .ttf file\n");
+      std::fprintf(stderr, "DAN: no usable font found; set MATRIXCHAT_FONT to a .ttf file\n");
       return 1;
     }
 
@@ -10163,7 +10161,15 @@ struct App {
     H = std::min(H, DisplayHeight(dpy, scr) - 80);
     win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, W, H, 0, 0, BlackPixel(dpy, scr));
     XStoreName(dpy, win, "DAN");
-    XClassHint ch{(char *)"matrixchat", (char *)"MatrixChat"};
+#ifndef _WIN32
+    XSetIconName(dpy, win, "DAN");
+    XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_NAME", False), XInternAtom(dpy, "UTF8_STRING", False), 8,
+                    PropModeReplace, (const unsigned char *)"DAN", 3);
+    XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_ICON_NAME", False), XInternAtom(dpy, "UTF8_STRING", False), 8,
+                    PropModeReplace, (const unsigned char *)"DAN", 3);
+#endif
+    // Taskbars show this name when they cannot match the window to a menu entry. It must equal StartupWMClass.
+    XClassHint ch{(char *)"DAN", (char *)"DAN"};
     XSetClassHint(dpy, win, &ch);
     XSizeHints sh{};
     sh.flags = PMinSize;
@@ -10462,7 +10468,7 @@ static void on_quit_signal(int sig) {
 int main(int argc, char **argv) {
   std::setlocale(LC_CTYPE, "");
   if (getuid() == 0 || geteuid() == 0) {
-    std::fprintf(stderr, "matrixchat: refusing to run as root. Start it as your normal user.\n");
+    std::fprintf(stderr, "DAN: refusing to run as root. Start it as your normal user.\n");
     return 1;
   }
   std::string arg;
@@ -10471,13 +10477,14 @@ int main(int argc, char **argv) {
     if (arg == "--train") return train_main(argc, argv);
     if (arg == "--gpu-bench") return gpu_bench_main(argc, argv);
     if (arg == "--version" && argc == 2) {
-      std::printf("matrixchat 2\n");
+      // Installed copies only accept an update whose --version output contains the old name.
+      std::printf("DAN 2 (matrixchat)\n");
       return 0;
     }
     bool bg = arg == "--background" && argc == 2;
     if (bg) arg.clear();
     if (!bg && (arg == "-h" || arg == "--help" || argc > 2)) {
-      std::printf("usage: matrixchat [model.gguf | --background]\n");
+      std::printf("DAN usage: %s [model.gguf | --background]\n", argv[0]);
       return argc > 2 ? 1 : 0;
     }
   }
@@ -10493,7 +10500,7 @@ int main(int argc, char **argv) {
     if (real_path(app.model_path) != real_path(expand_path(app.store.cfg.model))) app.store.cfg.format = "auto";
     if (!arg.empty()) {
       if (!is_gguf(app.model_path)) {
-        std::fprintf(stderr, "matrixchat: %s is not a GGUF model\n", arg.c_str());
+        std::fprintf(stderr, "DAN: %s is not a GGUF model\n", arg.c_str());
         return 1;
       }
       app.save_model = true;
@@ -10513,7 +10520,7 @@ int main(int argc, char **argv) {
   if (!again.empty()) {
     char *args[] = {const_cast<char *>(again.c_str()), hidden_again ? const_cast<char *>("--background") : nullptr, nullptr};
     execv(again.c_str(), args);
-    std::fprintf(stderr, "matrixchat: could not restart %s\n", again.c_str());
+    std::fprintf(stderr, "DAN: could not restart %s\n", again.c_str());
     return 1;
   }
   return rc;

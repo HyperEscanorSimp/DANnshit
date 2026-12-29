@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs build dependencies, fetches llama.cpp and a default model,
-# builds matrixchat, and installs it for the current user.
+# builds DAN, and installs it for the current user.
 set -eu
 
 die() {
@@ -12,9 +12,9 @@ usage() {
   cat <<'EOF'
 Usage: ./setup.sh [--uninstall [--purge]]
 
-  (no option)          Install dependencies, download the model, build and install matrixchat.
+  (no option)          Install dependencies, download the model, build and install DAN.
   --uninstall          Remove the installed binary and menu entry. Keeps settings and models.
-  --uninstall --purge  Also remove matrixchat settings, user data and models.
+  --uninstall --purge  Also remove DAN settings, user data and models.
 
 Environment:
   MODEL_URL=URL        Download a different .gguf model.
@@ -361,6 +361,7 @@ Icon=utilities-terminal
 Terminal=false
 Categories=Utility;
 StartupNotify=false
+StartupWMClass=DAN
 EOF
 chmod 644 "$DESKTOP"
 refresh_menu

@@ -76,7 +76,7 @@ std::unique_ptr<Tmpl> compile(const std::string &src) {
     t->caps = jinja::caps_get(t->prog);
     return t;
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "matrixchat: cannot parse chat template: %s\n", e.what());
+    std::fprintf(stderr, "DAN: cannot parse chat template: %s\n", e.what());
     return nullptr;
   }
 }
@@ -757,7 +757,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     save_head();
     return impl_->parts;
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "matrixchat: chat template error: %s\n", e.what());
+    std::fprintf(stderr, "DAN: chat template error: %s\n", e.what());
   }
   if (native_tools) {
     sys = with_tools(system, chat_tools);
