@@ -531,6 +531,11 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
   int nb = (int)llama_n_batch(ctx_);
   // Prompts pick their own thread count. The batches stay the same, so the results do too.
   bool adapt = cores_ > 1 && n >= 64;
+  if (cores_ > 1 && n >= 2 && n < 64) {
+    // Short prompts only give way to busy programs. Otherwise the reply tuner keeps its own choice.
+    note_use(use_, cpu_use());
+    if (prompt_threads(cores_, (int)std::thread::hardware_concurrency(), others_) < cores_) adapt = true;
+  }
   struct Restore {
     Llm *l;
     bool fewer = false;
