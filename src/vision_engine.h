@@ -22,8 +22,12 @@ class VisionEngine {
   // Speaks `text` into a WAV file.
   bool speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
              const std::string &out, int threads, std::string &error);
-  // Starts loading the model in the background ahead of use.
-  void preload(const std::string &model, const std::string &mmproj, int threads);
+  // Starts loading the model in the background ahead of use. With an image `file`, also reads that image
+  // so a later ask_file about it only has to read the question.
+  void preload(const std::string &model, const std::string &mmproj, int threads, const std::string &file = "",
+               const std::string &prompt = "", bool think = false);
+  // Abandons reading an image ahead of use, without waiting.
+  void drop_ahead() { drop_ = true; }
   // Frees the model this engine last used.
   void unload();
   std::atomic<bool> cancel{false};
@@ -32,13 +36,14 @@ class VisionEngine {
  private:
   bool load(const std::string &model, const std::string &mmproj, int threads, std::string &error);
   bool run(void *bitmap, const std::string &prompt, bool think, int limit, std::string &answer, std::string &error,
-           const std::string &system = "You are a helpful assistant.");
+           const std::string &system = "You are a helpful assistant.", bool ahead = false);
   bool load_now(const std::string &model, const std::string &mmproj, int threads, std::string &error);
   void settle();
   void free_now();
   void park();
   std::thread pre_;
-  std::atomic<bool> pre_busy_{false};
+  std::atomic<bool> pre_busy_{false}, drop_{false};
+  std::string ahead_;  // image being read ahead of use
   std::unique_ptr<Impl> impl_;
   std::string last_model_, last_proj_;
 };

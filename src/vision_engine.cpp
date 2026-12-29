@@ -220,10 +220,42 @@ static void make_room(int64_t need) {
 VisionEngine::VisionEngine() : impl_(new Impl) {}
 VisionEngine::~VisionEngine() { unload(); }
 
-void VisionEngine::preload(const std::string &model, const std::string &mmproj, int threads) {
-  if (model.empty() || mmproj.empty() || pre_busy_) return;
+void VisionEngine::preload(const std::string &model, const std::string &mmproj, int threads, const std::string &file,
+                           const std::string &prompt, bool think) {
+  if (model.empty() || mmproj.empty()) return;
+  if (pre_busy_) {
+    if (ahead_ != file) drop_ = true;  // the image being read is no longer the one attached
+    return;
+  }
   settle();
   last_model_ = model, last_proj_ = mmproj;
+  ahead_ = file;
+  drop_ = false;
+  if (!file.empty()) {
+    pre_busy_ = true;
+    pre_ = std::thread([this, model, mmproj, threads, file, prompt, think] {
+      std::string e, answer;
+      if (load_now(model, mmproj, threads, e)) {
+        llama_set_abort_callback(impl_->ctx, [](void *d) { return static_cast<std::atomic<bool> *>(d)->load(); }, &drop_);
+        Image img;
+        struct stat st {};
+        if (!drop_ && mtmd_support_vision(impl_->mctx) && stat(file.c_str(), &st) == 0 && st.st_size <= (50ll << 20) &&
+            load_image(file, img)) {
+          img = shrink(img, 1024);
+          try {
+            run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, 0, answer, e,
+                "You are a helpful assistant.", true);
+          } catch (...) {
+          }
+          release_mapped_pages(impl_->model_path);
+          release_mapped_pages(impl_->proj_path);
+        }
+        park();
+      }
+      pre_busy_ = false;
+    });
+    return;
+  }
   {
     Pool &p = pool();
     std::lock_guard<std::mutex> l(p.mu);
@@ -242,7 +274,8 @@ void VisionEngine::preload(const std::string &model, const std::string &mmproj, 
 }
 
 void VisionEngine::settle() {
-  if (pre_.joinable()) pre_.join();
+  if (pre_.joinable()) drop_ = true, pre_.join();
+  ahead_.clear();
 }
 
 void VisionEngine::unload() {
@@ -439,6 +472,14 @@ bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj,
                             bool think, int threads, int limit, std::string &answer, std::string &error) {
   Parker done_with{[this] { park(); }};
   answer.clear();
+  if (!ahead_.empty() && ahead_ == file && last_model_ == model && last_proj_ == mmproj) {
+    while (pre_busy_ && !cancel) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (cancel) {
+      settle();
+      error = "Stopped.";
+      return false;
+    }
+  }
   Image img;
   if (load_image(file, img)) {
     if (!load(model, mmproj, threads, error)) return false;
@@ -470,7 +511,8 @@ bool VisionEngine::ask_file(const std::string &model, const std::string &mmproj,
 }
 
 bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int max_out, std::string &answer, std::string &error,
-                       const std::string &system) {
+                       const std::string &system, bool ahead) {
+  std::atomic<bool> &stop = ahead ? drop_ : cancel;
   mtmd_bitmap *bmp = (mtmd_bitmap *)bitmap;
   Impl &v = *impl_;
   const llama_vocab *vocab = llama_model_get_vocab(v.model);
@@ -561,11 +603,12 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
     }
   }
   Pacer pace(v);
+  if (ahead) n = upto;
   for (size_t i = from; i < n && rc == 0; i++) {
-    if (cancel) break;
+    if (stop) break;
     pace.tick();
     rc = mtmd_helper_eval_chunk_single(v.mctx, v.ctx, mtmd_input_chunks_get(chunks, i), pos, 0, 1024, i + 1 == n, &pos);
-    if (rc == 0 && upto && i + 1 == upto && !cancel) {
+    if (rc == 0 && upto && i + 1 == upto && !stop) {
       v.seen = Impl::Seen();
       size_t size = llama_state_seq_get_size(v.ctx, 0);
       if (size > 0 && size <= (128u << 20)) {
@@ -577,6 +620,7 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
     }
   }
   mtmd_input_chunks_free(chunks);
+  if (ahead) return rc == 0;
   if (cancel) {
     error = "Stopped.";
     return false;

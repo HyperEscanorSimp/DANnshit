@@ -624,6 +624,7 @@ struct App {
 
   void task_reply() {
     if (pausing) return park_task();
+    eye.drop_ahead();
     llm->generate(system_prompt(), task_msgs, store.cfg.tools);
     task_msgs.push_back({Role::Assistant, "", 0, ""});
     task_gen = true;
@@ -1107,6 +1108,7 @@ struct App {
     todo_budget = budget;
     task_msgs = {{Role::User, prompt, 0, ""}};
     if (pausing) return park_task();
+    eye.drop_ahead();
     llm->generate(system, task_msgs, false, budget);
     task_msgs.push_back({Role::Assistant, "", 0, ""});
     task_gen = true;
@@ -1505,6 +1507,7 @@ struct App {
       src.swap(kept_src);
     }
     note_prompt(history, src);
+    eye.drop_ahead();
     llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
                   (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools);
     msgs.push_back({Role::Assistant, "", 0, ""});
@@ -2013,6 +2016,8 @@ struct App {
 
   void run_job(const std::string &status, std::function<void()> work, std::function<void()> done, bool stoppable = false) {
     llm->stop_warm();
+    if (!look_next) eye.drop_ahead();
+    look_next = false;
     job_cancel = false;
     job_pid = 0;
     eye.cancel = false;
@@ -3413,6 +3418,8 @@ struct App {
   // Last image description, reused when the same picture is sent with the same question.
   // Only the upload job touches these while it runs.
   std::string seen_key, seen_sum, seen_text;
+  static constexpr const char *kLookAsk = "Describe this image in detail and copy any visible text. Then answer this question about it: ";
+  bool look_next = false;  // the next job asks about the attached image
   bool pick_for_upload = false;
 
   void attach(const std::string &raw) {
@@ -3431,7 +3438,7 @@ struct App {
       if (!busy() && !task_id) {
         llm->stop_warm();
         if (seen_sum.empty() || bytes_of(path) > (50ll << 20) || file_sha256(path) != seen_sum)
-          eye.preload(vision.model, vision.mmproj, store.cfg.threads);
+          eye.preload(vision.model, vision.mmproj, store.cfg.threads, path, kLookAsk, vision.current_type().think);
       }
     }
     attachment = path;
@@ -3446,6 +3453,7 @@ struct App {
     std::string a = lower(arg);
     if (a == "cancel" || a == "clear" || a == "remove") {
       bool had = !attachment.empty();
+      eye.drop_ahead();
       attachment.clear();
       return notice(had ? "Removed the attachment." : "Nothing is attached.");
     }
@@ -3471,6 +3479,7 @@ struct App {
     bool think = image && vision.current_type().think;
     int threads = store.cfg.threads;
     std::string tmp = store.data_dir + "/upload-" + random_hex(4) + ".png";
+    look_next = image;
     run_job((image ? "looking at " : "reading ") + name + "...  (Esc to stop)", [=] {
       if (!image) {
         upload_text = read_document(path, upload_err);
@@ -3480,7 +3489,7 @@ struct App {
         upload_err = "That image is larger than 50 MB.";
         return;
       }
-      std::string q = "Describe this image in detail and copy any visible text. Then answer this question about it: " + ask;
+      std::string q = kLookAsk + ask;
       std::string sum = file_sha256(path, &job_cancel), key;
       if (!sum.empty()) {
         key = sum + (think ? "|k" : "|p");
@@ -6487,6 +6496,7 @@ struct App {
     theming = true;
     theme_want = w.substr(0, 100);
     stopped = false;
+    eye.drop_ahead();
     llm->generate(theme_prompt(), {{Role::User, "Design a theme for: " + theme_want, 0, ""}}, false, 400);
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
@@ -8311,6 +8321,7 @@ struct App {
     coding = true;
     stopped = false;
     ed_note.clear();
+    eye.drop_ahead();
     llm->generate("You are a careful coding assistant. Rewrite the given section of code as asked. Keep its indentation and style. "
                   "Output only the rewritten section in one fenced code block, with no explanation.",
                   {{Role::User, code_prompt(base_name(ed.path), before, sug_old, after, ask.substr(0, 1000)), 0, ""}}, false,
