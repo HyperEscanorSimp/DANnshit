@@ -259,7 +259,7 @@ bool VisionEngine::load_now(const std::string &model, const std::string &mmproj,
       v.model = llama_model_load_from_file(model.c_str(), mp);
     }
     if (!v.model) return fail("Could not load the model " + model);
-    int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+    int th = model_threads(threads);
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = std::min(4096, std::max(1024, llama_model_n_ctx_train(v.model)));
     cp.n_batch = 1024;

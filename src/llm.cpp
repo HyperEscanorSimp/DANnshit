@@ -22,6 +22,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -291,6 +292,31 @@ void release_mapped_pages(const std::string &path) {
 #endif
 }
 
+// Two threads on one core share its math units, so extra ones only add waiting.
+int model_threads(int wanted) {
+  if (wanted > 0) return wanted;
+  int logical = std::max(1, (int)std::thread::hardware_concurrency()), cores = 0;
+#ifdef _WIN32
+  DWORD bytes = 0;
+  GetLogicalProcessorInformation(nullptr, &bytes);
+  std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(bytes / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+  if (!info.empty() && GetLogicalProcessorInformation(info.data(), &bytes))
+    for (auto &i : info) cores += i.Relationship == RelationProcessorCore;
+#else
+  std::set<std::string> seen;
+  std::string line;
+  for (int i = 0;; i++) {
+    std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+    if (access(dir.c_str(), F_OK) != 0) break;
+    std::ifstream f(dir + "/topology/thread_siblings_list");
+    if (std::getline(f, line)) seen.insert(line);
+  }
+  cores = (int)seen.size();
+#endif
+  if (cores <= 0) cores = logical;
+  return std::max(1, std::min({8, cores, logical}));
+}
+
 std::string format_for(const llama_model *model, const std::string &path) {
   if (llama_model_chat_template(model, nullptr) || llama_model_chat_template(model, "tool_use")) return "";
   std::vector<std::string> names{path.substr(path.find_last_of('/') + 1)};
@@ -341,11 +367,14 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   cp.n_ubatch = 512;
   // Sliding-window layers only need the window, plus one batch, not the full context.
   cp.swa_full = false;
-  int hw = (int)std::thread::hardware_concurrency();
-  int th = cfg_.threads > 0 ? cfg_.threads : std::max(1, std::min(8, hw));
+  int th = model_threads(cfg_.threads);
   cp.n_threads = th;
   cp.n_threads_batch = th;
-  cp.abort_callback = [](void *d) { return static_cast<Llm *>(d)->cancel_.load(); };
+  tuner_ = ThreadTuner(mp.n_gpu_layers > 0 ? 1 : th);
+  cp.abort_callback = [](void *d) {
+    auto *l = static_cast<Llm *>(d);
+    return l->cancel_ && !l->finish_step_;
+  };
   cp.abort_callback_data = this;
   cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
   try {
@@ -422,6 +451,9 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
       llama_batch_ext_set_pos(batch_, idx, &p);
     }
     llama_batch_ext_set_output_logits(batch_, cnt - 1, true);
+    // A hybrid model cannot drop a half-finished token, and copying its state after every token slows long
+    // replies. Esc waits for the token instead.
+    finish_step_ = hybrid_ && cnt == 1;
     double t0 = now_s();
     try {
       if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) return false;
@@ -429,8 +461,9 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
       return false;
     }
     cached_.insert(cached_.end(), toks + off, toks + off + cnt);
-    if (hybrid_) checkpoint(roll_);
+    if (hybrid_ && cnt > 1) checkpoint(roll_);
     double dt = now_s() - t0;
+    if (cnt == 1 && tuner_.token(dt)) llama_set_n_threads(ctx_, tuner_.threads(), tuner_.threads());
     if (cnt >= 32 && dt > 0) prompt_rate_ = prompt_rate_ > 0 ? prompt_rate_ * 0.7 + cnt / dt * 0.3 : cnt / dt;
     if (prompt_left_ > 0) {
       prompt_left_ = std::max(0, prompt_left_ - cnt);

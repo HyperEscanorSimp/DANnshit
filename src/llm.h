@@ -1,6 +1,7 @@
 #pragma once
 #include "chat.h"
 #include "store.h"
+#include "threads.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -13,6 +14,9 @@
 struct llama_model;
 // The prompt format for a model without a chat template, or "" when it has its own.
 std::string format_for(const struct llama_model *model, const std::string &path);
+
+// Threads for running a model: `wanted`, or one per physical core up to 8 when it is 0.
+int model_threads(int wanted);
 
 // Drops file pages of a loaded model that the faster weight layout no longer needs.
 void release_mapped_pages(const std::string &path);
@@ -77,7 +81,7 @@ class Llm {
   std::string pending_load_, pending_format_, pending_system_;
   std::vector<Message> pending_history_;
   bool has_warm_ = false, has_gen_ = false, quit_ = false, pending_tools_ = false, pending_unload_ = false;
-  std::atomic<bool> cancel_{false};
+  std::atomic<bool> cancel_{false}, finish_step_{false};
   int wake_r_ = -1, wake_w_ = -1;
   std::atomic<LlmState> state_{LlmState::Empty};
   std::atomic<double> eta_end_{-1};  // when the current reply should finish, or -1
@@ -89,6 +93,7 @@ class Llm {
   double typical_ = 0;                     // usual reply length in tokens
   int prompt_left_ = 0;
   void update_eta(int done, int limit);
+  ThreadTuner tuner_;
   std::thread thread_;
 
   struct llama_model *model_ = nullptr;
@@ -104,7 +109,7 @@ class Llm {
     std::vector<uint8_t> data;
   };
   Snap base_, snap_, other_;  // system prompt prefix, latest prompt, and the previous conversation
-  Snap roll_;                 // latest finished tokens, restored when Esc stops a hybrid reply
+  Snap roll_;                 // latest finished prompt tokens, restored when Esc stops a hybrid model
   void checkpoint(Snap &s);
   std::string keep_file_, keep_id_;
   std::vector<int32_t> kept_;  // tokens of the prompt kept on disk

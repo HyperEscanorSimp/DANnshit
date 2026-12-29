@@ -21,6 +21,7 @@
 #include "brave.h"
 #include "editor.h"
 #include "upgrade.h"
+#include "threads.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -86,6 +87,29 @@ static void test_markers() {
   CHECK(join(air.render("A chat.", {&u, &bad, &bye}, false, false)) ==
         "<s>A chat.\nUSER: Hi\nASSISTANT: Hello</s>USER: Bye\nASSISTANT:");
   CHECK(join(air.render("A chat.", {&u, &empty, &bye}, false, false)).find("ASSISTANT: (no reply)</s>") != std::string::npos);
+}
+
+static void test_threads() {
+  // Seconds for `tokens` tokens when a token takes `all` with every core and `fewer` with one core left free.
+  auto run = [](ThreadTuner &t, int tokens, double all, double fewer) {
+    double sum = 0;
+    for (int i = 0; i < tokens; i++) {
+      double s = t.threads() == 4 ? all : fewer;
+      sum += s;
+      t.token(s);
+    }
+    return sum;
+  };
+  ThreadTuner t(4);
+  CHECK(run(t, 300, 1, 1.33) < 300 * 1.05);
+  CHECK(t.threads() == 4);
+  // Another program starts using a core, then stops.
+  CHECK(run(t, 300, 4.6, 1.4) < 300 * 1.4 * 1.15);
+  CHECK(t.threads() == 3);
+  run(t, 600, 1, 1.33);
+  CHECK(t.threads() == 4);
+  ThreadTuner one(1);
+  CHECK(run(one, 20, 1, 1) == 20 && one.threads() == 1);
 }
 
 static void sh(const std::string &c) {
@@ -1102,6 +1126,7 @@ int main() {
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_markers();
+  test_threads();
   test_todo();
   test_switch_model();
   test_done_actions();

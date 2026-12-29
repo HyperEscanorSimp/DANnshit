@@ -1,5 +1,6 @@
 #include "gpu.h"
 
+#include "llm.h"
 #include "models.h"
 #include "store.h"
 
@@ -204,7 +205,7 @@ int gpu_bench_main(int argc, char **argv) {
   llama_backend_init();
   std::string model = argv[2];
   int threads = std::atoi(argv[3]);
-  if (threads <= 0) threads = std::max(1, std::min(8, (int)sysconf(_SC_NPROCESSORS_ONLN)));
+  threads = model_threads(threads);
   set_gpu_layers(-1);
   int layers = gpu_layers_for(model);
   if (!layers) {
