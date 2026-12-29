@@ -1,5 +1,6 @@
 #pragma once
 #include "chat.h"
+#include "guess.h"
 #include "store.h"
 #include "threads.h"
 
@@ -76,6 +77,10 @@ class Llm {
   void unload();
   void emit(LlmEvent::Kind k, std::string t = "");
   bool decode(const int32_t *toks, int n, int pos);
+  // Decodes `toks` in one pass and keeps the output of each.
+  bool decode_each(const int32_t *toks, int n, int pos);
+  int guess_max_ = 0;     // most guessed tokens checked in one pass
+  double single_ = 0;     // usual seconds for one token
 
   Config cfg_;
   std::mutex mu_;

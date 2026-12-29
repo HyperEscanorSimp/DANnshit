@@ -12,6 +12,7 @@
 #include "todo.h"
 #include "update.h"
 #include "prebuilt.h"
+#include "guess.h"
 #include <thread>
 #include "web.h"
 #include "upload.h"
@@ -422,6 +423,31 @@ static void test_prebuilt(const std::string &dir) {
   CHECK(get(data + "/config") == "kept");
   fs::remove_all(root);
 #endif
+}
+
+static void test_guess() {
+  std::vector<int32_t> chat, out;
+  for (int i = 0; i < 40; i++) chat.push_back(100 + i);
+  TokenGuess g(8);
+  g.next(chat, 7, 8, out);
+  CHECK(out.empty());
+  for (int i = 0; i < 5; i++) chat.push_back(100 + i);
+  g.next(chat, 105, 8, out);
+  CHECK(out.empty());  // too short a match
+  for (int i = 5; i < 9; i++) chat.push_back(100 + i);
+  g.next(chat, 109, 8, out);
+  CHECK(out.size() == 6 && out[0] == 110 && out[5] == 115);
+  g.next(chat, 109, 2, out);
+  CHECK(out.size() == 2);
+  g.result(6, 6, 0.2, 0.1);
+  g.next(chat, 109, 20, out);
+  CHECK(out.size() == 8);
+  g.result(8, 0, 0.2, 0.1);
+  g.next(chat, 109, 8, out);
+  CHECK(out.empty());
+  TokenGuess off(0);
+  off.next(chat, 109, 8, out);
+  CHECK(out.empty());
 }
 
 static void test_todo() {
@@ -1336,6 +1362,7 @@ int main() {
   test_done_actions();
   test_edit_tool(dir);
   test_build_progress();
+  test_guess();
   test_prebuilt(dir);
   test_update(dir);
   test_peers(dir);

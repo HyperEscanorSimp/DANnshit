@@ -397,6 +397,9 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   };
   cp.abort_callback_data = this;
   cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
+  // On the CPU several guessed tokens can be checked in one pass. Hybrid models need snapshots to undo wrong guesses.
+  const int kGuess = 8;
+  if (!mp.n_gpu_layers) cp.n_rs_seq = kGuess;
   // Older models such as Llama 2 7B need over 2 GB for a 4096-token chat. Halve that with 8-bit entries.
   const ggml_type kv_type = cp.type_k;
   double kv = 4.0 * cp.n_ctx * llama_model_n_layer(model_) * llama_model_n_embd(model_) *
@@ -415,6 +418,7 @@ void Llm::do_load(const std::string &path, const std::string &format) {
     llama_model_free(model_);
     to_cpu(mp);
     cp.offload_kqv = cp.op_offload = false;
+    cp.n_rs_seq = kGuess;
     model_ = llama_model_load_from_file(path.c_str(), mp);
     if (!model_) return fail("Could not load model: " + path);
     ctx_ = llama_init_from_model(model_, cp);
@@ -434,6 +438,8 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   }
   batch_ = llama_batch_ext_init(ctx_);
   hybrid_ = llama_model_is_hybrid(model_) || llama_model_is_recurrent(model_);
+  guess_max_ = mp.n_gpu_layers > 0 ? 0 : hybrid_ ? std::min(kGuess, (int)llama_n_rs_seq(ctx_)) : kGuess;
+  single_ = 0;
 
   auto tmpl = [&](const char *name) {
     const char *t = llama_model_chat_template(model_, name);
@@ -492,6 +498,7 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
     cached_.insert(cached_.end(), toks + off, toks + off + cnt);
     if (hybrid_ && cnt > 1) checkpoint(roll_);
     double dt = now_s() - t0;
+    if (cnt == 1 && dt > 0) single_ = single_ > 0 ? single_ * 0.8 + dt * 0.2 : dt;
     if (cnt == 1 && tuner_.token(dt)) llama_set_n_threads(ctx_, tuner_.threads(), tuner_.threads());
     if (cnt >= 32 && dt > 0) prompt_rate_ = prompt_rate_ > 0 ? prompt_rate_ * 0.7 + cnt / dt * 0.3 : cnt / dt;
     if (prompt_left_ > 0) {
@@ -500,6 +507,22 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
     }
   }
   return true;
+}
+
+bool Llm::decode_each(const int32_t *toks, int n, int pos) {
+  llama_batch_ext_clear(batch_);
+  for (int i = 0; i < n; i++) {
+    int idx = llama_batch_ext_add_token(batch_, 0, toks[i]);
+    llama_pos p = pos + i;
+    llama_batch_ext_set_pos(batch_, idx, &p);
+    llama_batch_ext_set_output_logits(batch_, idx, true);
+  }
+  finish_step_ = true;  // a few tokens at most, and the cache stays whole
+  try {
+    return llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) == 0;
+  } catch (...) {
+    return false;
+  }
 }
 
 static void tokenize(const llama_vocab *v, const std::string &s, bool special, std::vector<llama_token> &out) {
@@ -714,6 +737,8 @@ void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> hi
 // Keeps the first n tokens of the chat, or returns false when they have to be read again.
 bool Llm::rewind(size_t n) {
   llama_memory_t mem = llama_get_memory(ctx_);
+  // Snapshots for guessed tokens are only used while a reply is written.
+  if (hybrid_ && guess_max_ > 0 && n < cached_.size()) return false;
   // Sliding-window layers reuse old slots, and seq_rm reports success even when tokens they still need are gone.
   llama_pos window = llama_model_n_swa(model_), first = llama_memory_seq_pos_min(mem, 0);
   if (!hybrid_ && window > 0 && first > std::max(0, (llama_pos)n - window)) return false;
@@ -1012,6 +1037,19 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   update_eta(0, limit);
   double g0 = now_s(), eta_at = g0;
   int i = 0;
+  TokenGuess guess(guess_max_);
+  std::vector<llama_token> pass;  // the token being decoded, then guesses after it
+  int at = 0;                     // index in `pass` of the next guessed token
+  double took = 0;
+  auto settle = [&](bool whole) {
+    if (pass.empty()) return true;
+    int kept = at - 1, tried = (int)pass.size() - 1;
+    if (whole) guess.result(tried, kept, took, single_);
+    pass.clear();
+    if (kept == tried) return true;
+    cached_.resize(cached_.size() - (tried - kept));
+    return llama_memory_seq_rm(mem, 0, (llama_pos)cached_.size(), -1);
+  };
   for (; i < limit && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
     double now = now_s();
     if (i > 0 && (i % 8 == 0 || now - eta_at > 1)) {
@@ -1019,7 +1057,11 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       update_eta(i, limit);
       eta_at = now;
     }
-    llama_token tok = llama_sampler_sample(smpl_, ctx_, -1);
+    llama_token tok = llama_sampler_sample(smpl_, ctx_, pass.empty() ? -1 : at - 1);
+    if (!pass.empty()) {
+      if (at < (int)pass.size() && pass[at] == tok) at++;
+      else if (!settle(true)) return fail();
+    }
     if (llama_vocab_is_eog(vocab, tok)) break;
     std::string piece = piece_of(vocab, tok, false);
     if (piece.empty()) {
@@ -1051,7 +1093,24 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
         break;
     }
     if (stop.stopped()) break;
+    if (!pass.empty()) continue;  // already decoded as a guess
+    if (guess_max_ > 0 && single_ > 0 && i > 0) {
+      guess.next(cached_, tok, std::min(limit - i - 1, n_ctx - 2 - (int)cached_.size()), pass);
+      if (!pass.empty()) {
+        pass.insert(pass.begin(), tok);
+        double t0 = now_s();
+        if (!decode_each(pass.data(), (int)pass.size(), (int)cached_.size())) return fail();
+        took = now_s() - t0;
+        cached_.insert(cached_.end(), pass.begin(), pass.end());
+        at = 1;
+        continue;
+      }
+    }
     if (!decode(&tok, 1, (int)cached_.size())) return fail();
+  }
+  if (!pass.empty()) {
+    at--;  // the token the reply ended on is not kept, as in a single pass
+    if (!settle(false)) return fail();
   }
   std::string rest = stop.rest();
   if (!rest.empty()) emit(LlmEvent::Piece, rest);
