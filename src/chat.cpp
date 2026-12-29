@@ -130,6 +130,8 @@ struct ChatTemplate::Impl {
     std::vector<PromptPart> parts;
   };
   std::vector<Saved> recent;
+  // Rendered prompts of a few chats that were left, kept after later renders replace the latest turn.
+  std::vector<Saved> left;
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -258,6 +260,26 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
       same = impl_->roles[i] == turns[i]->role && impl_->texts[i] == turns[i]->text;
     if (same && impl_->roles.back() == turns.back()->role) {
       if (impl_->texts.back() == turns.back()->text) return impl_->parts;
+      // Opening replaces the last turn to probe the prompt. Keep this chat's render for when it is opened again.
+      bool kept = false;
+      for (size_t i = 0; i < impl_->left.size(); i++) {
+        auto &saved = impl_->left[i];
+        kept |= saved.system == impl_->system && saved.tools == impl_->tools && saved.think == impl_->think &&
+                saved.flags == impl_->chat_flags && saved.roles == impl_->roles && saved.texts == impl_->texts;
+        if (kept) {
+          if (i + 1 != impl_->left.size()) {
+            Impl::Saved item = std::move(impl_->left[i]);
+            impl_->left.erase(impl_->left.begin() + (long)i);
+            impl_->left.push_back(std::move(item));
+          }
+          break;
+        }
+      }
+      if (!kept) {
+        if (impl_->left.size() == 4) impl_->left.erase(impl_->left.begin());
+        impl_->left.push_back({impl_->system, impl_->tools, impl_->think, impl_->chat_flags, impl_->roles, impl_->texts,
+                               impl_->parts});
+      }
       size_t last = impl_->parts.size();
       while (last > 0 && !impl_->parts[last - 1].input) last--;
       if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back()) {
@@ -280,6 +302,38 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     impl_->have = true;
     save_head();
     return impl_->parts;
+  }
+  // Reopening a chat that was left earlier can reuse its render when its messages have not changed.
+  for (size_t n = 0; n < impl_->left.size(); n++) {
+    auto &saved = impl_->left[n];
+    if (saved.system == system && saved.tools == tools && saved.think == think && saved.flags == chat_tools &&
+        same_turns(saved.roles, saved.texts)) {
+      if (impl_->have) {
+        impl_->prev_have = true;
+        impl_->prev_system = std::move(impl_->system);
+        impl_->prev_tools = impl_->tools;
+        impl_->prev_think = impl_->think;
+        impl_->prev_flags = impl_->chat_flags;
+        impl_->prev_roles = std::move(impl_->roles);
+        impl_->prev_texts = std::move(impl_->texts);
+        impl_->prev_parts = std::move(impl_->parts);
+      }
+      impl_->have = true;
+      impl_->system = saved.system;
+      impl_->tools = saved.tools;
+      impl_->think = saved.think;
+      impl_->chat_flags = saved.flags;
+      impl_->roles = saved.roles;
+      impl_->texts = saved.texts;
+      impl_->parts = saved.parts;
+      if (n + 1 != impl_->left.size()) {
+        Impl::Saved item = std::move(impl_->left[n]);
+        impl_->left.erase(impl_->left.begin() + (long)n);
+        impl_->left.push_back(std::move(item));
+      }
+      save_head();
+      return impl_->parts;
+    }
   }
   // A retried reply can reuse an earlier render when the chat has not changed.
   for (auto &saved : impl_->recent) {
