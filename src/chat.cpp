@@ -94,6 +94,20 @@ json message(const Tmpl &t, const char *role, const std::string &content) {
   return m;
 }
 
+// Whether two renders hold the same text with the same parts marked as conversation.
+bool same_render(const std::vector<PromptPart> &a, const std::vector<PromptPart> &b) {
+  size_t i = 0, j = 0, x = 0, y = 0;
+  for (;;) {
+    while (i < a.size() && x == a[i].text.size()) i++, x = 0;
+    while (j < b.size() && y == b[j].text.size()) j++, y = 0;
+    if (i == a.size() || j == b.size()) return i == a.size() && j == b.size();
+    if (a[i].input != b[j].input) return false;
+    size_t n = std::min(a[i].text.size() - x, b[j].text.size() - y);
+    if (a[i].text.compare(x, n, b[j].text, y, n) != 0) return false;
+    x += n, y += n;
+  }
+}
+
 }  // namespace
 
 struct ChatTemplate::Impl {
@@ -139,6 +153,9 @@ struct ChatTemplate::Impl {
   std::vector<Saved> recent;
   // Rendered prompts of a few chats that were left, kept after later renders replace the latest turn.
   std::vector<Saved> left;
+  // How each way of reusing part of a render has done with this template: uses checked so far, or -1 if it was wrong.
+  enum Way { kSwap, kDrop, kResend, kGrow, kHead };
+  std::map<int, int> trust;
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "airoboros", "llama2", "mistral", "zephyr"};
@@ -313,167 +330,6 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     impl_->head_role = turns[0]->role;
     impl_->head_parts.assign(impl_->parts.begin(), impl_->parts.begin() + (long)at);
   };
-  // The next prompt often changes only the latest turn. Keep the rendered start when that text is its own part.
-  if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
-      impl_->chat_flags == chat_tools && !turns.empty() && impl_->roles.size() == turns.size()) {
-    bool same = true;
-    for (size_t i = 0; i + 1 < turns.size() && same; i++)
-      same = impl_->roles[i] == turns[i]->role && impl_->texts[i] == turns[i]->text;
-    if (same && impl_->roles.back() == turns.back()->role) {
-      if (impl_->texts.back() == turns.back()->text) return impl_->parts;
-      // Opening replaces the last turn to probe the prompt. Keep this chat's render for when it is opened again.
-      bool kept = false;
-      for (size_t i = 0; i < impl_->left.size(); i++) {
-        auto &saved = impl_->left[i];
-        kept |= saved.system == impl_->system && saved.tools == impl_->tools && saved.think == impl_->think &&
-                saved.flags == impl_->chat_flags && saved.roles == impl_->roles && saved.texts == impl_->texts;
-        if (kept) {
-          if (i + 1 != impl_->left.size()) {
-            Impl::Saved item = std::move(impl_->left[i]);
-            impl_->left.erase(impl_->left.begin() + (long)i);
-            impl_->left.push_back(std::move(item));
-          }
-          break;
-        }
-      }
-      if (!kept) {
-        if (impl_->left.size() == 4) impl_->left.erase(impl_->left.begin());
-        impl_->left.push_back({impl_->system, impl_->tools, impl_->think, impl_->chat_flags, impl_->roles, impl_->texts,
-                               impl_->parts});
-      }
-      size_t last = impl_->parts.size();
-      while (last > 0 && !impl_->parts[last - 1].input) last--;
-      const std::string &next = turns.back()->text;
-      // Templates may trim the text, so only text without outer spaces is swapped in place.
-      if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back() && !next.empty() &&
-          (unsigned char)next.front() > ' ' && (unsigned char)next.back() > ' ') {
-        impl_->parts[last - 1].text = turns.back()->text;
-        impl_->texts.back() = turns.back()->text;
-        return impl_->parts;
-      }
-    }
-  }
-  // Reopening the previous chat can reuse its render when its messages have not changed.
-  if (impl_->prev_have && impl_->prev_system == system && impl_->prev_tools == tools && impl_->prev_think == think &&
-      impl_->prev_flags == chat_tools && same_turns(impl_->prev_roles, impl_->prev_texts)) {
-    std::swap(impl_->system, impl_->prev_system);
-    std::swap(impl_->tools, impl_->prev_tools);
-    std::swap(impl_->think, impl_->prev_think);
-    std::swap(impl_->chat_flags, impl_->prev_flags);
-    impl_->roles.swap(impl_->prev_roles);
-    impl_->texts.swap(impl_->prev_texts);
-    impl_->parts.swap(impl_->prev_parts);
-    impl_->have = true;
-    save_head();
-    return impl_->parts;
-  }
-  // Reopening a chat that was left earlier can reuse its render when its messages have not changed.
-  for (size_t n = 0; n < impl_->left.size(); n++) {
-    auto &saved = impl_->left[n];
-    if (saved.system == system && saved.tools == tools && saved.think == think && saved.flags == chat_tools &&
-        same_turns(saved.roles, saved.texts)) {
-      if (impl_->have) {
-        impl_->prev_have = true;
-        impl_->prev_system = std::move(impl_->system);
-        impl_->prev_tools = impl_->tools;
-        impl_->prev_think = impl_->think;
-        impl_->prev_flags = impl_->chat_flags;
-        impl_->prev_roles = std::move(impl_->roles);
-        impl_->prev_texts = std::move(impl_->texts);
-        impl_->prev_parts = std::move(impl_->parts);
-      }
-      impl_->have = true;
-      impl_->system = saved.system;
-      impl_->tools = saved.tools;
-      impl_->think = saved.think;
-      impl_->chat_flags = saved.flags;
-      impl_->roles = saved.roles;
-      impl_->texts = saved.texts;
-      impl_->parts = saved.parts;
-      if (n + 1 != impl_->left.size()) {
-        Impl::Saved item = std::move(impl_->left[n]);
-        impl_->left.erase(impl_->left.begin() + (long)n);
-        impl_->left.push_back(std::move(item));
-      }
-      save_head();
-      return impl_->parts;
-    }
-  }
-  // A retried reply can reuse an earlier render when the chat has not changed.
-  for (auto &saved : impl_->recent) {
-    if (saved.system == system && saved.tools == tools && saved.think == think && saved.flags == chat_tools &&
-        same_turns(saved.roles, saved.texts)) {
-      if (impl_->have) {
-        impl_->prev_have = true;
-        impl_->prev_system = std::move(impl_->system);
-        impl_->prev_tools = impl_->tools;
-        impl_->prev_think = impl_->think;
-        impl_->prev_flags = impl_->chat_flags;
-        impl_->prev_roles = std::move(impl_->roles);
-        impl_->prev_texts = std::move(impl_->texts);
-        impl_->prev_parts = std::move(impl_->parts);
-      }
-      impl_->have = true;
-      impl_->system = saved.system;
-      impl_->tools = saved.tools;
-      impl_->think = saved.think;
-      impl_->chat_flags = saved.flags;
-      impl_->roles = saved.roles;
-      impl_->texts = saved.texts;
-      impl_->parts = saved.parts;
-      save_head();
-      return impl_->parts;
-    }
-  }
-  // Dropping older turns keeps the rendered header and the unchanged tail.
-  auto reuse_tail = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts,
-                        const std::vector<PromptPart> &parts) {
-    if (turns.empty() || roles.size() <= turns.size() || texts.size() != roles.size() || roles[0] != turns[0]->role)
-      return false;
-    size_t drop = roles.size() - turns.size();
-    for (size_t i = 0; i < turns.size(); i++)
-      if (roles[drop + i] != turns[i]->role || texts[drop + i] != turns[i]->text) return false;
-    auto shown_at = [&](size_t i) {
-      if (roles[i] != Role::Assistant) return texts[i];
-      size_t end = texts[i].find("</think>");
-      return end == std::string::npos ? texts[i] : trim(texts[i].substr(end + 8));
-    };
-    std::vector<size_t> at(roles.size(), parts.size());
-    size_t from = 0;
-    for (size_t i = 0; i < roles.size(); i++) {
-      std::string want = shown_at(i);
-      size_t found = parts.size();
-      for (size_t p = from; p < parts.size(); p++)
-        if (parts[p].input && parts[p].text == want) {
-          found = p;
-          break;
-        }
-      if (found == parts.size()) return false;
-      at[i] = found;
-      from = found + 1;
-    }
-    std::vector<PromptPart> out(parts.begin(), parts.begin() + (long)at[0]);
-    out.insert(out.end(), parts.begin() + (long)at[drop], parts.end());
-    remember(std::move(out));
-    save_head();
-    return true;
-  };
-  auto same_setup = [&](const std::string &saved_system, bool saved_tools, bool saved_think, int saved_flags) {
-    return saved_system == system && saved_tools == tools && saved_think == think && saved_flags == chat_tools;
-  };
-  if (impl_->have && same_setup(impl_->system, impl_->tools, impl_->think, impl_->chat_flags) &&
-      reuse_tail(impl_->roles, impl_->texts, impl_->parts))
-    return impl_->parts;
-  if (impl_->prev_have && same_setup(impl_->prev_system, impl_->prev_tools, impl_->prev_think, impl_->prev_flags) &&
-      reuse_tail(impl_->prev_roles, impl_->prev_texts, impl_->prev_parts))
-    return impl_->parts;
-  for (auto &saved : impl_->left)
-    if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && reuse_tail(saved.roles, saved.texts, saved.parts))
-      return impl_->parts;
-  for (auto &saved : impl_->recent)
-    if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && reuse_tail(saved.roles, saved.texts, saved.parts))
-      return impl_->parts;
-
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
   bool python = t->src.find("List of tools: [") != std::string::npos;
   bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
@@ -557,12 +413,208 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     return out;
   };
 
+  // Some templates move the system text, tools or reasoning around as a chat grows. Each shortcut is
+  // compared with a full render the first times it is used, and dropped if it ever differs.
+  // Reasoning in replies is checked apart, because some templates keep it only in the latest reply.
+  int reasoned = 0;
+  bool latest = true;
+  for (size_t i = turns.size(); i-- > 0;) {
+    if (turns[i]->role != Role::Assistant) continue;
+    if (turns[i]->text.find("</think>") != std::string::npos) reasoned |= latest ? 2 : 1;
+    latest = false;
+  }
+  auto trusted = [&](Impl::Way way) -> int & {
+    return impl_->trust[((chat_tools * 4 + tools * 2 + think) * 4 + reasoned) * 8 + way];
+  };
+  auto allowed = [&](Impl::Way way) { return trusted(way) >= 0; };
+  auto accept = [&](Impl::Way way, std::vector<PromptPart> out) {
+    int &seen = trusted(way);
+    if (seen < 2) {
+      try {
+        auto full = build(native_tools, turns);
+        if (same_render(out, full)) seen++;
+        else seen = -1, out = std::move(full);
+      } catch (const std::exception &) {
+        seen = -1;
+        return false;
+      }
+    }
+    remember(std::move(out));
+    save_head();
+    return true;
+  };
+
+  // The next prompt often changes only the latest turn. Keep the rendered start when that text is its own part.
+  if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
+      impl_->chat_flags == chat_tools && !turns.empty() && impl_->roles.size() == turns.size()) {
+    bool same = true;
+    for (size_t i = 0; i + 1 < turns.size() && same; i++)
+      same = impl_->roles[i] == turns[i]->role && impl_->texts[i] == turns[i]->text;
+    if (same && impl_->roles.back() == turns.back()->role) {
+      if (impl_->texts.back() == turns.back()->text) return impl_->parts;
+      // Opening replaces the last turn to probe the prompt. Keep this chat's render for when it is opened again.
+      bool kept = false;
+      for (size_t i = 0; i < impl_->left.size(); i++) {
+        auto &saved = impl_->left[i];
+        kept |= saved.system == impl_->system && saved.tools == impl_->tools && saved.think == impl_->think &&
+                saved.flags == impl_->chat_flags && saved.roles == impl_->roles && saved.texts == impl_->texts;
+        if (kept) {
+          if (i + 1 != impl_->left.size()) {
+            Impl::Saved item = std::move(impl_->left[i]);
+            impl_->left.erase(impl_->left.begin() + (long)i);
+            impl_->left.push_back(std::move(item));
+          }
+          break;
+        }
+      }
+      if (!kept) {
+        if (impl_->left.size() == 4) impl_->left.erase(impl_->left.begin());
+        impl_->left.push_back({impl_->system, impl_->tools, impl_->think, impl_->chat_flags, impl_->roles, impl_->texts,
+                               impl_->parts});
+      }
+      size_t last = impl_->parts.size();
+      while (last > 0 && !impl_->parts[last - 1].input) last--;
+      const std::string &next = turns.back()->text;
+      // Templates may trim the text, so only text without outer spaces is swapped in place.
+      if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back() && !next.empty() &&
+          (unsigned char)next.front() > ' ' && (unsigned char)next.back() > ' ' && allowed(Impl::kSwap)) {
+        if (trusted(Impl::kSwap) < 2) {
+          auto out = impl_->parts;
+          out[last - 1].text = next;
+          if (accept(Impl::kSwap, std::move(out))) return impl_->parts;
+        } else {
+          impl_->parts[last - 1].text = next;
+          impl_->texts.back() = next;
+          return impl_->parts;
+        }
+      }
+    }
+  }
+  // Reopening the previous chat can reuse its render when its messages have not changed.
+  if (impl_->prev_have && impl_->prev_system == system && impl_->prev_tools == tools && impl_->prev_think == think &&
+      impl_->prev_flags == chat_tools && same_turns(impl_->prev_roles, impl_->prev_texts)) {
+    std::swap(impl_->system, impl_->prev_system);
+    std::swap(impl_->tools, impl_->prev_tools);
+    std::swap(impl_->think, impl_->prev_think);
+    std::swap(impl_->chat_flags, impl_->prev_flags);
+    impl_->roles.swap(impl_->prev_roles);
+    impl_->texts.swap(impl_->prev_texts);
+    impl_->parts.swap(impl_->prev_parts);
+    impl_->have = true;
+    save_head();
+    return impl_->parts;
+  }
+  // Reopening a chat that was left earlier can reuse its render when its messages have not changed.
+  for (size_t n = 0; n < impl_->left.size(); n++) {
+    auto &saved = impl_->left[n];
+    if (saved.system == system && saved.tools == tools && saved.think == think && saved.flags == chat_tools &&
+        same_turns(saved.roles, saved.texts)) {
+      if (impl_->have) {
+        impl_->prev_have = true;
+        impl_->prev_system = std::move(impl_->system);
+        impl_->prev_tools = impl_->tools;
+        impl_->prev_think = impl_->think;
+        impl_->prev_flags = impl_->chat_flags;
+        impl_->prev_roles = std::move(impl_->roles);
+        impl_->prev_texts = std::move(impl_->texts);
+        impl_->prev_parts = std::move(impl_->parts);
+      }
+      impl_->have = true;
+      impl_->system = saved.system;
+      impl_->tools = saved.tools;
+      impl_->think = saved.think;
+      impl_->chat_flags = saved.flags;
+      impl_->roles = saved.roles;
+      impl_->texts = saved.texts;
+      impl_->parts = saved.parts;
+      if (n + 1 != impl_->left.size()) {
+        Impl::Saved item = std::move(impl_->left[n]);
+        impl_->left.erase(impl_->left.begin() + (long)n);
+        impl_->left.push_back(std::move(item));
+      }
+      save_head();
+      return impl_->parts;
+    }
+  }
+  // A retried reply can reuse an earlier render when the chat has not changed.
+  for (auto &saved : impl_->recent) {
+    if (saved.system == system && saved.tools == tools && saved.think == think && saved.flags == chat_tools &&
+        same_turns(saved.roles, saved.texts)) {
+      if (impl_->have) {
+        impl_->prev_have = true;
+        impl_->prev_system = std::move(impl_->system);
+        impl_->prev_tools = impl_->tools;
+        impl_->prev_think = impl_->think;
+        impl_->prev_flags = impl_->chat_flags;
+        impl_->prev_roles = std::move(impl_->roles);
+        impl_->prev_texts = std::move(impl_->texts);
+        impl_->prev_parts = std::move(impl_->parts);
+      }
+      impl_->have = true;
+      impl_->system = saved.system;
+      impl_->tools = saved.tools;
+      impl_->think = saved.think;
+      impl_->chat_flags = saved.flags;
+      impl_->roles = saved.roles;
+      impl_->texts = saved.texts;
+      impl_->parts = saved.parts;
+      save_head();
+      return impl_->parts;
+    }
+  }
+  // Dropping older turns keeps the rendered header and the unchanged tail.
+  auto reuse_tail = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts,
+                        const std::vector<PromptPart> &parts) {
+    if (!allowed(Impl::kDrop) || turns.empty() || roles.size() <= turns.size() || texts.size() != roles.size() || roles[0] != turns[0]->role)
+      return false;
+    size_t drop = roles.size() - turns.size();
+    for (size_t i = 0; i < turns.size(); i++)
+      if (roles[drop + i] != turns[i]->role || texts[drop + i] != turns[i]->text) return false;
+    auto shown_at = [&](size_t i) {
+      if (roles[i] != Role::Assistant) return texts[i];
+      size_t end = texts[i].find("</think>");
+      return end == std::string::npos ? texts[i] : trim(texts[i].substr(end + 8));
+    };
+    std::vector<size_t> at(roles.size(), parts.size());
+    size_t from = 0;
+    for (size_t i = 0; i < roles.size(); i++) {
+      std::string want = shown_at(i);
+      size_t found = parts.size();
+      for (size_t p = from; p < parts.size(); p++)
+        if (parts[p].input && parts[p].text == want) {
+          found = p;
+          break;
+        }
+      if (found == parts.size()) return false;
+      at[i] = found;
+      from = found + 1;
+    }
+    std::vector<PromptPart> out(parts.begin(), parts.begin() + (long)at[0]);
+    out.insert(out.end(), parts.begin() + (long)at[drop], parts.end());
+    return accept(Impl::kDrop, std::move(out));
+  };
+  auto same_setup = [&](const std::string &saved_system, bool saved_tools, bool saved_think, int saved_flags) {
+    return saved_system == system && saved_tools == tools && saved_think == think && saved_flags == chat_tools;
+  };
+  if (impl_->have && same_setup(impl_->system, impl_->tools, impl_->think, impl_->chat_flags) &&
+      reuse_tail(impl_->roles, impl_->texts, impl_->parts))
+    return impl_->parts;
+  if (impl_->prev_have && same_setup(impl_->prev_system, impl_->prev_tools, impl_->prev_think, impl_->prev_flags) &&
+      reuse_tail(impl_->prev_roles, impl_->prev_texts, impl_->prev_parts))
+    return impl_->parts;
+  for (auto &saved : impl_->left)
+    if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && reuse_tail(saved.roles, saved.texts, saved.parts))
+      return impl_->parts;
+  for (auto &saved : impl_->recent)
+    if (same_setup(saved.system, saved.tools, saved.think, saved.flags) && reuse_tail(saved.roles, saved.texts, saved.parts))
+      return impl_->parts;
+
   // Sending the last user message again can keep an earlier render of the same turns,
   // even after another prompt replaced the current one. Only that message is rendered.
-  if (turns.size() > 1 && turns.back()->role == Role::User) {
+  if (turns.size() > 1 && turns.back()->role == Role::User && allowed(Impl::kResend)) {
     auto resend = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts,
                       const std::vector<PromptPart> &parts) {
-      if (roles.size() != turns.size() || roles.back() != Role::User) return false;
+      if (!allowed(Impl::kResend) || roles.size() != turns.size() || roles.back() != Role::User) return false;
       for (size_t i = 0; i + 1 < turns.size(); i++)
         if (roles[i] != turns[i]->role || texts[i] != turns[i]->text) return false;
       size_t at = parts.size();
@@ -596,9 +648,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
           if (!equal(before[b + i], parts[at + i])) return false;
         std::vector<PromptPart> out(parts.begin(), parts.begin() + (long)at);
         out.insert(out.end(), after.begin() + (long)a, after.end());
-        remember(std::move(out));
-        save_head();
-        return true;
+        return accept(Impl::kResend, std::move(out));
       } catch (const std::exception &) {
         return false;
       }
@@ -621,7 +671,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
   // The last user turn and anything after it are rendered again, because some templates
   // rewrite that assistant reply once a later user turn arrives.
   if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
-      impl_->chat_flags == chat_tools && turns.size() > impl_->roles.size()) {
+      impl_->chat_flags == chat_tools && turns.size() > impl_->roles.size() && allowed(Impl::kGrow)) {
     bool prefix = true;
     for (size_t i = 0; i < impl_->roles.size() && prefix; i++)
       prefix = impl_->roles[i] == turns[i]->role && impl_->texts[i] == turns[i]->text;
@@ -663,15 +713,8 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
           return true;
         };
         // The saved header already has the system text and tools, so the new tail can omit them.
-        if (tools && head_matches() && splice(false)) {
-          remember(std::move(out));
-          save_head();
-          return impl_->parts;
-        }
-        if (splice(true)) {
-          remember(std::move(out));
-          save_head();
-          return impl_->parts;
+        if ((tools && head_matches() && splice(false)) || splice(true)) {
+          if (accept(Impl::kGrow, std::move(out))) return impl_->parts;
         }
       } catch (const std::exception &) {
       }
@@ -680,15 +723,13 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
 
   try {
     // A later prompt with the same system text and tools can keep the rendered header.
-    if (tools && head_matches()) {
+    if (tools && head_matches() && allowed(Impl::kHead)) {
       auto bare = build(native_tools, turns, false);
       size_t at = header_cut(bare);
       if (at && at < bare.size()) {
         std::vector<PromptPart> out = impl_->head_parts;
         out.insert(out.end(), bare.begin() + (long)at, bare.end());
-        remember(std::move(out));
-        save_head();
-        return impl_->parts;
+        if (accept(Impl::kHead, std::move(out))) return impl_->parts;
       }
     }
     remember(build(native_tools, turns));

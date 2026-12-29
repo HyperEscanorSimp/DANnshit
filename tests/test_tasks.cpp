@@ -1353,6 +1353,40 @@ int main() {
         }
       }
   }
+  {
+    // Templates that put the system text in the last user turn, or extra text in the first one.
+    const char *odd[] = {
+        "{% set sys = messages[0].content %}{% for m in messages[1:] %}{% if m.role == 'user' %}[INST]"
+        "{% if loop.last %}{{ sys + '\\n\\n' }}{% endif %}{{ m.content }}[/INST]{% else %}{{ m.content }}</s>{% endif %}{% endfor %}",
+        "<system>{{ messages[0].content }}</s>{% for m in messages[1:] %}{% if loop.first %}<user>Extra. {{ m.content }}</s>"
+        "{% else %}<{{ m.role }}>{{ m.content }}</s>{% endif %}{% endfor %}<assistant>"};
+    std::vector<Message> ms;
+    for (int i = 0; i < 16; i++) ms.push_back({i % 2 ? Role::Assistant : Role::User, "turn " + std::to_string(i), 0, ""});
+    Message probe{Role::User, "z", 0, ""};
+    auto span = [&](int a, int b) {
+      std::vector<const Message *> v;
+      for (int i = a; i < b; i++) v.push_back(&ms[i]);
+      return v;
+    };
+    for (const char *src : odd)
+      for (bool tools : {false, true}) {
+        ChatTemplate c(src, "", "<s>", "</s>");
+        auto same = [&](const std::vector<const Message *> &v) {
+          ChatTemplate want(src, "", "<s>", "</s>");
+          CHECK(join(c.render("S", v, tools, false)) == join(want.render("S", v, tools, false)));
+        };
+        for (int k = 1; k <= 9; k += 2) {
+          same(span(0, k));
+          auto v = span(0, k);
+          v.back() = &probe;
+          same(v);
+        }
+        same(span(2, 9));
+        same(span(4, 9));
+        same(span(10, 13));
+        same(span(12, 15));
+      }
+  }
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_markers();
