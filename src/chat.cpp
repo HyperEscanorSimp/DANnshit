@@ -105,6 +105,14 @@ struct ChatTemplate::Impl {
   std::vector<Role> roles;
   std::vector<std::string> texts;
   std::vector<PromptPart> parts;
+  // Rendered prompt of the chat opened before this one.
+  bool prev_have = false;
+  std::string prev_system;
+  bool prev_tools = false, prev_think = false;
+  int prev_flags = 0;
+  std::vector<Role> prev_roles;
+  std::vector<std::string> prev_texts;
+  std::vector<PromptPart> prev_parts;
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -148,7 +156,23 @@ ChatTemplate::~ChatTemplate() = default;
 
 std::vector<PromptPart> ChatTemplate::render(const std::string &system, const std::vector<const Message *> &turns,
                                              bool tools, bool think, int chat_tools) {
+  auto same_turns = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts) {
+    if (roles.size() != turns.size() || texts.size() != turns.size()) return false;
+    for (size_t i = 0; i < turns.size(); i++)
+      if (roles[i] != turns[i]->role || texts[i] != turns[i]->text) return false;
+    return true;
+  };
   auto remember = [&](std::vector<PromptPart> out) {
+    if (impl_->have) {
+      impl_->prev_have = true;
+      impl_->prev_system = std::move(impl_->system);
+      impl_->prev_tools = impl_->tools;
+      impl_->prev_think = impl_->think;
+      impl_->prev_flags = impl_->chat_flags;
+      impl_->prev_roles = std::move(impl_->roles);
+      impl_->prev_texts = std::move(impl_->texts);
+      impl_->prev_parts = std::move(impl_->parts);
+    }
     impl_->have = true;
     impl_->system = system;
     impl_->tools = tools;
@@ -157,8 +181,8 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     impl_->roles.clear();
     impl_->texts.clear();
     for (const Message *m : turns) impl_->roles.push_back(m->role), impl_->texts.push_back(m->text);
-    impl_->parts = out;
-    return out;
+    impl_->parts = std::move(out);
+    return impl_->parts;
   };
   // The next prompt often changes only the latest turn. Keep the rendered start when that text is its own part.
   if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
@@ -176,6 +200,19 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
         return impl_->parts;
       }
     }
+  }
+  // Reopening the previous chat can reuse its render when its messages have not changed.
+  if (impl_->prev_have && impl_->prev_system == system && impl_->prev_tools == tools && impl_->prev_think == think &&
+      impl_->prev_flags == chat_tools && same_turns(impl_->prev_roles, impl_->prev_texts)) {
+    std::swap(impl_->system, impl_->prev_system);
+    std::swap(impl_->tools, impl_->prev_tools);
+    std::swap(impl_->think, impl_->prev_think);
+    std::swap(impl_->chat_flags, impl_->prev_flags);
+    impl_->roles.swap(impl_->prev_roles);
+    impl_->texts.swap(impl_->prev_texts);
+    impl_->parts.swap(impl_->prev_parts);
+    impl_->have = true;
+    return impl_->parts;
   }
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
   bool python = t->src.find("List of tools: [") != std::string::npos;
