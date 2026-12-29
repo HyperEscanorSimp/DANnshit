@@ -100,6 +100,7 @@ class Llm {
     std::vector<uint8_t> data;
   };
   Snap base_, snap_, other_;  // system prompt prefix, latest prompt, and the previous conversation
+  Snap roll_;                 // latest finished tokens, restored when Esc stops a hybrid reply
   void checkpoint(Snap &s);
   std::string keep_file_, keep_id_;
   std::vector<int32_t> kept_;  // tokens of the prompt kept on disk

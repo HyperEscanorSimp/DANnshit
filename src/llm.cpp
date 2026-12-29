@@ -412,6 +412,7 @@ bool Llm::decode(const int32_t *toks, int n, int pos) {
       return false;
     }
     cached_.insert(cached_.end(), toks + off, toks + off + cnt);
+    if (hybrid_) checkpoint(roll_);
     double dt = now_s() - t0;
     if (cnt >= 32 && dt > 0) prompt_rate_ = prompt_rate_ > 0 ? prompt_rate_ * 0.7 + cnt / dt * 0.3 : cnt / dt;
     if (prompt_left_ > 0) {
@@ -772,6 +773,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     window_ = start;
     window_text_ = turns[start]->text;
   }
+  roll_ = Snap();
   if (warming_ && (mark < 64 || mark >= prompt.size() || (int)prompt.size() > n_ctx - 32)) return;
   if (warming_ && cached_.size() >= mark && std::equal(prompt.begin(), prompt.begin() + mark, cached_.begin())) return;
   if (prompt.empty() || (int)prompt.size() > n_ctx - 32) {
@@ -822,7 +824,8 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     if (cancel_) {
       // The stopped batch is not in cached_. Keep the batches that finished so the next reply
       // can reuse this prompt. Hybrid models cannot always drop a partial batch, so restore the
-      // latest matching checkpoint and decode the finished tokens again.
+      // rollback snapshot of the finished tokens. If that snapshot is missing, restore the latest
+      // matching checkpoint and decode the finished tokens again.
       auto matched = [&] {
         return !cached_.empty() && llama_memory_seq_pos_max(mem, 0) == (llama_pos)cached_.size() - 1;
       };
@@ -830,6 +833,10 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (!keep && !cached_.empty() && llama_memory_seq_pos_max(mem, 0) >= (llama_pos)cached_.size() &&
           llama_memory_seq_rm(mem, 0, (llama_pos)cached_.size(), -1))
         keep = matched();
+      if (!keep && hybrid_ && !cached_.empty() && roll_.toks == cached_ && !roll_.data.empty()) {
+        if (llama_state_seq_set_data(ctx_, roll_.data.data(), roll_.data.size(), 0) > 0) keep = matched();
+        else llama_memory_clear(mem, true);
+      }
       if (!keep && !cached_.empty()) {
         std::vector<llama_token> finished = cached_;
         const Snap *best = nullptr;
@@ -853,6 +860,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
         cached_.clear();
       }
       prompt_left_ = 0;
+      roll_ = Snap();
       if (warming_) return;
       state_ = LlmState::Ready;
       emit(LlmEvent::Done, "");
@@ -899,6 +907,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   if (warming_) {
     if (mark > common && !decode(prompt.data() + common, (int)(mark - common), (int)common)) return fail();
     prompt_left_ = 0;
+    roll_ = Snap();
     warmed_ = true;
     return;
   }
@@ -970,6 +979,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   if (!held.empty()) emit(LlmEvent::Piece, held);
   truncated_ = !cancel_ && (i >= limit || (int)cached_.size() >= n_ctx - 1);
   if (i > 0 && !cancel_) typical_ = typical_ > 0 ? typical_ * 0.6 + i * 0.4 : i;
+  roll_ = Snap();
   state_ = LlmState::Ready;
   emit(LlmEvent::Done);
 }
