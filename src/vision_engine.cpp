@@ -40,6 +40,12 @@ struct VisionEngine::Impl {
   double used = 0;
   int64_t bytes = 0;
   int gpu = 0;
+  // The model's state right after reading the last image, so another question about it starts from there.
+  struct Seen {
+    std::string key;  // image size, pixels and the prompt up to the end of the image
+    std::vector<uint8_t> state;
+    llama_pos pos = 0;
+  } seen;
   ~Impl() {
     if (batch) llama_batch_ext_free(batch);
     if (smpl) llama_sampler_free(smpl);
@@ -429,6 +435,11 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
   bool add_bos = llama_vocab_get_add_bos(vocab) && bos != LLAMA_TOKEN_NULL && tail.rfind(piece(vocab, bos, true), 0) != 0;
   mtmd_input_chunks *chunks = mtmd_input_chunks_init();
   int rc = mtmd_tokenize_from_parts(v.mctx, chunks, ptrs.data(), ptrs.size(), add_bos);
+  std::string key;
+  if (rc == 0 && !mtmd_bitmap_is_audio(bmp) && !llama_model_has_encoder(v.model)) {
+    key = std::to_string(mtmd_bitmap_get_nx(bmp)) + "x" + std::to_string(mtmd_bitmap_get_ny(bmp)) + ":";
+    key.append((const char *)mtmd_bitmap_get_data(bmp), mtmd_bitmap_get_n_bytes(bmp));
+  }
   mtmd_bitmap_free(bmp);
   if (rc != 0) {
     mtmd_input_chunks_free(chunks);
@@ -446,9 +457,41 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
   llama_sampler_reset(v.smpl);
   llama_pos pos = 0;
   size_t n = mtmd_input_chunks_size(chunks);
-  for (size_t i = 0; i < n && rc == 0; i++) {
+  size_t upto = 0, from = 0;  // chunks up to and including the last piece of the image
+  if (!key.empty()) {
+    for (size_t i = 0; i < n; i++)
+      if (mtmd_input_chunk_get_type(mtmd_input_chunks_get(chunks, i)) == MTMD_INPUT_CHUNK_TYPE_IMAGE) upto = i + 1;
+    if (upto == n) upto = 0;  // the last chunk has to be read for its logits
+    for (size_t i = 0; i < upto; i++) {
+      const mtmd_input_chunk *c = mtmd_input_chunks_get(chunks, i);
+      size_t len = 0;
+      if (mtmd_input_chunk_save(c, nullptr, 0, &len) != 0) { upto = 0; break; }
+      std::string meta(len, '\0');
+      if (mtmd_input_chunk_save(c, &meta[0], len, &len) != 0) { upto = 0; break; }
+      key += std::to_string(len) + ":" + meta;
+    }
+  }
+  if (upto && !v.seen.state.empty() && v.seen.key == key) {
+    if (llama_state_seq_set_data(v.ctx, v.seen.state.data(), v.seen.state.size(), 0) > 0) {
+      from = upto, pos = v.seen.pos;
+    } else {
+      llama_memory_clear(llama_get_memory(v.ctx), true);
+      v.seen = Impl::Seen();
+    }
+  }
+  for (size_t i = from; i < n && rc == 0; i++) {
     if (cancel) break;
     rc = mtmd_helper_eval_chunk_single(v.mctx, v.ctx, mtmd_input_chunks_get(chunks, i), pos, 0, 1024, i + 1 == n, &pos);
+    if (rc == 0 && upto && i + 1 == upto && !cancel) {
+      v.seen = Impl::Seen();
+      size_t size = llama_state_seq_get_size(v.ctx, 0);
+      if (size > 0 && size <= (128u << 20)) {
+        v.seen.state.resize(size);
+        v.seen.state.resize(llama_state_seq_get_data(v.ctx, v.seen.state.data(), size, 0));
+        v.seen.key = std::move(key);
+        v.seen.pos = pos;
+      }
+    }
   }
   mtmd_input_chunks_free(chunks);
   if (cancel) {
