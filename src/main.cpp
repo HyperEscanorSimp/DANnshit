@@ -3410,6 +3410,9 @@ struct App {
 
   std::string attachment;  // a file waiting to go with the next message
   std::string upload_text, upload_err;
+  // Last image description, reused when the same picture is sent with the same question.
+  // Only the upload job touches these while it runs.
+  std::string seen_key, seen_sum, seen_text;
   bool pick_for_upload = false;
 
   void attach(const std::string &raw) {
@@ -3424,10 +3427,11 @@ struct App {
     path = real_path(path);
     if (upload_kind(path) == UploadKind::Image) {
       if (!vision_ready()) return need_vision_for_upload();
-      // Load the vision model while the user types the question.
+      // Load the vision model while the user types the question, unless its description may be reused.
       if (!busy() && !task_id) {
         llm->stop_warm();
-        eye.preload(vision.model, vision.mmproj, store.cfg.threads);
+        if (seen_sum.empty() || bytes_of(path) > (50ll << 20) || file_sha256(path) != seen_sum)
+          eye.preload(vision.model, vision.mmproj, store.cfg.threads);
       }
     }
     attachment = path;
@@ -3476,6 +3480,21 @@ struct App {
         upload_err = "That image is larger than 50 MB.";
         return;
       }
+      std::string q = "Describe this image in detail and copy any visible text. Then answer this question about it: " + ask;
+      std::string sum = file_sha256(path, &job_cancel), key;
+      if (!sum.empty()) {
+        key = sum + (think ? "|k" : "|p");
+        for (const std::string *f : {&model, &proj}) {
+          struct stat st {};
+          stat(f->c_str(), &st);
+          key += "|" + *f + "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime);
+        }
+        key += "|" + q;
+        if (key == seen_key) {
+          upload_text = seen_text;
+          return;
+        }
+      }
       std::string file = path;
       Image probe;
       if (!load_image(path, probe)) {
@@ -3488,12 +3507,12 @@ struct App {
       }
       probe = Image();
       std::string answer;
-      std::string q = "Describe this image in detail and copy any visible text. Then answer this question about it: " + ask;
       bool ok = eye.ask_file(model, proj, file, q, think, threads, think ? 768 : 320, answer, upload_err);
       if (file == tmp) std::remove(tmp.c_str());
       if (ok) {
         upload_text = trim(visible_text(answer, false));
         if (upload_text.empty()) upload_err = "The vision model gave no description of that image.";
+        else if (!key.empty() && !job_cancel && file_sha256(path) == sum) seen_key = key, seen_sum = sum, seen_text = upload_text;
       }
     }, [=] {
       if (job_cancel) return notice("Upload stopped.");

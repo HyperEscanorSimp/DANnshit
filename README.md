@@ -275,7 +275,7 @@ To get help, select a section, click Ask AI or press Ctrl+L, type what you want 
 
 ## Uploads
 
-`/upload` opens a file chooser, and `/upload <path>` attaches a file directly. You can also drop a file onto the window or say "upload ~/notes.txt". Your next message is answered using that file, and pressing Enter on an empty input asks for a summary. Documents can be text, Markdown, HTML, PDF, Word (.docx), OpenDocument, PowerPoint, Excel or EPUB. Images need a vision model. Uploaded content is untrusted, so actions while it is part of the conversation always need your confirmation.
+`/upload` opens a file chooser, and `/upload <path>` attaches a file directly. You can also drop a file onto the window or say "upload ~/notes.txt". Your next message is answered using that file, and pressing Enter on an empty input asks for a summary. Documents can be text, Markdown, HTML, PDF, Word (.docx), OpenDocument, PowerPoint, Excel or EPUB. Images need a vision model. Until DAN closes, sending the last described image again with the same question reuses its description. Uploaded content is untrusted, so actions while it is part of the conversation always need your confirmation.
 
 ## Voice
 
