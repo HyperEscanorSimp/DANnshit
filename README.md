@@ -186,7 +186,7 @@ The default model is LFM3 1.7B (Q4_K_M, 1.1 GB). It was the most reliable tool c
 
 Download progress appears above the input box, and Esc cancels a download. Models are stored in `~/.local/share/matrixchat/models/`.
 
-Each model uses the chat template stored in its GGUF file. Older models without one get a format guessed from the file name. To choose a format yourself, use `/template alpaca`, `/template vicuna`, `/template chatml`, `/template llama2`, `/template mistral` or `/template zephyr`. `/template auto` goes back to the default.
+Each model uses the chat template stored in its GGUF file. Older models without one get a format guessed from the model's name and vocabulary. To choose a format yourself, use `/template alpaca`, `/template vicuna`, `/template airoboros`, `/template chatml`, `/template llama2`, `/template mistral` or `/template zephyr`. `/template auto` goes back to the default.
 
 ## Mouse control
 

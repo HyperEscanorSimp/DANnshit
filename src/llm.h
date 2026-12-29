@@ -10,6 +10,10 @@
 #include <thread>
 #include <vector>
 
+struct llama_model;
+// The prompt format for a model without a chat template, or "" when it has its own.
+std::string format_for(const struct llama_model *model, const std::string &path);
+
 // Drops file pages of a loaded model that the faster weight layout no longer needs.
 void release_mapped_pages(const std::string &path);
 

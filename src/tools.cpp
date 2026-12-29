@@ -718,8 +718,23 @@ bool cut_off_tool_call(const string &raw) {
   return scan(raw, nullptr) != string::npos && !parse_tool_call(raw, t);
 }
 
-string visible_text(const string &raw, bool streaming) {
-  string v;
+string cut_turn_marker(const string &text) {
+  size_t from = text.find_first_not_of(" \r\n");
+  if (from == string::npos) return text;
+  if (text.compare(from, 8, "<|im_end") == 0) {
+    from = text.find('>', from);
+    if (from == string::npos) return "";
+    from++;
+  } else {
+    from = 0;
+  }
+  size_t cut = std::min(text.find("<|im_end", from), text.find("<|im_start", from));
+  if (!from && cut == string::npos) return text;
+  return trim(text.substr(from, cut == string::npos ? cut : cut - from));
+}
+
+string visible_text(const string &full, bool streaming) {
+  string v, raw = cut_turn_marker(full);
   bool cut = scan(raw, &v) != string::npos;
   if (!cut && !streaming) {
     ToolCall t;

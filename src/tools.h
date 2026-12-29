@@ -42,6 +42,8 @@ bool parse_tool_call(const std::string &raw, ToolCall &out);
 bool cut_off_tool_call(const std::string &raw);
 // Removes reasoning and tool-call markup for display.
 std::string visible_text(const std::string &raw, bool streaming);
+// Drops a written-out ChatML turn marker and everything after it. A marker at the start is skipped.
+std::string cut_turn_marker(const std::string &text);
 Action plan_action(const ToolCall &call);
 std::string write_summary(const std::string &path, const std::string &content, bool overwrite, bool make_dirs);
 // True for write_file, append_file and edit_file.

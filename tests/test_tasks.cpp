@@ -46,6 +46,48 @@ static std::string join(const std::vector<PromptPart> &parts) {
 }
 
 
+static void test_markers() {
+  auto run = [](const std::vector<std::string> &pieces, std::vector<std::string> stops = {}) {
+    StopFilter f(std::move(stops));
+    std::string out;
+    for (auto &p : pieces) {
+      CHECK(!f.stopped());
+      out += f.feed(p);
+      CHECK(out.find("<|im_") == std::string::npos);
+      if (f.stopped()) return out + "[stop]";
+    }
+    return out + f.rest();
+  };
+  CHECK(run({"Hi", "<", "|", "im", "_", "end", "|", ">"}).substr(0, 2) == "Hi");
+  CHECK(run({"Hi", "<", "|", "im", "_", "end"}) == "Hi[stop]");
+  CHECK(run({"Hi<|im_end|>more"}) == "Hi[stop]");
+  CHECK(run({"Hi\n<|im_", "start|>user"}) == "Hi\n[stop]");
+  CHECK(run({"<|im_end|>"}) == "[stop]");
+  CHECK(run({"Hi", "<", "|", "im", "_"}) == "Hi");
+  CHECK(run({"Use ", "<", "b", ">", "bold", "</", "b", ">", " or a <", "|", " b <"}) == "Use <b>bold</b> or a <| b <");
+  CHECK(run({"<|im", "age|>"}) == "<|image|>");
+  CHECK(run({"Yes. ", "US", "ER", ":", " next"}, {"USER:"}) == "Yes. [stop]");
+  CHECK(run({"The US", " ER"}, {"USER:"}) == "The US ER");
+
+  CHECK(cut_turn_marker("Hi<|im_end|>\nmore") == "Hi");
+  CHECK(cut_turn_marker("<|im_end|>\nHi<|im_start|>user") == "Hi");
+  CHECK(cut_turn_marker("<|im_end") == "");
+  CHECK(cut_turn_marker(" a <b> c ") == " a <b> c ");
+  CHECK(visible_text("Hi<|im_end|>\n<|im_start|>user", false) == "Hi");
+
+  CHECK(guess_format("spicyboros-7b-2.2.Q4_K_M.gguf") == "airoboros");
+  CHECK(guess_format("airoboros-l2-13b-3.1.Q4_K_M.gguf") == "llama2");
+  CHECK(pick_format({"model.gguf", "Spicyboros 7b 2.2"}, false) == "airoboros");
+  CHECK(pick_format({"model.gguf", "LLaMA v2"}, false) == "vicuna");
+  CHECK(pick_format({"openhermes-2.5-mistral-7b.Q4_K_M.gguf"}, true) == "chatml");
+  Message u{Role::User, "Hi", 0, ""}, bad{Role::Assistant, "Hello<|im_end|>\n<|im_start|>user", 0, ""},
+      empty{Role::Assistant, "<|im_end|>", 0, ""}, bye{Role::User, "Bye", 0, ""};
+  ChatTemplate air("", "", "<s>", "</s>", "airoboros");
+  CHECK(join(air.render("A chat.", {&u, &bad, &bye}, false, false)) ==
+        "<s>A chat.\nUSER: Hi\nASSISTANT: Hello</s>USER: Bye\nASSISTANT:");
+  CHECK(join(air.render("A chat.", {&u, &empty, &bye}, false, false)).find("ASSISTANT: (no reply)</s>") != std::string::npos);
+}
+
 static void sh(const std::string &c) {
   if (std::system(c.c_str()) != 0) {
     std::fprintf(stderr, "failed: %s\n", c.c_str());
@@ -1035,6 +1077,7 @@ int main() {
   CHECK(join(chatml.render("S", grown, false, false)) == join(chatml_fresh.render("S", grown, false, false)));
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
+  test_markers();
   test_todo();
   test_switch_model();
   test_done_actions();

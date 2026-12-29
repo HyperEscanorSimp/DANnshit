@@ -8,6 +8,7 @@
 #include "json.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 
@@ -34,6 +35,12 @@ const std::vector<Format> kBuiltins = {
     {"vicuna",
      "{{ bos_token }}{% for m in messages %}{% if m.role == 'system' %}{{ m.content }} {% elif m.role == 'user' %}"
      "USER: {{ m.content }} {% else %}ASSISTANT: {{ m.content }}{{ eos_token }}{% endif %}{% endfor %}"
+     "{% if add_generation_prompt %}ASSISTANT:{% endif %}",
+     {"USER:", "ASSISTANT:"}},
+    // Airoboros and Spicyboros 2.x put each turn on its own line.
+    {"airoboros",
+     "{{ bos_token }}{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}\n{% elif m.role == 'user' %}"
+     "USER: {{ m.content }}\n{% else %}ASSISTANT: {{ m.content }}{{ eos_token }}{% endif %}{% endfor %}"
      "{% if add_generation_prompt %}ASSISTANT:{% endif %}",
      {"USER:", "ASSISTANT:"}},
     {"llama2",
@@ -134,18 +141,56 @@ struct ChatTemplate::Impl {
   std::vector<Saved> left;
 };
 
-const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
+const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "airoboros", "llama2", "mistral", "zephyr"};
 
 std::string guess_format(const std::string &filename) {
   std::string f = lower(filename);
   auto has = [&](const char *s) { return f.find(s) != std::string::npos; };
   if (has("vicuna") || has("wizard-vicuna")) return "vicuna";
-  if (has("alpaca") || has("wizardlm") || has("guanaco") || has("airoboros")) return "alpaca";
+  if (has("alpaca") || has("wizardlm") || has("guanaco")) return "alpaca";
+  if (has("airoboros") || has("spicyboros"))
+    return has("-3.") || has("_3.") || has(" 3.") ? "llama2" : "airoboros";
   if (has("zephyr")) return "zephyr";
   if (has("llama-2") || has("llama2")) return "llama2";
   if (has("mistral")) return "mistral";
   return "";
 }
+
+std::string pick_format(const std::vector<std::string> &names, bool has_chatml_tokens) {
+  if (has_chatml_tokens) return "chatml";
+  for (auto &n : names) {
+    std::string f = guess_format(n);
+    if (!f.empty()) return f;
+  }
+  // Without ChatML tokens the model was not trained on ChatML and would spell its markers out as text.
+  return "vicuna";
+}
+
+StopFilter::StopFilter(std::vector<std::string> stops) : stops_(std::move(stops)) {
+  stops_.push_back("<|im_end");
+  stops_.push_back("<|im_start");
+}
+
+std::string StopFilter::feed(const std::string &piece) {
+  if (stopped_) return "";
+  held_ += piece;
+  size_t cut = std::string::npos, keep = 0;
+  for (auto &s : stops_) cut = std::min(cut, held_.find(s));
+  if (cut != std::string::npos) {
+    stopped_ = true;
+    std::string out = held_.substr(0, cut);
+    held_.clear();
+    return out;
+  }
+  for (auto &s : stops_)
+    for (size_t k = 1; k < s.size() && k <= held_.size(); k++)
+      if (held_.compare(held_.size() - k, k, s, 0, k) == 0) keep = std::max(keep, k);
+  std::string out = held_.substr(0, held_.size() - keep);
+  held_.erase(0, out.size());
+  return out;
+}
+
+std::string StopFilter::rest() const { return held_.compare(0, 3, "<|i") == 0 ? "" : held_; }
 
 ChatTemplate::ChatTemplate(const std::string &src, const std::string &tool_src, const std::string &bos,
                            const std::string &eos, const std::string &format)
@@ -175,6 +220,22 @@ ChatTemplate::~ChatTemplate() = default;
 
 std::vector<PromptPart> ChatTemplate::render(const std::string &system, const std::vector<const Message *> &turns,
                                              bool tools, bool think, int chat_tools) {
+  // Replies saved by older versions can contain written-out turn markers, which the model would imitate.
+  auto marked = [](const Message *m) { return m->role == Role::Assistant && m->text.find("<|im_") != std::string::npos; };
+  if (std::any_of(turns.begin(), turns.end(), marked)) {
+    std::vector<Message> clean;
+    clean.reserve(turns.size());
+    std::vector<const Message *> use;
+    bool changed = false;
+    for (const Message *m : turns) {
+      std::string text = marked(m) ? cut_turn_marker(m->text) : m->text;
+      if (text.empty()) text = "(no reply)";
+      changed |= text != m->text;
+      clean.push_back({m->role, std::move(text), 0, ""});
+      use.push_back(&clean.back());
+    }
+    if (changed) return render(system, use, tools, think, chat_tools);
+  }
   auto same_turns = [&](const std::vector<Role> &roles, const std::vector<std::string> &texts) {
     if (roles.size() != turns.size() || texts.size() != turns.size()) return false;
     for (size_t i = 0; i < turns.size(); i++)

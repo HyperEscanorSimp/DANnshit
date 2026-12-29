@@ -367,7 +367,7 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   auto tok_text = [&](llama_token t) { return t == LLAMA_TOKEN_NULL ? std::string() : piece_of(vocab, t, true); };
   std::string src = tmpl(nullptr), tool_src = tmpl("tool_use"), fmt = format;
   if (fmt.empty() || fmt == "auto")
-    fmt = src.empty() && tool_src.empty() ? guess_format(path.substr(path.find_last_of('/') + 1)) : "";
+    fmt = format_for(model_, path);
   chat_.reset(new ChatTemplate(src, tool_src, tok_text(llama_vocab_bos(vocab)), tok_text(llama_vocab_eos(vocab)), fmt));
 
   on_gpu_ = mp.n_gpu_layers > 0;
@@ -918,17 +918,18 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   bool thinking = open != std::string::npos && tail_text.find("</think>", open) == std::string::npos;
   if (thinking) emit(LlmEvent::Piece, "<think>");
 
-  std::string tail, held, seen;
-  const auto &stops = chat_->stops();
+  std::string tail, seen;
+  StopFilter stop(chat_->stops());
   prompt_left_ = 0;
   update_eta(0, limit);
-  double g0 = now_s();
+  double g0 = now_s(), eta_at = g0;
   int i = 0;
   for (; i < limit && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
-    if (i > 0 && i % 8 == 0) {
-      double dt = now_s() - g0;
-      if (dt > 0) gen_rate_ = i / dt;
+    double now = now_s();
+    if (i > 0 && (i % 8 == 0 || now - eta_at > 1)) {
+      if (now > g0) gen_rate_ = i / (now - g0);
       update_eta(i, limit);
+      eta_at = now;
     }
     llama_token tok = llama_sampler_sample(smpl_, ctx_, -1);
     if (llama_vocab_is_eog(vocab, tok)) break;
@@ -936,23 +937,10 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     if (piece.empty()) {
       // Some models mark tool-call and reasoning tags as control tokens.
       std::string s = piece_of(vocab, tok, true);
-      if (s.find("tool_call") != std::string::npos || s.find("think") != std::string::npos) piece = s;
+      if (s.find("tool_call") != std::string::npos || s.find("think") != std::string::npos || s.compare(0, 5, "<|im_") == 0)
+        piece = s;
     }
-    if (!stops.empty() && !piece.empty()) {
-      held += piece;
-      size_t cut = std::string::npos;
-      for (auto &s : stops) cut = std::min(cut, held.find(s));
-      if (cut != std::string::npos) {
-        held.resize(cut);
-        break;
-      }
-      size_t keep = 0;
-      for (auto &s : stops)
-        for (size_t k = 1; k < s.size() && k <= held.size(); k++)
-          if (held.compare(held.size() - k, k, s, 0, k) == 0) keep = std::max(keep, k);
-      piece = held.substr(0, held.size() - keep);
-      held.erase(0, piece.size());
-    }
+    if (!piece.empty()) piece = stop.feed(piece);
     if (!piece.empty()) {
       if (limit < write_limit) {
         seen += piece;
@@ -974,9 +962,11 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
                     tail.find("<|tool_call_end|>") != std::string::npos))
         break;
     }
+    if (stop.stopped()) break;
     if (!decode(&tok, 1, (int)cached_.size())) return fail();
   }
-  if (!held.empty()) emit(LlmEvent::Piece, held);
+  std::string rest = stop.rest();
+  if (!rest.empty()) emit(LlmEvent::Piece, rest);
   truncated_ = !cancel_ && (i >= limit || (int)cached_.size() >= n_ctx - 1);
   if (i > 0 && !cancel_) typical_ = typical_ > 0 ? typical_ * 0.6 + i * 0.4 : i;
   roll_ = Snap();

@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "custom.h"
 #include "gpu.h"
+#include "llm.h"
 #include "models.h"
 #include "store.h"
 
@@ -231,7 +232,7 @@ int train_main(int argc, char **argv) {
   const llama_vocab *v = llama_model_get_vocab(model);
   const char *tm = llama_model_chat_template(model, nullptr);
   string tmpl = tm ? tm : "", bos = piece(v, llama_vocab_bos(v)), eos = piece(v, llama_vocab_eos(v));
-  ChatTemplate chat(tmpl, "", bos, eos, tmpl.empty() ? guess_format(base_name(base)) : "");
+  ChatTemplate chat(tmpl, "", bos, eos, format_for(model, base));
   std::vector<llama_token> end;
   if (!chat.stops().empty()) tokenize(v, chat.stops()[0], true, end);
   if (end.size() != 1) end = {llama_vocab_eot(v) != LLAMA_TOKEN_NULL ? llama_vocab_eot(v) : llama_vocab_eos(v)};
