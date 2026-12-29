@@ -207,6 +207,7 @@ void Llm::unload() {
   base_ = Snap();
   snap_ = Snap();
   other_ = Snap();
+  turn_ = Snap();
   window_ = 0;
   keep_id_.clear();
   kept_.clear();
@@ -997,7 +998,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     llama_memory_clear(mem, true);
     common = 0;
     const Snap *best = nullptr;
-    for (const Snap *s : {&snap_, &other_, &base_})
+    for (const Snap *s : {&snap_, &turn_, &other_, &base_})
       if (!s->data.empty() && s->toks.size() < prompt.size() && (!best || s->toks.size() > best->toks.size()) &&
           std::equal(s->toks.begin(), s->toks.end(), prompt.begin()))
         best = s;
@@ -1034,7 +1035,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (!keep && !cached_.empty()) {
         std::vector<llama_token> finished = cached_;
         const Snap *best = nullptr;
-        for (const Snap *s : {&snap_, &other_, &base_})
+        for (const Snap *s : {&snap_, &turn_, &other_, &base_})
           if (!s->data.empty() && s->toks.size() <= finished.size() && (!best || s->toks.size() > best->toks.size()) &&
               std::equal(s->toks.begin(), s->toks.end(), finished.begin()))
             best = s;
@@ -1095,7 +1096,17 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     // Keep the other conversation's checkpoint when switching between chat and tasks.
     bool continues = !snap_.toks.empty() && snap_.toks.size() <= mark &&
                      std::equal(snap_.toks.begin(), snap_.toks.end(), prompt.begin());
-    if (!continues && !snap_.toks.empty()) std::swap(snap_, other_);
+    bool acting = !warming_ && request + 1 < turns.size();
+    // Some templates rewrite this request's tool calls once the next request arrives. Keep the
+    // checkpoint from before them so that request does not read the whole chat again.
+    if (acting && continues && snap_.toks.size() < mark &&
+        (turn_.toks.empty() || turn_.toks.size() > snap_.toks.size() ||
+         !std::equal(turn_.toks.begin(), turn_.toks.end(), snap_.toks.begin())))
+      std::swap(turn_, snap_);
+    bool resumed = !continues && !turn_.toks.empty() && common >= turn_.toks.size() &&
+                   std::equal(turn_.toks.begin(), turn_.toks.end(), prompt.begin());
+    if (!continues && !resumed && !snap_.toks.empty()) std::swap(snap_, other_);
+    if (!acting) turn_ = Snap();
     checkpoint(snap_);
   }
   if (warming_) {
