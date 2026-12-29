@@ -10120,6 +10120,7 @@ struct App {
     resize(W, H);
 
     updater.init(store.data_dir, self_exe());
+    updater.set_gpu(gpu_backend());
     fix_menu_entry();
     updater.check();
     tasks.load(store.data_dir);

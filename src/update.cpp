@@ -1,4 +1,6 @@
 #include "update.h"
+#include "prebuilt.h"
+#include "remote.h"
 #include "specs.h"
 #include "store.h"
 
@@ -361,6 +363,62 @@ bool Updater::build(const std::vector<string> &conf) {
   return ok;
 }
 
+string Updater::fetch_prebuilt(const string &commit, const string &gpu, const string &file) {
+#if !defined(__linux__) || !defined(__x86_64__)
+  (void)commit, (void)gpu, (void)file;
+  return "there are no prebuilt updates for this system.";
+#else
+  if (gpu != "off" && gpu != "vulkan") return "there is no prebuilt " + gpu + " version.";
+  string out, base = release_url(commit), key = release_key(), proto = "=https";
+  if (!releases_.empty()) {
+    base = releases_ + "/dan-" + commit + "/", key = key_, proto = "=http,file";
+  } else {
+    if (git({"config", "--get", "remote." + in_.remote + ".url"}, out) != 0 || !release_remote(out))
+      return "this repository publishes no prebuilt updates.";
+    // The first key comes with the update itself. Building that same commit would trust it just as much.
+    if (key.empty() && git({"show", commit + ":release/public-key.pem"}, out) == 0) key = public_key_in(out);
+  }
+  if (key.empty()) return "prebuilt updates have no signing key yet.";
+
+  const string dir = data_dir_ + "/prebuilt";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  auto get = [&](const string &name, long long max, int secs) {
+    return run({"curl", "-q", "-fsSL", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "--max-time",
+                std::to_string(secs), "--max-filesize", std::to_string(max), "-o", dir + "/" + name, "--", base + name},
+               out, secs + 10, true) == 0;
+  };
+  if (!get("manifest.txt", 65536, 30) || !get("manifest.sig", 4096, 30)) return "no prebuilt update is published for this version yet.";
+  std::ofstream(dir + "/key.pem") << key;
+  if (run({"openssl", "dgst", "-sha256", "-verify", dir + "/key.pem", "-signature", dir + "/manifest.sig", dir + "/manifest.txt"},
+          out, 30, true) != 0 || trim(out) != "Verified OK")
+    return "the prebuilt update's signature could not be verified.";
+  Manifest m;
+  std::ifstream mf(dir + "/manifest.txt", std::ios::binary);
+  std::stringstream text;
+  text << mf.rdbuf();
+  if (!parse_manifest(text.str(), m) || m.commit != commit) return "the prebuilt update is for another version.";
+  if (!version_at_least(glibc_version(), m.glibc)) return "the prebuilt update needs glibc " + m.glibc + ".";
+  const Prebuilt *b = pick_prebuilt(m, gpu, cpu_flags());
+  if (!b) return "no prebuilt update fits this computer.";
+  if (b->file.size() < 4 || b->file.compare(b->file.size() - 3, 3, ".gz") != 0) return "the prebuilt update has an unknown format.";
+
+  stage("downloading update (" + b->level + ")...");
+  string packed = dir + "/" + b->file, unpacked = packed.substr(0, packed.size() - 3);
+  if (!get(b->file, b->size, 300)) return "could not download the prebuilt update.";
+  if ((int64_t)fs::file_size(packed, ec) != b->size || ec || file_sha256(packed, &cancel_) != b->sha256)
+    return "the prebuilt update failed its SHA-256 check.";
+  if (run({"gzip", "-d", "-f", packed}, out, 60, true) != 0) return "could not unpack the prebuilt update.";
+  chmod(unpacked.c_str(), 0700);
+  if (run({unpacked, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
+    return "the prebuilt update did not start on this computer.";
+  if (!copy_binary(unpacked, file)) return "could not save the prebuilt update.";
+  std::ofstream(log_, std::ios::app) << "Using prebuilt " << b->file << "\n";
+  return "";
+#endif
+}
+
 string Updater::progress() {
   std::lock_guard<std::mutex> l(mu_);
   if (!building_) return stage_;
@@ -489,6 +547,10 @@ void Updater::do_update(const string &gpu) {
     for (string l; std::getline(cache, l);)
       if (l.rfind("MATRIXCHAT_GPU:", 0) == 0 && l.find('=') != string::npos) old_gpu = trim(l.substr(l.find('=') + 1));
   }
+  // A prebuilt update can leave the build folder set up for another backend.
+  string cached_gpu = old_gpu;
+  if (!gpu_.empty()) old_gpu = gpu_;
+  string fetched = exe_ + ".download";
   string previous = exe_ + ".previous";
   string backup = exe_ + ".backup";
   auto undo = [&](const string &why) {
@@ -499,21 +561,36 @@ void Updater::do_update(const string &gpu) {
     std::error_code ec;
     if (exe_ == built && fs::exists(backup, ec)) fs::rename(backup, exe_, ec);
     fs::remove(backup, ec);
+    fs::remove(fetched, ec);
     fail(why);
   };
   if (!copy_binary(exe_, backup)) return undo("could not save a copy of the current version.");
 
   std::ofstream(log_, std::ios::trunc);
-  stage("building update...");
   std::vector<string> conf = {"cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"};
   if (!gpu.empty()) conf.push_back("-DMATRIXCHAT_GPU=" + gpu);
+  else if (cached_gpu != old_gpu) conf.push_back("-DMATRIXCHAT_GPU=" + old_gpu);
+  string source = built;
+  auto prebuilt = [&](const string &kind) {
+    stage("looking for a prebuilt update...");
+    string why = fetch_prebuilt(target, kind, fetched);
+    std::error_code ec;
+    fs::remove_all(data_dir_ + "/prebuilt", ec);
+    if (why.empty()) source = fetched;
+    else std::ofstream(log_, std::ios::app) << "Building from source: " << why << "\n";
+    stage("building update...");
+    return why.empty();
+  };
   bool ok = false;
   if (gpu.empty() && add_gpu_ && old_gpu == "off") {
     std::ofstream(data_dir_ + "/gpu-build");
-    stage("building update with GPU support...");
-    std::vector<string> g = conf;
-    g.push_back("-DMATRIXCHAT_GPU=vulkan");
-    ok = build(g) && run({built, "--version"}, out, 20, true) == 0 && out.find("matrixchat") != string::npos;
+    ok = prebuilt("vulkan");
+    if (!ok) {
+      stage("building update with GPU support...");
+      std::vector<string> g = conf;
+      g.push_back("-DMATRIXCHAT_GPU=vulkan");
+      ok = build(g) && run({built, "--version"}, out, 20, true) == 0 && out.find("matrixchat") != string::npos;
+    }
     if (!ok) {
       string o;
       spawn({"cmake", "-S", ".", "-B", "build", "-DMATRIXCHAT_GPU=off"}, in_.repo, o, 600, nullptr, nullptr);
@@ -521,13 +598,15 @@ void Updater::do_update(const string &gpu) {
       stage("building update...");
     }
   }
+  if (!ok) ok = prebuilt(gpu.empty() ? old_gpu : gpu);
   if (!ok && !build(conf)) return undo("the build failed. Details are in " + log_ + ".");
-  if (run({built, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
+  if (run({source, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
     return undo("the new version did not start. Details are in " + log_ + ".");
 
   stage("installing update...");
   std::error_code ec;
-  if (exe_ != built && !copy_binary(built, exe_)) return undo("could not install the new version.");
+  if (exe_ != source && !copy_binary(source, exe_)) return undo("could not install the new version.");
+  fs::remove(fetched, ec);
   fs::rename(backup, previous, ec);
   in_.previous = in_.commit;
   in_.commit = target;

@@ -1,0 +1,132 @@
+#include "prebuilt.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
+
+using std::string;
+
+static const char *kKey =
+#include "release_key.inc"
+    ;
+
+static const char *kRepo = "hyperescanorsimp/dannshit";
+
+static bool chars(const string &s, const char *extra, size_t max) {
+  if (s.empty() || s.size() > max) return false;
+  for (unsigned char c : s)
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c && string(extra).find((char)c) != string::npos)))
+      return false;
+  return true;
+}
+
+static bool hex(const string &s, size_t n) { return s.size() == n && s.find_first_not_of("0123456789abcdef") == string::npos; }
+
+string public_key_in(const string &text) {
+  const string begin = "-----BEGIN PUBLIC KEY-----", end = "-----END PUBLIC KEY-----";
+  std::istringstream in(text);
+  string line, key;
+  bool inside = false, done = false;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (!inside && !done && line == begin) inside = true;
+    else if (inside && line == end) inside = false, done = true;
+    else if (!inside || line.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") != string::npos)
+      return "";
+    key += line + "\n";
+  }
+  return done && key.size() < 4096 ? key : "";
+}
+
+string release_key() { return public_key_in(kKey); }
+
+bool release_remote(const string &url) {
+  string u = url;
+  for (char &c : u)
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  if (!u.empty() && u.back() == '/') u.pop_back();
+  if (u.size() > 4 && u.compare(u.size() - 4, 4, ".git") == 0) u.resize(u.size() - 4);
+  for (const char *p : {"https://github.com/", "git@github.com:", "ssh://git@github.com/"})
+    if (u == string(p) + kRepo) return true;
+  // An https remote may carry a user name.
+  size_t at = u.find('@');
+  return u.rfind("https://", 0) == 0 && at != string::npos && u.find('/', 8) > at &&
+         u.substr(at + 1) == string("github.com/") + kRepo;
+}
+
+string release_url(const string &commit) { return string("https://github.com/") + kRepo + "/releases/download/dan-" + commit + "/"; }
+
+bool version_at_least(const string &have, const string &need) {
+  int a = 0, b = 0, c = 0, d = 0;
+  if (std::sscanf(have.c_str(), "%d.%d", &a, &b) != 2 || std::sscanf(need.c_str(), "%d.%d", &c, &d) != 2) return false;
+  return a != c ? a > c : b >= d;
+}
+
+string glibc_version() {
+#if defined(__GLIBC__)
+  return gnu_get_libc_version();
+#else
+  return "";
+#endif
+}
+
+string cpu_flags() {
+  std::ifstream f("/proc/cpuinfo");
+  for (string l; std::getline(f, l);)
+    if (l.rfind("flags", 0) == 0 && l.find(':') != string::npos) return l.substr(l.find(':') + 1);
+  return "";
+}
+
+bool parse_manifest(const string &text, Manifest &m) {
+  m = Manifest();
+  std::istringstream in(text);
+  string line;
+  if (!std::getline(in, line) || line != "dan-prebuilt 1") return false;
+  while (std::getline(in, line)) {
+    std::istringstream w(line);
+    string k;
+    w >> k;
+    if (k == "commit") {
+      if (!(w >> m.commit) || !hex(m.commit, 40)) return false;
+    } else if (k == "glibc") {
+      if (!(w >> m.glibc) || !chars(m.glibc, ".", 16)) return false;
+    } else if (k == "build") {
+      Prebuilt b;
+      string size, needs, extra;
+      if (!(w >> b.gpu >> b.level >> b.file >> size >> b.sha256 >> needs) || (w >> extra)) return false;
+      if (!chars(b.gpu, "", 16) || !chars(b.level, "-_.", 32) || !chars(b.file, "-_.", 100) || b.file[0] == '.' ||
+          b.file[0] == '-' || size.size() > 10 || size.find_first_not_of("0123456789") != string::npos || !hex(b.sha256, 64))
+        return false;
+      b.size = std::atoll(size.c_str());
+      if (b.size <= 0 || b.size > (256LL << 20)) return false;
+      if (needs != "-") {
+        std::istringstream n(needs);
+        for (string f; std::getline(n, f, ',');) {
+          if (!chars(f, "_.", 32)) return false;
+          b.needs.push_back(f);
+        }
+      }
+      m.builds.push_back(b);
+    }
+  }
+  return !m.commit.empty() && !m.glibc.empty() && !m.builds.empty();
+}
+
+const Prebuilt *pick_prebuilt(const Manifest &m, const string &gpu, const string &cpu_flags) {
+  string have = " " + cpu_flags + " ";
+  for (char &c : have)
+    if (c == '\t' || c == '\n') c = ' ';
+  const Prebuilt *best = nullptr;
+  for (const Prebuilt &b : m.builds) {
+    if (b.gpu != gpu) continue;
+    bool fits = true;
+    for (const string &f : b.needs) fits = fits && have.find(" " + f + " ") != string::npos;
+    if (fits) best = &b;
+  }
+  return best;
+}

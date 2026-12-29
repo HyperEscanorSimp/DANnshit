@@ -23,7 +23,7 @@ Start it from the menu or with:
 
 ### Updating
 
-When DAN starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads and builds in the background while you keep using the app. The status line shows how far the build is, and the app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
+When DAN starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads in the background while you keep using the app. On 64-bit Intel and AMD Linux, DAN fetches a ready-made copy built for your CPU and GPU choice and checks its signature and SHA-256 checksum. If no suitable copy is available or a check fails, DAN builds the update itself and the status line shows how far the build is. The app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
 
 If an update fails, the current version stays installed and the details go to `~/.local/share/matrixchat/update.log`. After a successful update, `/update rollback` returns to the previous version. Keep the `DANnshit` folder where you installed it, on the same branch and without local edits.
 
@@ -33,6 +33,10 @@ You can also update from a terminal in the `DANnshit` folder, which is needed on
 git pull
 ./setup.sh
 ```
+
+### Publishing prebuilt updates
+
+`.github/workflows/release.yml` builds each pushed version on Ubuntu 22.04 (glibc 2.35) for the CPU levels in `release/cpu-levels.txt`, with and without Vulkan, and publishes them as a GitHub release. To turn it on, run `release/setup-signing.sh` once and push the `release/public-key.pem` it writes. The private key belongs only in the `DAN_SIGNING_KEY` Actions secret. Windows, ARM and CUDA installs keep building from source.
 
 Updating replaces only the app. Your settings, history, memory, recurring tasks and models stay in place. The command and data folders keep their original `matrixchat` names, so installs from before the app was called DAN update normally and `/update` also renames their menu entry to DAN.
 

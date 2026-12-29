@@ -11,6 +11,7 @@
 #include "tasks.h"
 #include "todo.h"
 #include "update.h"
+#include "prebuilt.h"
 #include "web.h"
 #include "upload.h"
 #include "voice.h"
@@ -242,6 +243,154 @@ static void test_update(const std::string &dir) {
   CHECK(out_of(exe) == "matrixchat 1");
   CHECK(out_of("git -C " + repo + " rev-parse HEAD") == in.commit);
   fs::remove_all(root);
+}
+
+static void test_prebuilt(const std::string &dir) {
+  std::string h(64, 'a'), c(40, 'b');
+  auto row = [&](const std::string &gpu, const std::string &level, const std::string &needs) {
+    return "build " + gpu + " " + level + " dan-" + gpu + "-" + level + ".gz 10 " + h + " " + needs + "\n";
+  };
+  std::string head = "dan-prebuilt 1\ncommit " + c + "\nglibc 2.35\n";
+  Manifest m;
+  CHECK(parse_manifest(head + row("off", "x64", "-") + row("off", "avx", "avx") + row("off", "avx2", "avx,avx2") +
+                           row("off", "avx512", "avx,avx2,avx512f") + row("vulkan", "x64", "-"), m));
+  auto pick = [&](const std::string &gpu, const std::string &flags) {
+    const Prebuilt *b = pick_prebuilt(m, gpu, flags);
+    return b ? b->gpu + " " + b->level : std::string("none");
+  };
+  CHECK(pick("off", " sse sse2") == "off x64");
+  CHECK(pick("off", " avx avx512f") == "off avx");
+  CHECK(pick("off", "\tavx2 avx") == "off avx2");
+  CHECK(pick("off", "avx avx2 avx512f") == "off avx512");
+  CHECK(pick("vulkan", "avx avx2") == "vulkan x64");
+  CHECK(pick("cuda", "avx") == "none");
+  CHECK(!parse_manifest(head + "build off x64 ../evil.gz 10 " + h + " -\n", m));
+  CHECK(!parse_manifest(head + "build off x64 a.gz 10 abc -\n", m));
+  CHECK(!parse_manifest("other\n" + head, m));
+  CHECK(version_at_least("2.39", "2.35") && version_at_least("2.35", "2.35") && !version_at_least("2.31", "2.35"));
+  CHECK(!version_at_least("", "2.35"));
+  CHECK(release_remote("https://github.com/HyperEscanorSimp/DANnshit.git"));
+  CHECK(release_remote("git@github.com:HyperEscanorSimp/DANnshit.git"));
+  CHECK(release_remote("https://me@github.com/HyperEscanorSimp/DANnshit"));
+  CHECK(!release_remote("https://github.com/someone/DANnshit"));
+  CHECK(!release_remote("https://evil.example/x@github.com/HyperEscanorSimp/DANnshit"));
+  CHECK(public_key_in("# nothing yet\n").empty());
+
+#if defined(__linux__) && defined(__x86_64__)
+  namespace fs = std::filesystem;
+  if (std::system("command -v openssl >/dev/null && command -v curl >/dev/null") != 0) return;
+  std::string root = dir + "/pre", origin = root + "/origin", work = root + "/work", repo = root + "/repo",
+              data = root + "/data", exe = root + "/bin/matrixchat", rel = root + "/rel";
+  for (auto &d : {work, data, root + "/bin", rel}) fs::create_directories(d);
+  std::string g = "git -c user.name=t -c user.email=t@t -C " + work + " ";
+  auto source = [&](const std::string &v) {
+    put(work + "/main.c", "#include <stdio.h>\nint main(void){puts(\"matrixchat " + v + "\");return 0;}\n");
+  };
+  put(work + "/CMakeLists.txt", "cmake_minimum_required(VERSION 3.16)\nproject(t C)\nadd_executable(matrixchat main.c)\n");
+  put(work + "/.gitignore", "/build/\n");
+  source("1");
+  sh(g + "init -q -b feature && " + g + "add . && " + g + "commit -qm one");
+  sh("git clone -q --bare " + work + " " + origin + " && git clone -q -b feature " + origin + " " + repo);
+  sh("cmake -S " + repo + " -B " + repo + "/build >/dev/null && cmake --build " + repo + "/build >/dev/null");
+  sh("cp " + repo + "/build/matrixchat " + exe);
+  Install in;
+  in.repo = repo, in.branch = in.upstream = "feature", in.remote = "origin";
+  in.commit = out_of("git -C " + repo + " rev-parse HEAD");
+  save_install(data, in);
+  put(data + "/config", "kept");
+
+  for (std::string k : {"good", "bad"})
+    sh("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out " + root + "/" + k + ".key 2>/dev/null && openssl pkey -in " +
+       root + "/" + k + ".key -pubout -out " + root + "/" + k + ".pub");
+  std::string key = get(root + "/good.pub");
+  CHECK(public_key_in(key) == key);
+
+  auto next = [&](const std::string &v) {
+    source(v);
+    sh(g + "commit -qam " + v + " && " + g + "push -q " + origin + " feature");
+    return out_of("git -C " + work + " rev-parse HEAD");
+  };
+  // Publishes a release for `commit` and returns its folder.
+  auto publish = [&](const std::string &commit, const std::string &says, const std::string &signer = "good",
+                     const std::string &glibc = "2.17", const std::string &body = "") {
+    std::string d = rel + "/dan-" + commit, list = "dan-prebuilt 1\ncommit " + says + "\nglibc " + glibc + "\n";
+    fs::create_directories(d);
+    for (std::string gpu : {"off", "vulkan"}) {
+      std::string f = "dan-" + gpu + ".gz";
+      put(root + "/bin.sh", body.empty() ? "#!/bin/sh\necho matrixchat prebuilt-" + gpu + "\n" : body);
+      sh("gzip -n -c " + root + "/bin.sh > " + d + "/" + f);
+      list += "build " + gpu + " x64 " + f + " " + std::to_string(fs::file_size(d + "/" + f)) + " " + file_sha256(d + "/" + f) + " -\n";
+    }
+    put(d + "/manifest.txt", list);
+    sh("openssl dgst -sha256 -sign " + root + "/" + signer + ".key -out " + d + "/manifest.sig " + d + "/manifest.txt");
+    return d;
+  };
+  auto update = [&](const std::string &gpu = "", const std::string &rebuild = "") {
+    Updater u;
+    bool installed = false;
+    u.init(data, exe);
+    u.set_gpu(gpu);
+    u.set_releases("file://" + rel, key);
+    CHECK((rebuild.empty() ? u.start() : u.rebuild(rebuild)).empty());
+    wait_for(u, installed);
+    CHECK(installed);
+    CHECK(!fs::exists(data + "/prebuilt") && !fs::exists(exe + ".download"));
+    return out_of(exe);
+  };
+  auto logged = [&](const std::string &s) { return get(data + "/update.log").find(s) != std::string::npos; };
+
+  std::string v = next("2");
+  publish(v, v);
+  CHECK(update() == "matrixchat prebuilt-off");
+  CHECK(!logged("cmake") && out_of(exe + ".previous") == "matrixchat 1");
+  CHECK(load_install(data, exe).commit == v && out_of("git -C " + repo + " rev-parse HEAD") == v);
+  {
+    Updater u;
+    u.init(data, exe);
+    CHECK(u.rollback().empty());
+    CHECK(out_of(exe) == "matrixchat 1" && out_of("git -C " + repo + " rev-parse HEAD") == in.commit);
+  }
+  CHECK(update() == "matrixchat prebuilt-off");
+  CHECK(update("", "vulkan") == "matrixchat prebuilt-vulkan");
+
+  // Every problem with a release falls back to building from source.
+  auto fallback = [&](const std::string &name, const std::string &why, const std::string &gpu = "") {
+    CHECK(update(gpu) == "matrixchat " + name);
+    CHECK(logged(why) && logged("cmake --build"));
+  };
+  next("3");
+  fallback("3", "no prebuilt update is published");
+  v = next("4");
+  publish(v, v, "bad");
+  fallback("4", "signature");
+  v = next("5");
+  std::string d = publish(v, v);
+  std::ofstream(d + "/manifest.txt", std::ios::app) << "extra\n";
+  fallback("5", "signature");
+  v = next("6");
+  publish(v, in.commit);
+  fallback("6", "another version");
+  v = next("7");
+  d = publish(v, v);
+  {
+    std::fstream f(d + "/dan-off.gz", std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(5);
+    f.put('\x7f');
+  }
+  fallback("7", "SHA-256");
+  v = next("8");
+  publish(v, v, "good", "99.0");
+  fallback("8", "glibc 99.0");
+  v = next("9");
+  publish(v, v, "good", "2.17", "#!/bin/sh\nexit 1\n");
+  fallback("9", "did not start");
+  // A Vulkan copy keeps Vulkan when it falls back, even if the build folder was set up without it.
+  next("10");
+  fallback("10", "no prebuilt update", "vulkan");
+  CHECK(logged("-DMATRIXCHAT_GPU=vulkan"));
+  CHECK(get(data + "/config") == "kept");
+  fs::remove_all(root);
+#endif
 }
 
 static void test_todo() {
@@ -1139,6 +1288,7 @@ int main() {
   test_done_actions();
   test_edit_tool(dir);
   test_build_progress();
+  test_prebuilt(dir);
   test_update(dir);
   test_peers(dir);
   test_split();

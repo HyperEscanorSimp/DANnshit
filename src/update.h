@@ -45,6 +45,10 @@ class Updater {
  public:
   ~Updater();
   void init(const std::string &data_dir, const std::string &exe);
+  // The GPU backend of the running copy, or "" for none.
+  void set_gpu(const std::string &gpu) { gpu_ = gpu.empty() ? "off" : gpu; }
+  // For tests: download prebuilt updates from `url` and trust `key`.
+  void set_releases(const std::string &url, const std::string &key) { releases_ = url, key_ = key; }
   void check();
   // Starts an update in the background. Returns "" or why it cannot start.
   std::string start(bool add_gpu = false);
@@ -65,6 +69,8 @@ class Updater {
   void finish(const std::string &msg, bool installed);
   void stage(const std::string &s);
   bool build(const std::vector<std::string> &conf);
+  // Downloads and checks a prebuilt update into `file`. Returns "" or why there is none.
+  std::string fetch_prebuilt(const std::string &commit, const std::string &gpu, const std::string &file);
   void on_build(const char *p, size_t n, bool dry);
   int git(std::initializer_list<std::string> args, std::string &out, int timeout = 60);
   int run(const std::vector<std::string> &args, std::string &out, int timeout, bool log = false);
@@ -79,6 +85,7 @@ class Updater {
   std::string stage_, message_;
   bool installed_ = false;
   bool add_gpu_ = false;
+  std::string gpu_, releases_, key_;
   bool building_ = false;
   BuildProgress progress_;
   std::chrono::steady_clock::time_point build_start_;

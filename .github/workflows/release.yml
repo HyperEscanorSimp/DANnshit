@@ -1,0 +1,121 @@
+name: Prebuilt release
+
+on:
+  push:
+    branches: [main, cursor/matrix-chat-3104]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuilt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.key.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: key
+        env:
+          HAS_KEY: ${{ secrets.DAN_SIGNING_KEY != '' }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$HAS_KEY" = true ] && grep -q 'BEGIN PUBLIC KEY' release/public-key.pem; then
+            echo ready=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::warning::No release will be published. Run release/setup-signing.sh to add the DAN_SIGNING_KEY secret and release/public-key.pem."
+          # Still try the build when the release scripts change.
+          if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
+             [ -n "$(git diff --name-only "$BEFORE" HEAD -- .github/workflows/release.yml release)" ]; then
+            echo ready=test >> "$GITHUB_OUTPUT"
+          else
+            echo ready=false >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.ready != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        gpu: ['off', vulkan]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.gpu }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.gpu }}-
+      # Ubuntu 22.04 keeps the builds usable with glibc 2.35 and newer.
+      - name: Build every CPU level
+        env:
+          GPU: ${{ matrix.gpu }}
+        run: |
+          mkdir -p .ccache dist
+          docker run --rm -v "$PWD:/src" -w /src -e GPU="$GPU" -e OWNER="$(id -u):$(id -g)" \
+            -e DEBIAN_FRONTEND=noninteractive -e CCACHE_DIR=/src/.ccache -e CCACHE_MAXSIZE=3G \
+            -e CC=gcc-12 -e CXX=g++-12 ubuntu:22.04 bash -euc '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends gcc-12 g++-12 make cmake git python3 ca-certificates \
+                libx11-dev libfreetype-dev libvulkan1 ccache binutils >/dev/null
+              git config --global --add safe.directory "*"
+              trap "chown -R $OWNER /src" EXIT
+              release/build.sh "$GPU" dist
+              ccache -s'
+      - name: Check the builds
+        env:
+          GPU: ${{ matrix.gpu }}
+        run: |
+          glibc=$(cat "dist/$GPU.glibc")
+          [ "$(printf '%s\n2.35\n' "$glibc" | sort -V | tail -1)" = 2.35 ] || { echo "Needs glibc $glibc"; exit 1; }
+          "dist/check-$GPU-x64" --version
+          rm dist/check-*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.gpu }}
+          path: dist
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Sign
+        env:
+          DAN_SIGNING_KEY: ${{ secrets.DAN_SIGNING_KEY }}
+        run: release/sign.sh dist "$GITHUB_SHA"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="dan-$GITHUB_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already published."
+            exit 0
+          fi
+          gh release create "$tag" dist/*.gz dist/manifest.txt dist/manifest.sig --target "$GITHUB_SHA" \
+            --title "DAN ${GITHUB_SHA::7}" --notes "Signed prebuilt update for $GITHUB_REF_NAME." --prerelease --latest=false
