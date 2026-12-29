@@ -3540,6 +3540,8 @@ struct App {
   std::string heard, voice_err;
   std::vector<VisionModel> drawer_voice;
   std::string to_speak;
+  // Last spoken clip, reused when the same text and voice are spoken again.
+  std::string spoken_text, spoken_voice, spoken_model;
 
   bool speaking_on() const { return store.cfg.get("speak") == "on"; }
 
@@ -3619,11 +3621,21 @@ struct App {
     voice_err.clear();
     int threads = store.cfg.threads;
     std::string wav = store.data_dir + "/voice-out.wav", who = store.cfg.get("voice_name");
+    if (t == spoken_text && who == spoken_voice && m.path == spoken_model && file_exists(wav)) {
+      playing_media = false;
+      std::string e = player.play(wav);
+      if (!e.empty()) notice(e);
+      return;
+    }
+    spoken_text.clear();
     run_job("preparing speech...  (Esc to stop)", [=] {
       ear.speak(m.path, m.mmproj, t, who, wav, threads, voice_err);
     }, [=] {
       if (job_cancel) return;
       if (!voice_err.empty()) return notice(voice_err);
+      spoken_text = t;
+      spoken_voice = who;
+      spoken_model = m.path;
       playing_media = false;
       std::string e = player.play(wav);
       if (!e.empty()) notice(e);
