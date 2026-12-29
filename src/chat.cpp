@@ -423,8 +423,19 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     if (turns[i]->text.find("</think>") != std::string::npos) reasoned |= latest ? 2 : 1;
     latest = false;
   }
+  // Chats with tool calls are checked apart too, since templates lay those turns out differently.
+  auto is_call = [](Role role, const std::string &text) {
+    ToolCall call;
+    return role == Role::Assistant && parse_tool_call(text, call);
+  };
+  bool acted = false;
+  for (const Message *m : turns)
+    if (m->role == Role::Tool || (native_tools && is_call(m->role, m->text))) {
+      acted = true;
+      break;
+    }
   auto trusted = [&](Impl::Way way) -> int & {
-    return impl_->trust[((chat_tools * 4 + tools * 2 + think) * 4 + reasoned) * 8 + way];
+    return impl_->trust[(((chat_tools * 4 + tools * 2 + think) * 4 + reasoned) * 2 + acted) * 8 + way];
   };
   auto allowed = [&](Impl::Way way) { return trusted(way) >= 0; };
   auto accept = [&](Impl::Way way, std::vector<PromptPart> out) {
@@ -476,7 +487,8 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
       while (last > 0 && !impl_->parts[last - 1].input) last--;
       const std::string &next = turns.back()->text;
       // Templates may trim the text, so only text without outer spaces is swapped in place.
-      if (last > 0 && impl_->parts[last - 1].text == impl_->texts.back() && !next.empty() &&
+      // Replies and results can be rewritten as reasoning or tool calls, so only user text is swapped.
+      if (turns.back()->role == Role::User && last > 0 && impl_->parts[last - 1].text == impl_->texts.back() && !next.empty() &&
           (unsigned char)next.front() > ' ' && (unsigned char)next.back() > ' ' && allowed(Impl::kSwap)) {
         if (trusted(Impl::kSwap) < 2) {
           auto out = impl_->parts;
@@ -570,6 +582,10 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     size_t drop = roles.size() - turns.size();
     for (size_t i = 0; i < turns.size(); i++)
       if (roles[drop + i] != turns[i]->role || texts[drop + i] != turns[i]->text) return false;
+    // Call numbers start over, and a result left without its call is rendered as user text.
+    if (native_tools)
+      for (size_t i = 0; i < drop; i++)
+        if (roles[i] == Role::Tool || is_call(roles[i], texts[i])) return false;
     auto shown_at = [&](size_t i) {
       if (roles[i] != Role::Assistant) return texts[i];
       size_t end = texts[i].find("</think>");
@@ -682,6 +698,11 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
       ToolCall call;
       if (turns[i]->role == Role::Tool || (turns[i]->role == Role::Assistant && parse_tool_call(turns[i]->text, call)))
         plain = false;
+    }
+    // Some templates rewrite earlier tool calls once the first final reply after them arrives.
+    for (size_t i = keep ? keep - 1 : 0; plain && i-- > 0;) {
+      if (turns[i]->role == Role::Tool || is_call(turns[i]->role, turns[i]->text)) plain = false;
+      else if (turns[i]->role == Role::Assistant) break;
     }
     if (plain) {
       keep--;

@@ -1395,6 +1395,57 @@ int main() {
         same(span(12, 15));
       }
   }
+  {
+    // Like gpt-oss, this template drops the text before a tool call once a later reply finishes the task.
+    const char *src =
+        "{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}"
+        "{% for m in messages %}{% if m.tool_calls %}{% set ns = namespace(done=false) %}"
+        "{% for f in messages[loop.index:] %}{% if f.role == 'assistant' and not f.tool_calls %}{% set ns.done = true %}{% endif %}{% endfor %}"
+        "<assistant>{% if not ns.done %}{{ m.content }}{% endif %}{% for c in m.tool_calls %}CALL {{ c.id }} {{ c.function.name }} "
+        "{{ c.function.arguments | tojson }}{% endfor %}</s>"
+        "{% elif m.role == 'tool' %}<tool {{ m.tool_call_id }}>{{ m.content }}</s>"
+        "{% else %}<{{ m.role }}>{{ m.content }}</s>{% endif %}{% endfor %}<assistant>";
+    std::string call = "<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"/tmp/a\"}}</tool_call>";
+    std::vector<Message> ms;
+    ms.reserve(100);
+    auto add = [&](Role r, const std::string &s) { ms.push_back({r, s, 0, ""}); return (const Message *)&ms.back(); };
+    auto u = [&] { return add(Role::User, "ask " + std::to_string(ms.size())); };
+    auto r = [&] { return add(Role::Assistant, "reply " + std::to_string(ms.size())); };
+    ChatTemplate c(src, "", "<s>", "</s>");
+    auto same = [&](const std::vector<const Message *> &v) {
+      ChatTemplate want(src, "", "<s>", "</s>");
+      CHECK(join(c.render("S", v, true, false)) == join(want.render("S", v, true, false)));
+    };
+    std::vector<const Message *> v{u()};
+    same(v);
+    for (int i = 0; i < 4; i++) {
+      v.push_back(r()), v.push_back(u());
+      same(v);
+      auto w = v;
+      w.back() = u();
+      same(w);
+      same(v);
+    }
+    v.push_back(r());
+    same(v);
+    v.back() = add(Role::Assistant, call);
+    CHECK(join(c.render("S", v, true, false)).find("CALL call1 read_file") != std::string::npos);
+    same(v);
+    v.back() = add(Role::Assistant, "<think>hm</think>done");
+    same(v);
+    std::vector<const Message *> q{u()};
+    for (int i = 0; i < 5; i++) {
+      q.push_back(add(Role::Assistant, "Looking.\n" + call));
+      q.push_back(add(Role::Tool, "contents"));
+      q.push_back(u());
+      same(q);
+      q.push_back(r()), q.push_back(u());
+      same(q);
+      q.push_back(r()), q.push_back(u());
+      same(q);
+    }
+    same(std::vector<const Message *>(q.begin() + 7, q.end()));
+  }
   CHECK(guess_format("vicuna-7b-v1.5.Q4_K_M.gguf") == "vicuna");
 
   test_markers();
