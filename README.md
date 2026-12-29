@@ -23,7 +23,7 @@ Start it from the menu or with:
 
 ### Updating
 
-When DAN starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads and builds in the background while you keep using the app, and the app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
+When DAN starts, it checks the branch you installed it from and shows a notice if a newer version is available. Type `/update` to install it. The update downloads and builds in the background while you keep using the app. The status line shows how far the build is, and the app restarts into the new version once the current task or reply has finished. Only you can start an update; the model and recurring tasks cannot.
 
 If an update fails, the current version stays installed and the details go to `~/.local/share/matrixchat/update.log`. After a successful update, `/update rollback` returns to the previous version. Keep the `DANnshit` folder where you installed it, on the same branch and without local edits.
 
