@@ -113,6 +113,13 @@ struct ChatTemplate::Impl {
   std::vector<Role> prev_roles;
   std::vector<std::string> prev_texts;
   std::vector<PromptPart> prev_parts;
+  // Rendered system and tool header, reused when the next prompt uses the same settings.
+  bool head_have = false;
+  std::string head_system;
+  bool head_tools = false, head_think = false;
+  int head_flags = 0;
+  Role head_role = Role::User;
+  std::vector<PromptPart> head_parts;
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -184,6 +191,46 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     impl_->parts = std::move(out);
     return impl_->parts;
   };
+  auto shown = [](const Message *m) {
+    if (m->role != Role::Assistant) return m->text;
+    size_t end = m->text.find("</think>");
+    return end == std::string::npos ? m->text : trim(m->text.substr(end + 8));
+  };
+  auto role_text = [](Role role) {
+    return role == Role::Assistant ? "assistant" : role == Role::Tool ? "tool" : "user";
+  };
+  // The system and tool header ends just before the first conversation role.
+  auto header_cut = [&](const std::vector<PromptPart> &parts) {
+    if (turns.empty()) return parts.size();
+    const char *role = role_text(turns[0]->role);
+    std::string want = shown(turns[0]);
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (!parts[i].input || parts[i].text != role) continue;
+      for (size_t j = i + 1; j < parts.size() && j <= i + 8; j++)
+        if (parts[j].input && parts[j].text == want) return i;
+    }
+    return parts.size();
+  };
+  auto head_matches = [&]() {
+    return impl_->head_have && impl_->head_system == system && impl_->head_tools == tools && impl_->head_think == think &&
+           impl_->head_flags == chat_tools && !turns.empty() && impl_->head_role == turns[0]->role &&
+           !impl_->head_parts.empty();
+  };
+  auto save_head = [&]() {
+    size_t at = header_cut(impl_->parts);
+    if (!at || at >= impl_->parts.size()) {
+      impl_->head_have = false;
+      impl_->head_parts.clear();
+      return;
+    }
+    impl_->head_have = true;
+    impl_->head_system = system;
+    impl_->head_tools = tools;
+    impl_->head_think = think;
+    impl_->head_flags = chat_tools;
+    impl_->head_role = turns[0]->role;
+    impl_->head_parts.assign(impl_->parts.begin(), impl_->parts.begin() + (long)at);
+  };
   // The next prompt often changes only the latest turn. Keep the rendered start when that text is its own part.
   if (impl_->have && impl_->system == system && impl_->tools == tools && impl_->think == think &&
       impl_->chat_flags == chat_tools && !turns.empty() && impl_->roles.size() == turns.size()) {
@@ -212,6 +259,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     impl_->texts.swap(impl_->prev_texts);
     impl_->parts.swap(impl_->prev_parts);
     impl_->have = true;
+    save_head();
     return impl_->parts;
   }
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
@@ -219,15 +267,16 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
   bool native_tools = tools && t->caps.supports_tools && (t->caps.supports_tool_calls || python);
   std::string sys = tools && !native_tools ? with_tools(system, chat_tools) : system;
 
-  auto build = [&](bool structured, const std::vector<const Message *> &use) {
+  auto build = [&](bool structured, const std::vector<const Message *> &use, bool emit_tools = true) {
     json msgs = json::array();
     bool fold_system = !t->caps.supports_system_role;
-    if (!fold_system) msgs.push_back(message(*t, "system", sys));
+    std::string sys_now = emit_tools ? sys : system;
+    if (!fold_system) msgs.push_back(message(*t, "system", sys_now));
     std::string last_call, last_id;
     int n = 0;
     for (const Message *m : use) {
       if (m->role == Role::User) {
-        msgs.push_back(message(*t, "user", fold_system ? sys + "\n\n" + m->text : m->text));
+        msgs.push_back(message(*t, "user", fold_system ? sys_now + "\n\n" + m->text : m->text));
         fold_system = false;
       } else if (m->role == Role::Assistant) {
         std::string body = m->text, reasoning;
@@ -280,12 +329,12 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     inp["messages"] = msgs;
     inp["add_generation_prompt"] = true;
     inp["enable_thinking"] = think;
-    if (structured) inp["tools"] = impl_->tools_for(chat_tools);
+    if (structured && emit_tools) inp["tools"] = impl_->tools_for(chat_tools);
 
     jinja::context ctx(t->src);
     jinja::global_from_json(ctx, inp, true);
     // Fallback tool instructions carry tag tokens the model expects to see as tags.
-    if (tools && !structured && t->caps.supports_system_role)
+    if (emit_tools && tools && !structured && t->caps.supports_system_role)
       jinja::value_mark_input(ctx.get_val("messages")->at(0)->at("content"), 0);
     ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(impl_->bos));
     ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(impl_->eos));
@@ -314,11 +363,6 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     }
     if (plain) {
       keep--;
-      auto shown = [](const Message *m) {
-        if (m->role != Role::Assistant) return m->text;
-        size_t end = m->text.find("</think>");
-        return end == std::string::npos ? m->text : trim(m->text.substr(end + 8));
-      };
       auto find_back = [](const std::vector<PromptPart> &parts, size_t from, const std::string &text) {
         while (from > 0) {
           from--;
@@ -328,23 +372,34 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
       };
       try {
         std::vector<const Message *> suffix(turns.begin() + (long)keep, turns.end());
-        auto tail = build(native_tools, suffix);
-        size_t cached_at = impl_->parts.size(), tail_at = tail.size();
-        bool found = true;
-        for (size_t i = impl_->roles.size(); i-- > keep && found;) {
-          cached_at = find_back(impl_->parts, cached_at, i < impl_->roles.size() && impl_->roles[i] == Role::Assistant
-                                                            ? shown(turns[i])
-                                                            : impl_->texts[i]);
-          if (cached_at == impl_->parts.size()) found = false;
-        }
-        for (size_t i = turns.size(); i-- > keep && found;) {
-          tail_at = find_back(tail, tail_at, shown(turns[i]));
-          if (tail_at == tail.size()) found = false;
-        }
-        if (found) {
-          std::vector<PromptPart> out(impl_->parts.begin(), impl_->parts.begin() + (long)cached_at + 1);
+        std::vector<PromptPart> out;
+        auto splice = [&](bool emit_tools) {
+          auto tail = build(native_tools, suffix, emit_tools);
+          size_t cached_at = impl_->parts.size(), tail_at = tail.size();
+          for (size_t i = impl_->roles.size(); i-- > keep;) {
+            cached_at = find_back(impl_->parts, cached_at, i < impl_->roles.size() && impl_->roles[i] == Role::Assistant
+                                                              ? shown(turns[i])
+                                                              : impl_->texts[i]);
+            if (cached_at == impl_->parts.size()) return false;
+          }
+          for (size_t i = turns.size(); i-- > keep;) {
+            tail_at = find_back(tail, tail_at, shown(turns[i]));
+            if (tail_at == tail.size()) return false;
+          }
+          out.assign(impl_->parts.begin(), impl_->parts.begin() + (long)cached_at + 1);
           out.insert(out.end(), tail.begin() + (long)tail_at + 1, tail.end());
-          return remember(std::move(out));
+          return true;
+        };
+        // The saved header already has the system text and tools, so the new tail can omit them.
+        if (tools && head_matches() && splice(false)) {
+          remember(std::move(out));
+          save_head();
+          return impl_->parts;
+        }
+        if (splice(true)) {
+          remember(std::move(out));
+          save_head();
+          return impl_->parts;
         }
       } catch (const std::exception &) {
       }
@@ -352,14 +407,30 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
   }
 
   try {
-    return remember(build(native_tools, turns));
+    // A later prompt with the same system text and tools can keep the rendered header.
+    if (tools && head_matches()) {
+      auto bare = build(native_tools, turns, false);
+      size_t at = header_cut(bare);
+      if (at && at < bare.size()) {
+        std::vector<PromptPart> out = impl_->head_parts;
+        out.insert(out.end(), bare.begin() + (long)at, bare.end());
+        remember(std::move(out));
+        save_head();
+        return impl_->parts;
+      }
+    }
+    remember(build(native_tools, turns));
+    save_head();
+    return impl_->parts;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "matrixchat: chat template error: %s\n", e.what());
   }
   if (native_tools) {
     sys = with_tools(system, chat_tools);
     try {
-      return remember(build(false, turns));
+      remember(build(false, turns));
+      save_head();
+      return impl_->parts;
     } catch (const std::exception &) {
     }
   }
@@ -383,5 +454,7 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     len = llama_chat_apply_template(name, chat.data(), chat.size(), true, &out[0], (int)out.size());
   }
   out.resize(len > 0 ? len : 0);
-  return remember({{out, false}});
+  remember({{out, false}});
+  save_head();
+  return impl_->parts;
 }
