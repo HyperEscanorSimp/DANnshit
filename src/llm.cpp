@@ -37,8 +37,6 @@
 #include <psapi.h>
 #endif
 
-static CpuUse cpu_use();
-
 Llm::Llm(const Config &cfg) : cfg_(cfg) {
   llama_log_set(
       [](ggml_log_level level, const char *text, void *d) {
@@ -335,7 +333,7 @@ int model_threads(int wanted) {
   return std::max(1, std::min({8, cores, logical}));
 }
 
-static CpuUse cpu_use() {
+CpuUse cpu_use() {
   CpuUse u;
 #ifdef _WIN32
   FILETIME idle, kern, user, c, e, pk, pu;

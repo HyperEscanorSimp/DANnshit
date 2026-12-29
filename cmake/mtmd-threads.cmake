@@ -1,0 +1,16 @@
+# mtmd fixes its thread count when a projector loads. Add a setter so DAN can leave room for busy programs.
+# Only mtmd.cpp is rebuilt. If mtmd changes shape, the count stays as loaded.
+set(_mtmd_cpp "${LLAMA_DIR}/tools/mtmd/mtmd.cpp")
+if(EXISTS "${_mtmd_cpp}")
+  file(READ "${_mtmd_cpp}" _mtmd_src)
+  set(_mtmd_ok FALSE)
+  if(_mtmd_src MATCHES "matrixchat_mtmd_set_threads")
+    set(_mtmd_ok TRUE)
+  elseif(_mtmd_src MATCHES "struct mtmd_context {" AND _mtmd_src MATCHES "\n    int n_threads;" AND _mtmd_src MATCHES "ctx->n_threads")
+    file(APPEND "${_mtmd_cpp}" "\nextern \"C\" void matrixchat_mtmd_set_threads(mtmd_context * ctx, int n) { ctx->n_threads = n; }\n")
+    set(_mtmd_ok TRUE)
+  endif()
+  if(_mtmd_ok)
+    set_property(SOURCE src/vision_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS MATRIXCHAT_MTMD_THREADS)
+  endif()
+endif()

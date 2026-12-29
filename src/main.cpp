@@ -6931,6 +6931,7 @@ struct App {
     time_t now = time(nullptr);
     if (now != task_check) {
       task_check = now;
+      watch_cpu();
       if (now % 5 == 0 && attachment.empty()) trim_addons();
       if (!task_id && waiting.empty() && urgent.empty() && restart_at < 0 && !busy() && llm->state() == LlmState::Ready)
         if (Task *t = tasks.due(now)) start_task(*t);

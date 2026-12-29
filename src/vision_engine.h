@@ -46,6 +46,8 @@ class VisionEngine {
 // Add-on models that are not in use wait in a shared pool, so either engine can reuse them.
 // Frees pooled models that have been idle too long or that memory is needed for.
 void trim_addons(bool all = false);
+// Keeps a recent measure of how busy other programs are. Call about once a second.
+void watch_cpu();
 // Frees every pooled add-on model.
 void clear_addons();
 

@@ -91,6 +91,7 @@ find_package(Threads REQUIRED)
 # installed copy of DAN rebuild all of it on its next /update, which can take an hour on a slow computer.
 # Put new flags on the app's own targets instead.
 target_compile_options(mtmd PRIVATE -Os -w -ffunction-sections -fdata-sections)
+include(cmake/mtmd-threads.cmake)
 
 # Keep the binary small. The inference kernels in ggml stay built for speed,
 # and the rest of llama.cpp is built for size.

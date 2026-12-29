@@ -40,6 +40,7 @@ struct VisionEngine::Impl {
   double used = 0;
   int64_t bytes = 0;
   int gpu = 0;
+  int cores = 0;  // threads on the CPU, or 0 on the GPU
   // The model's state right after reading the last image, so another question about it starts from there.
   struct Seen {
     std::string key;  // image size, pixels and the prompt up to the end of the image
@@ -83,6 +84,85 @@ Pool &pool() {
 }  // namespace
 
 static const int64_t kGB = 1ll << 30;
+
+#ifdef MATRIXCHAT_MTMD_THREADS
+extern "C" void matrixchat_mtmd_set_threads(mtmd_context *ctx, int n);
+#endif
+
+// Cores kept busy by other programs, measured over the last second or so.
+namespace {
+struct Load {
+  std::mutex mu;
+  CpuUse from, prev;
+  double others = 0, at = 0;
+};
+Load &cpu_load() {
+  static Load l;
+  return l;
+}
+}  // namespace
+
+void watch_cpu() {
+  Load &l = cpu_load();
+  CpuUse now = cpu_use();
+  std::lock_guard<std::mutex> g(l.mu);
+  l.prev = l.from;
+  l.from = now;
+}
+
+static double others_now(bool may_wait) {
+  Load &l = cpu_load();
+  CpuUse now = cpu_use();
+  std::unique_lock<std::mutex> g(l.mu);
+  CpuUse from = now.at - l.from.at >= 0.5 ? l.from : l.prev;
+  if (from.at > 0 && now.at - from.at <= 5 && now.others_since(from) >= 0) {
+    l.others = now.others_since(from), l.at = now.at;
+  } else if (may_wait && now.at > 0 && (l.at == 0 || now.at - l.at > 5)) {
+    g.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(210));
+    CpuUse later = cpu_use();
+    g.lock();
+    l.others = std::max(0.0, later.others_since(now)), l.at = later.at;
+  }
+  return l.others;
+}
+
+// Picks the threads for one add-on call and follows changes in other programs' load while it runs.
+class Pacer {
+ public:
+  explicit Pacer(VisionEngine::Impl &v) : v_(v) {
+    if (v.cores < 2) return;
+    set(others_now(true));
+    mark_ = cpu_use();
+  }
+  void tick() {
+    if (v_.cores < 2 || secs() - mark_.at < 1) return;
+    CpuUse now = cpu_use();
+    double o = now.others_since(mark_);
+    if (o < 0) return;
+    mark_ = now;
+    Load &l = cpu_load();
+    {
+      std::lock_guard<std::mutex> g(l.mu);
+      l.others = o, l.at = now.at;
+    }
+    set(o);
+  }
+
+ private:
+  void set(double others) {
+    int th = prompt_threads(v_.cores, (int)std::thread::hardware_concurrency(), others);
+    if (th == now_) return;
+    now_ = th;
+    llama_set_n_threads(v_.ctx, th, th);
+#ifdef MATRIXCHAT_MTMD_THREADS
+    matrixchat_mtmd_set_threads(v_.mctx, th);
+#endif
+  }
+  VisionEngine::Impl &v_;
+  CpuUse mark_;
+  int now_ = 0;
+};
 
 // How long an idle add-on stays loaded, given the free memory.
 static double keep_for(const Specs &s) {
@@ -311,6 +391,7 @@ bool VisionEngine::load_now(const std::string &model, const std::string &mmproj,
     v.tmpl = src ? src : "";
     v.bos = tok(llama_vocab_bos(vocab));
     v.eos = tok(llama_vocab_eos(vocab));
+    v.cores = mp.n_gpu_layers > 0 ? 0 : th;
     v.model_path = model;
     v.proj_path = mmproj;
   }
@@ -479,8 +560,10 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
       v.seen = Impl::Seen();
     }
   }
+  Pacer pace(v);
   for (size_t i = from; i < n && rc == 0; i++) {
     if (cancel) break;
+    pace.tick();
     rc = mtmd_helper_eval_chunk_single(v.mctx, v.ctx, mtmd_input_chunks_get(chunks, i), pos, 0, 1024, i + 1 == n, &pos);
     if (rc == 0 && upto && i + 1 == upto && !cancel) {
       v.seen = Impl::Seen();
@@ -507,6 +590,7 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
   if (open != std::string::npos && tail.find("</think>", open) == std::string::npos) answer = "<think>";
   int limit = std::min(max_out, n_ctx - (int)pos - 1);
   for (int i = 0; i < limit && !cancel; i++) {
+    pace.tick();
     llama_token t = llama_sampler_sample(v.smpl, v.ctx, -1);
     if (llama_vocab_is_eog(vocab, t)) break;
     std::string s = piece(vocab, t, false);
@@ -623,6 +707,7 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
   llama_memory_clear(llama_get_memory(v.ctx), true);
   llama_set_embeddings(v.ctx, true);
   llama_sampler_reset(v.smpl);
+  Pacer pace(v);
   mtmd_helper_gen_audio *g = mtmd_helper_gen_audio_init(v.ctx, v.mctx);
   auto done = [&](const std::string &e) {
     if (g) mtmd_helper_gen_audio_free(g);
@@ -642,6 +727,7 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
   if (mtmd_helper_gen_audio_set_input(g, &inp) != 0) return done("The voice model could not read that text.");
   for (;;) {
     if (cancel) return done("Stopped.");
+    pace.tick();
     int rc = mtmd_helper_gen_audio_step_prompt(g, (int32_t)llama_n_batch(v.ctx));
     if (rc < 0) return done("The voice model failed while reading the text.");
     if (rc == 0) break;
@@ -653,6 +739,7 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
   bool stop = false;
   for (int i = 0; i < limit && !stop; i++) {
     if (cancel) return done("Stopped.");
+    pace.tick();
     const float *next = nullptr;
     if (mtmd_helper_gen_audio_step_gen(g, t, h, &next, &stop) != 0) return done("The voice model failed while speaking.");
     if (!next) break;

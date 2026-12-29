@@ -65,6 +65,8 @@ struct CpuUse {
   }
 };
 
+CpuUse cpu_use();
+
 // Threads for reading a prompt. Leaves room for other busy programs, since llama.cpp's threads stall
 // whenever one of them has to wait for a core. Never drops below half of `threads`.
 inline int prompt_threads(int threads, int logical, double others) {
