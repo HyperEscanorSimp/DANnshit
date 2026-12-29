@@ -2148,7 +2148,9 @@ struct App {
         if (fam.params == 0) fam.params = inner.params;
       }
     }
-    if (fam.name.empty()) return notice("Could not tell which model " + base_name(cur) + " is.");
+    // Older converters named every fine-tune just "LLaMA v2", which would find a different model.
+    if (fam.name.empty() || (fam.params == 0 && lower(gguf_name(cur)).rfind("llama v", 0) == 0))
+      return notice("Could not tell which model " + base_name(cur) + " is. Give the file its original name and try again.");
     std::vector<Upgrade> known;
     for (auto &m : known_models()) {
       if (m == cur) continue;

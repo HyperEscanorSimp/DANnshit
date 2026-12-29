@@ -77,6 +77,7 @@ static void test_markers() {
   CHECK(visible_text("Hi<|im_end|>\n<|im_start|>user", false) == "Hi");
 
   CHECK(guess_format("spicyboros-7b-2.2.Q4_K_M.gguf") == "airoboros");
+  CHECK(guess_format("spicyboros-7b-2.2-IQ4_XS.gguf") == "airoboros");
   CHECK(guess_format("airoboros-l2-13b-3.1.Q4_K_M.gguf") == "llama2");
   CHECK(pick_format({"model.gguf", "Spicyboros 7b 2.2"}, false) == "airoboros");
   CHECK(pick_format({"model.gguf", "LLaMA v2"}, false) == "vicuna");
@@ -553,11 +554,17 @@ static void test_upgrade() {
   add("Qwen3.5-0.8B-Q4_0.gguf", "/tmp/qwen", 20);
   add("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-same", 110);
   std::atomic<bool> local{true};
-  Faster got = find_faster("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-cur", model_family("LFM3-1.7B-Q4_K_M.gguf"), 110, faster, local);
+  Faster got = find_faster("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-cur", model_family("LFM3-1.7B-Q4_K_M.gguf"), 120, faster, local);
   CHECK(got.name == "LFM3-1.7B-Q4_0.gguf" && got.path == "/tmp/lfm-q4");
   add("LFM3-1.7B-Q6_K.gguf", "/tmp/lfm-q6", 90);
   got = find_faster("LFM3-1.7B-Q8_0.gguf", "/tmp/lfm-q8", model_family("LFM3-1.7B-Q8_0.gguf"), 200, faster, local);
   CHECK(got.name == "LFM3-1.7B-Q6_K.gguf");
+  faster.clear();
+  add("spicyboros-7b-2.2-Q4_K_S.gguf", "/tmp/spicy-ks", 3857);
+  add("spicyboros-7b-2.2-IQ4_XS.gguf", "/tmp/spicy-iq", 3619);
+  std::string spicy = "spicyboros-7b-2.2.Q4_K_M.gguf";
+  CHECK(find_faster(spicy, "/tmp/spicy", model_family(spicy), 4081, faster, local).name.empty());
+  CHECK(find_faster(spicy, "/tmp/spicy", model_family(spicy), 5000, faster, local).name == "spicyboros-7b-2.2-Q4_K_S.gguf");
   faster.clear();
   add("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-same", 110);
   add("Qwen3.5-2B-Q4_0.gguf", "/tmp/qwen2", 20);

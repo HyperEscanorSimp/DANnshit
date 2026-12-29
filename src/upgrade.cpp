@@ -607,6 +607,12 @@ static ModelFamily file_family(const string &name, const string &path) {
   return fam;
 }
 
+// Order among types of similar quality. On a CPU, Q4_K_S answers fastest, and IQ4 and Q4_0 read prompts slower.
+static int cpu_speed(const string &name) {
+  string n = lower(base_name(name));
+  return n.find("k_s") != string::npos ? 2 : n.find("iq") == string::npos ? 1 : 0;
+}
+
 Faster find_faster(const string &current, const string &path, const ModelFamily &family, int64_t bytes,
                    const std::vector<Upgrade> &known, const std::atomic<bool> &cancel) {
   Faster best;
@@ -614,13 +620,16 @@ Faster find_faster(const string &current, const string &path, const ModelFamily 
   int cur = model_quality(current, path);
   int best_rank = -1;
   auto consider = [&](const string &name, const string &url, const string &local, int64_t size, ModelFamily fam) {
-    if (size <= 0 || size >= bytes || weak_quant(name)) return;
+    // A file that is barely smaller is not worth a download, and IQ4 is no faster than a Q4_K_M 11% larger.
+    if (size <= 0 || size > bytes * (cpu_speed(name) ? 0.9 : 0.85) || weak_quant(name)) return;
     if (lower(name).find("mmproj") != string::npos) return;
     if (!same_model(family, fam)) return;
     int rank = model_quality(name, local);
     if (rank < 5 || rank < cur - 1) return;
-    bool better = best.name.empty() || rank > best_rank || (rank == best_rank && size < best.bytes) ||
-                  (rank == best_rank && size == best.bytes && best.path.empty() && !local.empty());
+    int speed = cpu_speed(name), best_speed = cpu_speed(best.name);
+    bool tie = rank == best_rank && speed == best_speed;
+    bool better = best.name.empty() || rank > best_rank || (rank == best_rank && speed > best_speed) || (tie && size < best.bytes) ||
+                  (tie && size == best.bytes && best.path.empty() && !local.empty());
     if (!better) return;
     best.name = name, best.url = url, best.path = local, best.bytes = size;
     best_rank = rank;
