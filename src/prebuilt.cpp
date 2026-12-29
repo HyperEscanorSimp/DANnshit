@@ -55,7 +55,8 @@ int release_running(const string &report) {
   if (count == "0") return 0;
   string status = value("status");
   if (status.empty()) return -1;
-  return status == "completed" ? 0 : 1;
+  if (status != "completed") return 1;
+  return value("conclusion") == "success" ? 2 : 0;
 }
 
 bool release_branch(const string &workflow, const string &branch) {

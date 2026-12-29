@@ -22,6 +22,7 @@ std::string release_url(const std::string &commit);
 // Where GitHub reports the workflow run that builds the release for `commit`.
 std::string release_run_url(const std::string &commit);
 // Whether that report shows a run still going (1), finished or absent (0), or is unreadable (-1).
+// A run that succeeded counts as 2.
 int release_running(const std::string &report);
 // Whether the release workflow `workflow` builds pushes to `branch`.
 bool release_branch(const std::string &workflow, const std::string &branch);

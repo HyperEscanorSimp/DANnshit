@@ -377,6 +377,7 @@ bool Updater::await_release(const string &commit, const std::function<int()> &fe
     if (run({"curl", "-q", "-fsS", "--proto", "=https", "--connect-timeout", "5", "--max-time", "10", "--max-filesize",
              "262144", "--", release_run_url(commit)}, out, 15) == 0)
       running = release_running(out);
+    if (running == 2) return fetch() == 0;
     // A run can take a moment to appear after a push.
     if (running == 0 && out.find("\"completed\"") == string::npos && age < 120) running = 1;
     if (running == 0 || (running < 0 && age > 600)) return false;
@@ -425,14 +426,19 @@ string Updater::fetch_prebuilt(const string &commit, const string &gpu, const st
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
-  auto get = [&](const string &name, long long max, int secs) {
+  int tries = 0;
+  auto get = [&](const string &name, long long max, int secs, bool again = false) {
+    // GitHub briefly remembers a 404 for a URL, so a retry asks with a new one.
+    string url = base + name;
+    if (again && base.rfind("file:", 0) != 0) url += "?try=" + std::to_string((long long)std::time(nullptr)) + "-" + std::to_string(++tries);
     return run({"curl", "-q", "-fsSL", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "--max-time",
-                std::to_string(secs), "--max-filesize", std::to_string(max), "-w", "%{http_code}", "-o", dir + "/" + name, "--", base + name},
+                std::to_string(secs), "--max-filesize", std::to_string(max), "-w", "%{http_code}\\n", "-o", dir + "/" + name, "--", url},
                out, secs + 10, true) == 0;
   };
-  auto manifest = [&] { return get("manifest.txt", 65536, 30) ? 0 : 1; };
-  if (manifest() != 0) {
+  auto manifest = [&] { return get("manifest.txt", 65536, 30, true) ? 0 : 1; };
+  if (!get("manifest.txt", 65536, 30)) {
     // Only a missing file can mean the release is still being built.
+    out = trim(out);
     bool missing = out.size() >= 3 && out.compare(out.size() - 3, 3, "404") == 0;
     if (!releases_.empty() && base.rfind("file:", 0) == 0) missing = true;
     if (!missing || !await_release(commit, manifest)) return "no prebuilt update is published for this version yet.";
@@ -450,7 +456,7 @@ string Updater::fetch_prebuilt(const string &commit, const string &gpu, const st
 
   stage("downloading update (" + b->level + ")...");
   string packed = dir + "/" + b->file, unpacked = packed.substr(0, packed.size() - 3);
-  if (!get(b->file, b->size, 300)) return "could not download the prebuilt update.";
+  if (!get(b->file, b->size, 300) && (cancel_ || !get(b->file, b->size, 300, true))) return "could not download the prebuilt update.";
   if ((int64_t)fs::file_size(packed, ec) != b->size || ec || file_sha256(packed, &cancel_) != b->sha256)
     return "the prebuilt update failed its SHA-256 check.";
   if (run({"gzip", "-d", "-f", packed}, out, 60, true) != 0) return "could not unpack the prebuilt update.";
@@ -623,7 +629,7 @@ void Updater::do_update(const string &gpu) {
     fs::remove_all(data_dir_ + "/prebuilt", ec);
     if (why.empty()) source = fetched;
     else std::ofstream(log_, std::ios::app) << "Building from source: " << why << "\n";
-    stage("building update...");
+    stage(why.empty() ? "checking update..." : "building update...");
     return why.empty();
   };
   bool ok = false;

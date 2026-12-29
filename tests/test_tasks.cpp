@@ -277,6 +277,7 @@ static void test_prebuilt(const std::string &dir) {
   CHECK(!release_remote("https://evil.example/x@github.com/HyperEscanorSimp/DANnshit"));
   CHECK(release_url(c) == "https://github.com/hyperescanorsimp/dannshit/releases/download/dan-" + c + "/");
   CHECK(release_running("{\"total_count\": 1, \"workflow_runs\": [{\"status\": \"in_progress\", \"conclusion\": null}]}") == 1);
+  CHECK(release_running("{\"total_count\":1,\"workflow_runs\":[{\"status\":\"completed\",\"conclusion\":\"success\"}]}") == 2);
   CHECK(release_running("{\"total_count\":1,\"workflow_runs\":[{\"status\":\"completed\"}]}") == 0);
   CHECK(release_running("{\n  \"total_count\": 0,\n  \"workflow_runs\": []\n}") == 0);
   CHECK(release_running("{\"message\": \"API rate limit exceeded\", \"status\": \"403\"}") == -1);
