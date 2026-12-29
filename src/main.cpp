@@ -7238,7 +7238,7 @@ struct App {
   } left_layout;
   int shown_chat = 0;
 
-  // Scroll place of the chat that was open before this one.
+  // Scroll place of each chat that has been left.
   struct ChatPlace {
     int chat = 0;
     bool follow = true;
@@ -7247,27 +7247,44 @@ struct App {
     int saved = -1;
     uint32_t end = 0;
     float off = 0;
-  } left_place;
+  };
+  std::vector<ChatPlace> places;
+
+  ChatPlace place_of(int id) const {
+    for (const ChatPlace &place : places)
+      if (place.chat == id) return place;
+    return {};
+  }
 
   void remember_place() {
-    left_place = {};
     if (!shown_chat) return;
-    left_place.chat = shown_chat;
-    left_place.follow = follow;
-    left_place.lh = lh;
-    left_place.scroll = scroll;
-    if (follow || lines.empty()) return;
-    if (dirty) relayout();
-    for (int i = std::min((int)lines.size() - 1, (int)(scroll / std::max(1, lh))); i >= 0; i--) {
-      int msg = lines[i].msg;
-      if (msg < 0 || msg >= (int)msgs.size() || lines[i].ends.empty() || msgs[msg].role == Role::Notice) continue;
-      int saved = 0;
-      for (int j = 0; j < msg; j++) saved += msgs[j].role != Role::Notice;
-      left_place.saved = saved;
-      left_place.end = lines[i].ends.back();
-      left_place.off = scroll / lh - i;
-      return;
+    bool exists = false;
+    for (const auto &chat : store.chats) exists |= chat.id == shown_chat;
+    if (!exists) return;
+    ChatPlace place;
+    place.chat = shown_chat;
+    place.follow = follow;
+    place.lh = lh;
+    place.scroll = scroll;
+    if (!follow && !lines.empty()) {
+      if (dirty) relayout();
+      for (int i = std::min((int)lines.size() - 1, (int)(scroll / std::max(1, lh))); i >= 0; i--) {
+        int msg = lines[i].msg;
+        if (msg < 0 || msg >= (int)msgs.size() || lines[i].ends.empty() || msgs[msg].role == Role::Notice) continue;
+        int saved = 0;
+        for (int j = 0; j < msg; j++) saved += msgs[j].role != Role::Notice;
+        place.saved = saved;
+        place.end = lines[i].ends.back();
+        place.off = scroll / lh - i;
+        break;
+      }
     }
+    for (ChatPlace &saved : places)
+      if (saved.chat == shown_chat) {
+        saved = place;
+        return;
+      }
+    places.push_back(place);
   }
 
   void show_place(const ChatPlace &back, bool same) {
@@ -7353,8 +7370,8 @@ struct App {
   }
 
   void show_chat() {
-    ChatPlace back = left_place;
     remember_place();
+    ChatPlace back = place_of(store.chat);
     KeptLayout leaving = take_layout();
     clear_sel();
     chat_ctx.clear();
@@ -7427,7 +7444,8 @@ struct App {
       bool here = id == store.chat;
       store.delete_chat(id);
       if (left_layout.chat == id) left_layout = {};
-      if (left_place.chat == id) left_place = {};
+      places.erase(std::remove_if(places.begin(), places.end(), [id](const ChatPlace &place) { return place.chat == id; }),
+                   places.end());
       llm->drop_prompt();
       drop_persona(store.data_dir, id);
       persona_chat = 0;
