@@ -120,6 +120,16 @@ struct ChatTemplate::Impl {
   int head_flags = 0;
   Role head_role = Role::User;
   std::vector<PromptPart> head_parts;
+  // A few earlier renders, so a retried reply can reuse its prompt after later renders.
+  struct Saved {
+    std::string system;
+    bool tools = false, think = false;
+    int flags = 0;
+    std::vector<Role> roles;
+    std::vector<std::string> texts;
+    std::vector<PromptPart> parts;
+  };
+  std::vector<Saved> recent;
 };
 
 const std::vector<std::string> kFormats = {"auto", "chatml", "alpaca", "vicuna", "llama2", "mistral", "zephyr"};
@@ -171,6 +181,15 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
   };
   auto remember = [&](std::vector<PromptPart> out) {
     if (impl_->have) {
+      bool kept = false;
+      for (auto &saved : impl_->recent)
+        kept |= saved.system == impl_->system && saved.tools == impl_->tools && saved.think == impl_->think &&
+                saved.flags == impl_->chat_flags && saved.roles == impl_->roles && saved.texts == impl_->texts;
+      if (!kept) {
+        if (impl_->recent.size() == 4) impl_->recent.erase(impl_->recent.begin());
+        impl_->recent.push_back({impl_->system, impl_->tools, impl_->think, impl_->chat_flags, impl_->roles, impl_->texts,
+                                 impl_->parts});
+      }
       impl_->prev_have = true;
       impl_->prev_system = std::move(impl_->system);
       impl_->prev_tools = impl_->tools;
@@ -261,6 +280,32 @@ std::vector<PromptPart> ChatTemplate::render(const std::string &system, const st
     impl_->have = true;
     save_head();
     return impl_->parts;
+  }
+  // A retried reply can reuse an earlier render when the chat has not changed.
+  for (auto &saved : impl_->recent) {
+    if (saved.system == system && saved.tools == tools && saved.think == think && saved.flags == chat_tools &&
+        same_turns(saved.roles, saved.texts)) {
+      if (impl_->have) {
+        impl_->prev_have = true;
+        impl_->prev_system = std::move(impl_->system);
+        impl_->prev_tools = impl_->tools;
+        impl_->prev_think = impl_->think;
+        impl_->prev_flags = impl_->chat_flags;
+        impl_->prev_roles = std::move(impl_->roles);
+        impl_->prev_texts = std::move(impl_->texts);
+        impl_->prev_parts = std::move(impl_->parts);
+      }
+      impl_->have = true;
+      impl_->system = saved.system;
+      impl_->tools = saved.tools;
+      impl_->think = saved.think;
+      impl_->chat_flags = saved.flags;
+      impl_->roles = saved.roles;
+      impl_->texts = saved.texts;
+      impl_->parts = saved.parts;
+      save_head();
+      return impl_->parts;
+    }
   }
   Tmpl *t = tools && impl_->tool ? impl_->tool.get() : impl_->base.get();
   bool python = t->src.find("List of tools: [") != std::string::npos;
