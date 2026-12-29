@@ -117,5 +117,7 @@ jobs:
             echo "$tag is already published."
             exit 0
           fi
-          gh release create "$tag" dist/*.gz dist/manifest.txt dist/manifest.sig --target "$GITHUB_SHA" \
-            --title "DAN ${GITHUB_SHA::7}" --notes "Signed prebuilt update for $GITHUB_REF_NAME." --prerelease --latest=false
+          # No --target: GitHub refuses to tag a commit whose workflows differ from main's with this token.
+          # The tag name and the signed manifest both name the commit.
+          gh release create "$tag" dist/*.gz dist/manifest.txt dist/manifest.sig \
+            --title "DAN ${GITHUB_SHA::7}" --notes "Signed prebuilt update for commit $GITHUB_SHA on $GITHUB_REF_NAME." --prerelease --latest=false
