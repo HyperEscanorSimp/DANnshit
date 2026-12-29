@@ -46,8 +46,8 @@ class Llm {
   void drop_prompt();
   LlmState state() const { return state_; }
   std::vector<LlmEvent> poll();
-  // Estimated seconds left in the current reply, or -1 if unknown.
-  int eta() const { return eta_; }
+  // Estimated seconds left in the current reply, 0 once the estimate has run out, or -1 if unknown.
+  int eta() const;
   // True if the last reply stopped at its token limit.
   bool truncated() const { return truncated_; }
   // First history turn kept in the last prompt.
@@ -80,7 +80,7 @@ class Llm {
   std::atomic<bool> cancel_{false};
   int wake_r_ = -1, wake_w_ = -1;
   std::atomic<LlmState> state_{LlmState::Empty};
-  std::atomic<int> eta_{-1};
+  std::atomic<double> eta_end_{-1};  // when the current reply should finish, or -1
   std::atomic<bool> truncated_{false}, on_gpu_{false}, gpu_failure_{false};
   std::string gpu_note_, loaded_path_;
   int pending_budget_ = 0;

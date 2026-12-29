@@ -519,14 +519,11 @@ struct App {
   Updater updater;
   bool restart = false;
   float restart_at = -1;
-  int eta_seen = -1;
-  float eta_at = 0;
 
   std::string eta_text() {
-    int e = llm->eta();
-    if (e < 0) return "";
-    if (e != eta_seen) eta_seen = e, eta_at = time_s;
-    int left = std::max(1, e - (int)(time_s - eta_at));
+    int left = llm->eta();
+    if (left < 0) return "";
+    if (!left) return "  taking longer than expected";
     if (left >= 60) return "  ETA " + std::to_string(left / 60) + "m " + std::to_string(left % 60) + "s";
     return "  ETA " + std::to_string(left) + "s";
   }

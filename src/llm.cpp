@@ -112,7 +112,7 @@ void Llm::generate(const std::string &system, const std::vector<Message> &histor
   has_gen_ = true;
   has_warm_ = false;
   cancel_ = false;
-  eta_ = -1;
+  eta_end_ = -1;
   state_ = LlmState::Busy;
   cv_.notify_one();
 }
@@ -215,13 +215,18 @@ static double now_s() {
 }
 
 void Llm::update_eta(int done, int limit) {
-  double gen = gen_rate_ > 0 ? gen_rate_ : 10;
+  double gen = gen_rate_ > 0 ? gen_rate_ : prompt_rate_ > 0 ? prompt_rate_ / 6 : 10;
   double pre = prompt_rate_ > 0 ? prompt_rate_ : gen * 8;
   double expect = typical_ > 0 ? typical_ : std::min(limit, 120);
   // Once a reply runs past the usual length, expect it to go on a while longer.
   double left = done < expect ? expect - done : std::max(20.0, done * 0.3);
   left = std::min(left, (double)std::max(0, limit - done));
-  eta_ = (int)std::ceil(prompt_left_ / pre + left / gen);
+  eta_end_ = now_s() + prompt_left_ / pre + left / gen;
+}
+
+int Llm::eta() const {
+  double end = eta_end_;
+  return end < 0 ? -1 : (int)std::ceil(std::max(0.0, end - now_s()));
 }
 
 static std::string piece_of(const llama_vocab *v, llama_token tok, bool special) {
@@ -284,6 +289,18 @@ void release_mapped_pages(const std::string &path) {
 #else
   (void)want;
 #endif
+}
+
+std::string format_for(const llama_model *model, const std::string &path) {
+  if (llama_model_chat_template(model, nullptr) || llama_model_chat_template(model, "tool_use")) return "";
+  std::vector<std::string> names{path.substr(path.find_last_of('/') + 1)};
+  for (const char *key : {"general.name", "general.basename", "general.source.url", "general.url"}) {
+    char buf[512];
+    if (llama_model_meta_val_str(model, key, buf, sizeof buf) > 0) names.push_back(buf);
+  }
+  llama_token t[2];
+  bool chatml = llama_tokenize(llama_model_get_vocab(model), "<|im_start|>", 12, t, 2, false, true) == 1;
+  return pick_format(names, chatml);
 }
 
 void Llm::do_load(const std::string &path, const std::string &format) {
