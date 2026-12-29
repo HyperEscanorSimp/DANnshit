@@ -2131,6 +2131,54 @@ struct App {
     handle_model_request(r, true);
   }
 
+  Faster faster_found;
+
+  void optimize_speed() {
+    if (llm->state() != LlmState::Ready || model_path.empty()) return notice("Load a model first.");
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
+    std::string cur = model_path, name = base_name(cur);
+    for (auto &c : customs.list())
+      if (!c.model.empty() && base_name(c.model) == name && !c.base.empty()) name = base_name(c.base);
+    ModelFamily fam = model_family(name);
+    if (fam.version == std::vector<int>{1} && lower(name).find('1') == std::string::npos) {
+      ModelFamily inner = model_family(gguf_name(cur));
+      if (!inner.name.empty() && inner.version != std::vector<int>{1}) fam = inner;
+    }
+    if (fam.params == 0) {
+      ModelFamily inner = model_family(gguf_name(cur));
+      if (!inner.name.empty() && (fam.name.empty() || fam.name == inner.name)) {
+        if (fam.name.empty()) fam = inner;
+        if (fam.params == 0) fam.params = inner.params;
+      }
+    }
+    if (fam.name.empty()) return notice("Could not tell which model " + base_name(cur) + " is.");
+    std::vector<Upgrade> known;
+    for (auto &m : known_models()) {
+      if (m == cur) continue;
+      bool custom = false;
+      for (auto &c : customs.list()) custom |= c.model == m;
+      if (custom) continue;
+      Upgrade u;
+      u.name = base_name(m), u.path = m, u.bytes = bytes_of(m);
+      known.push_back(u);
+    }
+    int64_t size = bytes_of(cur);
+    faster_found = Faster();
+    run_job("looking for a faster " + fam.label + " model...", [this, name, cur, fam, size, known] {
+      faster_found = find_faster(name, cur, fam, size, known, job_cancel);
+    }, [this, fam, cur] {
+      if (job_cancel) return notice("Speed search stopped.");
+      Faster f = faster_found;
+      if (f.name.empty()) {
+        if (!f.error.empty()) return notice("Could not look for a faster version of " + base_name(cur) + ". " + f.error);
+        return notice("There is no faster version of " + base_name(cur) + " with similar quality. Still using " + base_name(cur) + ".");
+      }
+      notice("Faster version: " + f.name + "  (" + human_size((double)f.bytes) + ")" + (f.path.empty() ? "" : "  (installed)"));
+      if (!f.path.empty()) confirm_switch("text", f.path);
+      else offer_custom("text", f.url, "", f.bytes, "");
+    }, true);
+  }
+
   // ---------- Isolated jobs ----------
 
   // Work that runs in its own conversation, such as a request from a peer.
@@ -9157,6 +9205,7 @@ struct App {
           "/brave [install]   read and use the page open in Brave with the optional extension\n"
           "/vision [n|path]   list or switch vision models\n"
           "/upgrade model|<type>  get the newest version of this model family that fits\n"
+          "/optimize speed    pick a faster version of the loaded model with similar quality\n"
           "/addons [kind]     suggest models that fit and add or remove add-ons\n"
           "/foreground color <value>  change the green (name, #hex or r,g,b)\n"
           "/background color <value>  change the black\n"
@@ -9313,6 +9362,9 @@ struct App {
       notice("Usage: /now <message or command> runs it ahead of the current work.");
     } else if (cmd == "/upgrade") {
       upgrade_command(arg);
+    } else if (cmd == "/optimize") {
+      if (lower(arg) != "speed") notice("Usage: /optimize speed");
+      else optimize_speed();
     } else if (cmd == "/vision") {
       vision_command(arg);
     } else if (cmd == "/click" || cmd == "/rightclick" || cmd == "/doubleclick") {
@@ -9593,7 +9645,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
@@ -9614,6 +9666,7 @@ struct App {
         {"/notify", {"off", "on"}},
         {"/files", {"add", "list", "open", "remove"}},
         {"/upgrade", {"audio", "chat", "image", "model", "video", "vision", "voice"}},
+        {"/optimize", {"speed"}},
         {"/sound", {"download", "open", "play", "stop"}},
         {"/music", {"download", "play"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},

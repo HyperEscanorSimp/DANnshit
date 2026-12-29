@@ -450,6 +450,29 @@ static void test_upgrade() {
   sp.disk_free = 2000000000LL;
   r = find_upgrades("video", cur, model_family(cur), sp, known, stop);
   CHECK(r.found.empty() && !r.newest.empty());
+
+  std::vector<Upgrade> faster;
+  auto add = [&](const char *name, const char *path, int64_t bytes) {
+    Upgrade u;
+    u.name = name, u.path = path, u.bytes = bytes;
+    faster.push_back(u);
+  };
+  add("LFM3-1.7B-Q4_0.gguf", "/tmp/lfm-q4", 100);
+  add("LFM3-1.7B-Q3_K_M.gguf", "/tmp/lfm-q3", 40);
+  add("LFM3-1.2B-Q4_0.gguf", "/tmp/lfm-small", 30);
+  add("Qwen3.5-0.8B-Q4_0.gguf", "/tmp/qwen", 20);
+  add("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-same", 110);
+  std::atomic<bool> local{true};
+  Faster got = find_faster("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-cur", model_family("LFM3-1.7B-Q4_K_M.gguf"), 110, faster, local);
+  CHECK(got.name == "LFM3-1.7B-Q4_0.gguf" && got.path == "/tmp/lfm-q4");
+  add("LFM3-1.7B-Q6_K.gguf", "/tmp/lfm-q6", 90);
+  got = find_faster("LFM3-1.7B-Q8_0.gguf", "/tmp/lfm-q8", model_family("LFM3-1.7B-Q8_0.gguf"), 200, faster, local);
+  CHECK(got.name == "LFM3-1.7B-Q6_K.gguf");
+  faster.clear();
+  add("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-same", 110);
+  add("Qwen3.5-2B-Q4_0.gguf", "/tmp/qwen2", 20);
+  got = find_faster("LFM3-1.7B-Q4_K_M.gguf", "/tmp/lfm-cur", model_family("LFM3-1.7B-Q4_K_M.gguf"), 110, faster, local);
+  CHECK(got.name.empty());
 }
 
 static void test_editor() {

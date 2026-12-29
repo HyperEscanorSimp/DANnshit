@@ -35,3 +35,12 @@ UpgradeSearch find_upgrades(const std::string &kind, const std::string &current,
                             const std::vector<Upgrade> &known, const std::atomic<bool> &cancel);
 // The model name stored in a GGUF file, or "".
 std::string gguf_name(const std::string &model);
+
+// A faster file of the same model, or empty when none has similar quality.
+struct Faster {
+  std::string name, url, path, error;
+  int64_t bytes = 0;
+};
+// `current` is the loaded file name, `path` its location, and `bytes` its size.
+Faster find_faster(const std::string &current, const std::string &path, const ModelFamily &family, int64_t bytes,
+                   const std::vector<Upgrade> &known, const std::atomic<bool> &cancel);

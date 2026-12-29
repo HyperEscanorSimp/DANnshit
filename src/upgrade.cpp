@@ -6,9 +6,11 @@
 #include "voice.h"
 
 #include "gguf.h"
+#include "llama.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -487,4 +489,207 @@ UpgradeSearch find_upgrades(const string &kind, const string &current, const Mod
   });
   if (out.found.size() > 5) out.found.resize(5);
   return out;
+}
+
+// Same quality ranks as the GGUF picker: higher is closer to the original weights.
+static int quant_quality(const string &path) {
+  string n = lower(base_name(path));
+  auto has = [&](const char *k) { return n.find(k) != string::npos; };
+  if (has("f32")) return 0;
+  if (has("bf16") || has("f16")) return 1;
+  if (has("q8")) return 9;
+  if (has("q6")) return 8;
+  if (has("q5")) return 7;
+  if (has("q4_k_m") || has("qad")) return 6;
+  if (has("q4") || has("iq4") || has("nvfp4") || has("mxfp4")) return 5;
+  if (has("q3") || has("iq3")) return 3;
+  if (has("q2") || has("q1") || has("iq2") || has("iq1") || has("tq1") || has("tq2")) return 1;
+  return 4;
+}
+
+static bool quant_named(const string &path) {
+  string n = lower(base_name(path));
+  for (const char *k : {"f32", "f16", "bf16", "q8", "q6", "q5", "q4", "q3", "q2", "q1", "iq", "tq", "nvfp4", "mxfp4"})
+    if (n.find(k) != string::npos) return true;
+  return false;
+}
+
+static int type_quality(int t) {
+  switch (t) {
+    case LLAMA_FTYPE_ALL_F32: return 0;
+    case LLAMA_FTYPE_MOSTLY_F16:
+    case LLAMA_FTYPE_MOSTLY_BF16: return 1;
+    case LLAMA_FTYPE_MOSTLY_Q8_0: return 9;
+    case LLAMA_FTYPE_MOSTLY_Q6_K: return 8;
+    case LLAMA_FTYPE_MOSTLY_Q5_0:
+    case LLAMA_FTYPE_MOSTLY_Q5_1:
+    case LLAMA_FTYPE_MOSTLY_Q5_K_S:
+    case LLAMA_FTYPE_MOSTLY_Q5_K_M: return 7;
+    case LLAMA_FTYPE_MOSTLY_Q4_K_M: return 6;
+    case LLAMA_FTYPE_MOSTLY_Q4_0:
+    case LLAMA_FTYPE_MOSTLY_Q4_1:
+    case LLAMA_FTYPE_MOSTLY_Q4_K_S:
+    case LLAMA_FTYPE_MOSTLY_IQ4_NL:
+    case LLAMA_FTYPE_MOSTLY_IQ4_XS:
+    case LLAMA_FTYPE_MOSTLY_MXFP4_MOE:
+    case LLAMA_FTYPE_MOSTLY_NVFP4: return 5;
+    case LLAMA_FTYPE_MOSTLY_Q3_K_S:
+    case LLAMA_FTYPE_MOSTLY_Q3_K_M:
+    case LLAMA_FTYPE_MOSTLY_Q3_K_L:
+    case LLAMA_FTYPE_MOSTLY_IQ3_XXS:
+    case LLAMA_FTYPE_MOSTLY_IQ3_XS:
+    case LLAMA_FTYPE_MOSTLY_IQ3_S:
+    case LLAMA_FTYPE_MOSTLY_IQ3_M: return 3;
+    case LLAMA_FTYPE_MOSTLY_Q2_K:
+    case LLAMA_FTYPE_MOSTLY_Q2_K_S:
+    case LLAMA_FTYPE_MOSTLY_IQ2_XXS:
+    case LLAMA_FTYPE_MOSTLY_IQ2_XS:
+    case LLAMA_FTYPE_MOSTLY_IQ2_S:
+    case LLAMA_FTYPE_MOSTLY_IQ2_M:
+    case LLAMA_FTYPE_MOSTLY_IQ1_S:
+    case LLAMA_FTYPE_MOSTLY_IQ1_M:
+    case LLAMA_FTYPE_MOSTLY_TQ1_0:
+    case LLAMA_FTYPE_MOSTLY_TQ2_0:
+    case LLAMA_FTYPE_MOSTLY_Q1_0:
+    case LLAMA_FTYPE_MOSTLY_Q2_0: return 1;
+    default: return -1;
+  }
+}
+
+static int gguf_quality(const string &path) {
+  gguf_init_params p{true, nullptr};
+  gguf_context *g = gguf_init_from_file(path.c_str(), p);
+  if (!g) return -1;
+  int q = -1;
+  int64_t i = gguf_find_key(g, "general.file_type");
+  if (i >= 0) {
+    gguf_type t = gguf_get_kv_type(g, i);
+    if (t == GGUF_TYPE_UINT32) q = type_quality((int)gguf_get_val_u32(g, i));
+    else if (t == GGUF_TYPE_INT32) q = type_quality(gguf_get_val_i32(g, i));
+  }
+  gguf_free(g);
+  return q;
+}
+
+static int model_quality(const string &name, const string &path) {
+  if (quant_named(name)) return quant_quality(name);
+  if (!path.empty()) {
+    int q = gguf_quality(path);
+    if (q >= 0) return q;
+  }
+  return quant_quality(name);
+}
+
+static bool weak_quant(const string &name) {
+  string n = lower(base_name(name));
+  for (const char *q : {"q1", "q2", "iq1", "iq2", "tq1", "tq2", "f32"})
+    if (n.find(q) != string::npos) return true;
+  return false;
+}
+
+static bool same_model(const ModelFamily &a, const ModelFamily &b) {
+  if (a.name.empty() || a.name != b.name || a.variant != b.variant || a.version != b.version) return false;
+  if (a.params > 0) return b.params > 0 && std::fabs(a.params - b.params) <= 0.05;
+  return b.params == 0;
+}
+
+static ModelFamily file_family(const string &name, const string &path) {
+  ModelFamily fam = model_family(name);
+  if (path.empty() || (fam.params > 0 && !(fam.version == std::vector<int>{1} && lower(name).find('1') == string::npos))) return fam;
+  ModelFamily inner = model_family(gguf_name(path));
+  if (inner.name.empty()) return fam;
+  if (fam.name.empty() || fam.name == inner.name) {
+    if (fam.name.empty()) fam = inner;
+    if (fam.params == 0) fam.params = inner.params;
+    if (fam.variant.empty()) fam.variant = inner.variant;
+    if (fam.version == std::vector<int>{1} && inner.version != std::vector<int>{1}) fam.version = inner.version;
+  }
+  return fam;
+}
+
+Faster find_faster(const string &current, const string &path, const ModelFamily &family, int64_t bytes,
+                   const std::vector<Upgrade> &known, const std::atomic<bool> &cancel) {
+  Faster best;
+  if (bytes <= 0 || family.name.empty()) return best;
+  int cur = model_quality(current, path);
+  int best_rank = -1;
+  auto consider = [&](const string &name, const string &url, const string &local, int64_t size, ModelFamily fam) {
+    if (size <= 0 || size >= bytes || weak_quant(name)) return;
+    if (lower(name).find("mmproj") != string::npos) return;
+    if (!same_model(family, fam)) return;
+    int rank = model_quality(name, local);
+    if (rank < 5 || rank < cur - 1) return;
+    bool better = best.name.empty() || rank > best_rank || (rank == best_rank && size < best.bytes) ||
+                  (rank == best_rank && size == best.bytes && best.path.empty() && !local.empty());
+    if (!better) return;
+    best.name = name, best.url = url, best.path = local, best.bytes = size;
+    best_rank = rank;
+  };
+
+  for (const Upgrade &u : known) {
+    if (!u.path.empty() && !path.empty() && u.path == path) continue;
+    string name = u.name.empty() ? base_name(u.path) : u.name;
+    consider(name, u.url, u.path, u.bytes, file_family(name, u.path));
+  }
+  if (cancel || !best.name.empty()) return best;
+
+  string q;
+  for (unsigned char c : family.label.substr(0, family.label.find('-')))
+    if (std::isalnum(c)) q += (char)c;
+  std::vector<string> authors = {"unsloth", "ggml-org", "lmstudio-community", "bartowski"};
+  static const std::map<string, string> homes = {{"lfm", "LiquidAI"}, {"qwen", "Qwen"}, {"gemma", "google"}, {"granite", "ibm-granite"},
+                                                 {"mistral", "mistralai"}, {"ministral", "mistralai"}, {"olmo", "allenai"}, {"smollm", "HuggingFaceTB"}};
+  auto h = homes.find(family.name);
+  if (h != homes.end()) authors.insert(authors.begin(), h->second);
+  authors.push_back("");
+  std::vector<json> res(authors.size());
+  std::vector<std::thread> th;
+  for (size_t i = 0; i < authors.size(); i++)
+    th.emplace_back([&, i] {
+      string url = "https://huggingface.co/api/models?search=" + q + "&filter=gguf&direction=-1&limit=" +
+                   (authors[i].empty() ? "40&sort=downloads" : "40&sort=createdAt&author=" + authors[i]);
+      res[i] = fetch(url);
+    });
+  for (auto &t : th) t.join();
+  if (cancel) return best;
+
+  bool any = false;
+  std::vector<string> repos;
+  std::set<string> seen;
+  for (size_t i = 0; i < res.size(); i++) {
+    if (!res[i].is_array()) continue;
+    any = true;
+    for (size_t k = 0; k < res[i].size() && repos.size() < 8; k++) {
+      const json &m = res[i].at(k);
+      string id = str(m, "id");
+      if (hf_repo_id(id) != id || id.empty() || !seen.insert(id).second) continue;
+      ModelFamily rf = model_family(base_name(id));
+      if (rf.name != family.name) continue;
+      if (rf.variant != family.variant && !rf.variant.empty()) continue;
+      if (rf.version != family.version && rf.version != std::vector<int>{1}) continue;
+      if (family.params > 0 && rf.params > 0 && std::fabs(rf.params - family.params) > 0.05) continue;
+      repos.push_back(id);
+    }
+  }
+  if (!any) {
+    best.error = "Could not reach Hugging Face.";
+    return best;
+  }
+
+  for (const string &id : repos) {
+    if (cancel) return best;
+    string err;
+    auto files = hf_list(id, err);
+    if (!err.empty() && best.error.empty()) best.error = err;
+    for (auto &f : files) {
+      string name = base_name(f.path);
+      string local;
+      int64_t size = f.size;
+      for (const Upgrade &u : known)
+        if (!u.path.empty() && base_name(u.path) == name) local = u.path, size = u.bytes > 0 ? u.bytes : size;
+      consider(name, hf_file_url(id, f.path), local, size, model_family(name));
+    }
+  }
+  if (!best.name.empty()) best.error.clear();
+  return best;
 }
