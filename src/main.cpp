@@ -7226,6 +7226,67 @@ struct App {
   } left_layout;
   int shown_chat = 0;
 
+  // Scroll place of the chat that was open before this one.
+  struct ChatPlace {
+    int chat = 0;
+    bool follow = true;
+    int lh = 0;
+    float scroll = 0;
+    int saved = -1;
+    uint32_t end = 0;
+    float off = 0;
+  } left_place;
+
+  void remember_place() {
+    left_place = {};
+    if (!shown_chat) return;
+    left_place.chat = shown_chat;
+    left_place.follow = follow;
+    left_place.lh = lh;
+    left_place.scroll = scroll;
+    if (follow || lines.empty()) return;
+    if (dirty) relayout();
+    for (int i = std::min((int)lines.size() - 1, (int)(scroll / std::max(1, lh))); i >= 0; i--) {
+      int msg = lines[i].msg;
+      if (msg < 0 || msg >= (int)msgs.size() || lines[i].ends.empty() || msgs[msg].role == Role::Notice) continue;
+      int saved = 0;
+      for (int j = 0; j < msg; j++) saved += msgs[j].role != Role::Notice;
+      left_place.saved = saved;
+      left_place.end = lines[i].ends.back();
+      left_place.off = scroll / lh - i;
+      return;
+    }
+  }
+
+  void show_place(const ChatPlace &back, bool same) {
+    if (back.chat != store.chat || back.follow) {
+      follow = true;
+      scroll = bottom_target();
+      return;
+    }
+    if (!same && chat_ready) finish_chat_open();
+    follow = false;
+    if (same && back.lh == lh) {
+      scroll = back.scroll;
+      scroll_by(0);
+      return;
+    }
+    int seen = -1, msg = -1;
+    for (size_t i = 0; i < msgs.size() && msg < 0; i++)
+      if (msgs[i].role != Role::Notice && ++seen == back.saved) msg = (int)i;
+    bool placed = false;
+    if (msg >= 0 && msg < (int)laid.size()) {
+      for (size_t i = laid[msg].line; i < lines.size() && lines[i].msg <= msg; i++)
+        if (lines[i].msg == msg && !lines[i].ends.empty()) {
+          scroll = (i + back.off) * lh;
+          placed = true;
+          if (lines[i].ends.back() >= back.end) break;
+        }
+    }
+    if (!placed) scroll = back.scroll;
+    scroll_by(0);
+  }
+
   KeptLayout take_layout() {
     KeptLayout kept;
     if (!shown_chat || job || chat_ready || laid_cols != cols || laid.size() != msgs.size()) return kept;
@@ -7280,33 +7341,26 @@ struct App {
   }
 
   void show_chat() {
+    ChatPlace back = left_place;
+    remember_place();
     KeptLayout leaving = take_layout();
     clear_sel();
     chat_ctx.clear();
-    if (reuse_layout()) {
-      follow = true;
-      scroll = bottom_target();
-      shown_chat = store.chat;
-      left_layout = std::move(leaving);
-      return;
+    bool same = reuse_layout();
+    if (!same) {
+      msgs = store.load_history();
+      same = restore_layout();
+      if (same) relayout();
+      else {
+        chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
+        for (size_t i = chat_ready; i < msgs.size(); i++) prepare_message(msgs[i]);
+        if (msgs.empty()) notice(store.plain_chat() ? "New chat-only conversation. PC actions and tools are off here." : "New chat. Your first message becomes its title.");
+        relayout();
+      }
     }
-    msgs = store.load_history();
-    if (restore_layout()) {
-      relayout();
-      follow = true;
-      scroll = bottom_target();
-      shown_chat = store.chat;
-      left_layout = std::move(leaving);
-      return;
-    }
-    chat_ready = msgs.size() > kChatTail ? msgs.size() - kChatTail : 0;
-    for (size_t i = chat_ready; i < msgs.size(); i++) prepare_message(msgs[i]);
-    if (msgs.empty()) notice(store.plain_chat() ? "New chat-only conversation. PC actions and tools are off here." : "New chat. Your first message becomes its title.");
-    relayout();
-    follow = true;
-    scroll = bottom_target();
     shown_chat = store.chat;
     left_layout = std::move(leaving);
+    show_place(back, same);
   }
 
   void go_chat(int id) {
@@ -7361,6 +7415,7 @@ struct App {
       bool here = id == store.chat;
       store.delete_chat(id);
       if (left_layout.chat == id) left_layout = {};
+      if (left_place.chat == id) left_place = {};
       llm->drop_prompt();
       drop_persona(store.data_dir, id);
       persona_chat = 0;
