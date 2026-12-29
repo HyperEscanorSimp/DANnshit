@@ -43,6 +43,7 @@
 #include <deque>
 #include <clocale>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -451,6 +452,24 @@ struct Drop {
   float y, speed;
   int len;
 };
+
+// Size, time, and checksum of a recording, so a changed file is not mistaken for the last one.
+static bool recording_stamp(const std::string &path, long long &bytes, long long &mtime, uint64_t &sum) {
+  struct stat st {};
+  if (stat(path.c_str(), &st) != 0) return false;
+  bytes = (long long)st.st_size;
+  mtime = (long long)st.st_mtime;
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  sum = 1469598103934665603ull;
+  unsigned char buf[8192];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+    for (size_t i = 0; i < n; i++) sum = (sum ^ buf[i]) * 1099511628211ull;
+  bool ok = !ferror(f);
+  fclose(f);
+  return ok;
+}
 
 struct App {
   Store store;
@@ -3542,6 +3561,10 @@ struct App {
   std::string to_speak;
   // Last spoken clip, reused when the same text and voice are spoken again.
   std::string spoken_text, spoken_voice, spoken_model;
+  // Last transcription, reused when the same recording is transcribed again.
+  std::string heard_file, heard_model, heard_text;
+  long long heard_bytes = -1, heard_mtime = 0;
+  uint64_t heard_sum = 0;
 
   bool speaking_on() const { return store.cfg.get("speak") == "on"; }
 
@@ -3589,6 +3612,16 @@ struct App {
     int threads = store.cfg.threads;
     std::string wav = file.empty() ? store.data_dir + "/voice-in.wav" : file;
     bool rec = file.empty();
+    // The same unchanged recording can reuse the last transcript without listening again.
+    if (!rec && wav == heard_file && m.path == heard_model && !heard_text.empty()) {
+      long long bytes = -1, mtime = 0;
+      uint64_t sum = 0;
+      if (recording_stamp(wav, bytes, mtime, sum) && bytes == heard_bytes && mtime == heard_mtime && sum == heard_sum) {
+        edit_in_input(heard_text);
+        notice("Heard: " + heard_text + "\nPress Enter to send it.");
+        return;
+      }
+    }
     recording = rec;
     run_job(rec ? "listening...  (Enter when done, Esc cancels)" : "transcribing...  (Esc to stop)", [=] {
       if (rec) {
@@ -3607,6 +3640,18 @@ struct App {
       if (!voice_err.empty()) return notice(voice_err);
       std::string t = trim(visible_text(heard, false));
       if (t.empty()) return notice("No speech was heard.");
+      if (!rec) {
+        long long bytes = -1, mtime = 0;
+        uint64_t sum = 0;
+        if (recording_stamp(wav, bytes, mtime, sum)) {
+          heard_file = wav;
+          heard_model = m.path;
+          heard_bytes = bytes;
+          heard_mtime = mtime;
+          heard_sum = sum;
+          heard_text = t;
+        }
+      }
       edit_in_input(t);
       notice("Heard: " + t + "\nPress Enter to send it.");
     }, true);
