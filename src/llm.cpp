@@ -11,6 +11,7 @@
 
 #include "gpu.h"
 
+#include "gguf.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -164,7 +165,7 @@ void Llm::run() {
       do_warm(sys, tools, std::move(h));
       if (warmed_ && fresh_) write_kept();
       warmed_ = fresh_ = false;
-      if (model_) release_mapped_pages(loaded_path_);
+      if (model_ && repacked_) release_mapped_pages(loaded_path_);
     } else {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
@@ -175,7 +176,7 @@ void Llm::run() {
       l.unlock();
       fresh_ = false;
       do_generate(sys, h, tools, budget, chat_tools);
-      if (model_) release_mapped_pages(loaded_path_);
+      if (model_ && repacked_) release_mapped_pages(loaded_path_);
     }
   }
 }
@@ -317,6 +318,24 @@ int model_threads(int wanted) {
   return std::max(1, std::min({8, cores, logical}));
 }
 
+// On x86 the copy only speeds up Q4_0. Other types answer at the same speed and prepare prompts as fast or
+// faster straight from the file, which also loads at once and needs up to twice less memory.
+bool repack_weights(const std::string &path) {
+#if defined(__x86_64__) || defined(_M_X64)
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0 || st.st_size < (2ll << 30)) return true;
+  gguf_context *g = gguf_init_from_file(path.c_str(), {true, nullptr});
+  if (!g) return true;
+  int64_t k = gguf_find_key(g, "general.file_type");
+  bool q4_0 = k < 0 || gguf_get_kv_type(g, k) != GGUF_TYPE_UINT32 || gguf_get_val_u32(g, k) == LLAMA_FTYPE_MOSTLY_Q4_0;
+  gguf_free(g);
+  return q4_0;
+#else
+  (void)path;
+  return true;
+#endif
+}
+
 std::string format_for(const llama_model *model, const std::string &path) {
   if (llama_model_chat_template(model, nullptr) || llama_model_chat_template(model, "tool_use")) return "";
   std::vector<std::string> names{path.substr(path.find_last_of('/') + 1)};
@@ -349,6 +368,7 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   mp.n_gpu_layers = gpu_layers_for(path);
   if (!mp.n_gpu_layers && gpu_auto()) set_gpu_layers(0);
   mp.devices = gpu_devices(mp.n_gpu_layers);
+  mp.use_extra_bufts = repacked_ = repack_weights(path);
   try {
     model_ = llama_model_load_from_file(path.c_str(), mp);
   } catch (...) {
@@ -377,10 +397,19 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   };
   cp.abort_callback_data = this;
   cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
+  // Older models such as Llama 2 7B need over 2 GB for a 4096-token chat. Halve that with 8-bit entries.
+  const ggml_type kv_type = cp.type_k;
+  double kv = 4.0 * cp.n_ctx * llama_model_n_layer(model_) * llama_model_n_embd(model_) *
+              llama_model_n_head_kv(model_) / std::max(1, llama_model_n_head(model_));
+  if (!mp.n_gpu_layers && kv > 1e9) cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
   try {
     ctx_ = llama_init_from_model(model_, cp);
   } catch (...) {
     ctx_ = nullptr;
+  }
+  if (!ctx_ && cp.type_k != kv_type) {
+    cp.type_k = cp.type_v = kv_type;
+    ctx_ = llama_init_from_model(model_, cp);
   }
   if (!ctx_ && mp.n_gpu_layers) {
     llama_model_free(model_);
@@ -423,7 +452,7 @@ void Llm::do_load(const std::string &path, const std::string &format) {
     llama_model_desc(model_, desc, sizeof desc);
     keep_id_ = path + "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime) + "|" + desc + "|" +
                std::to_string(llama_n_ctx(ctx_)) + "|" + llama_version() + "|" + std::to_string(LLAMA_STATE_SEQ_VERSION) + "|" +
-               llama_print_system_info() + "|" + (on_gpu_ ? gpu_name() : "cpu");
+               llama_print_system_info() + "|" + (on_gpu_ ? gpu_name() : "cpu") + "|" + std::to_string((int)cp.type_k);
   }
   {
     std::lock_guard<std::mutex> l(mu_);
@@ -523,7 +552,7 @@ static std::vector<llama_token> tokenize_prompt_reuse(const llama_vocab *v, cons
 }
 
 static const char kKeepMagic[8] = "DANPC01";
-static const uint64_t kKeepMax = 256ull << 20;
+static const uint64_t kKeepMax = 384ull << 20;
 static uint64_t keep_sum(const void *d, size_t n, uint64_t h) {
   const uint8_t *p = (const uint8_t *)d;
   size_t i = 0;

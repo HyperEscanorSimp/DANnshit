@@ -18,6 +18,9 @@ std::string format_for(const struct llama_model *model, const std::string &path)
 // Threads for running a model: `wanted`, or one per physical core up to 8 when it is 0.
 int model_threads(int wanted);
 
+// Whether to copy this model's weights into llama.cpp's repacked layout when it runs on the CPU.
+bool repack_weights(const std::string &path);
+
 // Drops file pages of a loaded model that the faster weight layout no longer needs.
 void release_mapped_pages(const std::string &path);
 
@@ -104,6 +107,7 @@ class Llm {
   std::vector<int32_t> cached_;
   // Hybrid models cannot drop part of their cache, so keep a checkpoint of the last prompt.
   bool hybrid_ = false;
+  bool repacked_ = false;  // weights were copied into a faster layout, so the file pages are spare
   struct Snap {
     std::vector<int32_t> toks;
     std::vector<uint8_t> data;

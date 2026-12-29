@@ -146,6 +146,7 @@ static double ms_now() {
 static double time_model(const std::string &path, int layers, int threads) {
   llama_model_params mp = llama_model_default_params();
   mp.n_gpu_layers = layers;
+  mp.use_extra_bufts = repack_weights(path);
   mp.devices = gpu_devices(layers);
   llama_model *m = llama_model_load_from_file(path.c_str(), mp);
   if (!m) return -1;
