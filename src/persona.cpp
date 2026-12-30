@@ -10,6 +10,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <regex>
+#include <set>
 #include <sstream>
 
 using std::string;
@@ -117,6 +118,48 @@ string tag_speaker(const string &name, const string &text) {
   return text.substr(0, at) + "[" + name + "] " + text.substr(at);
 }
 
+// Small models dodge the repetition penalty by changing one word, as in "*I lean forward* *I lean forward eagerly*".
+// Within a reply, an action that starts the same way as an earlier one is cut from there.
+static void drop_repeats(string &reply) {
+  std::set<string> seen;
+  for (size_t open = 0; (open = reply.find('*', open)) != string::npos;) {
+    size_t close = reply.find('*', open + 1), end = close == string::npos ? reply.size() : close;
+    std::vector<std::pair<size_t, string>> words;
+    for (size_t i = open + 1; i < end;) {
+      while (i < end && std::isspace((unsigned char)reply[i])) i++;
+      size_t at = i;
+      string w;
+      for (; i < end && !std::isspace((unsigned char)reply[i]); i++)
+        if (!std::ispunct((unsigned char)reply[i])) w += (char)std::tolower((unsigned char)reply[i]);
+      if (!w.empty()) words.push_back({at, w});
+    }
+    std::vector<string> found;
+    size_t cut = end;
+    for (size_t i = 0; i + 2 < words.size(); i++) {
+      if (i && words[i].second != "i") continue;
+      string key = words[i].second + " " + words[i + 1].second + " " + words[i + 2].second;
+      if (seen.count(key) || std::count(found.begin(), found.end(), key)) {
+        cut = words[i].first;
+        break;
+      }
+      found.push_back(key);
+    }
+    seen.insert(found.begin(), found.end());
+    if (cut < end) {
+      while (cut > open + 1 && std::isspace((unsigned char)reply[cut - 1])) cut--;
+      reply.erase(cut, end - cut);
+      if (cut == open + 1) {
+        reply.erase(open, close == string::npos ? 1 : 2);
+        continue;
+      }
+      end = cut;
+    }
+    if (close == string::npos) break;
+    open = end + 1;
+  }
+  while (!reply.empty() && std::isspace((unsigned char)reply.back())) reply.pop_back();
+}
+
 void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
   string own = "[" + character + "]";
   size_t a = reply.find_first_not_of(" \n");
@@ -132,6 +175,7 @@ void strip_speakers(string &reply, const string &character, const string &user, 
   }
   size_t theirs = lower(reply).find("\n[" + lower(user) + "]");
   if (theirs != string::npos) reply.resize(theirs);
+  drop_repeats(reply);
 }
 
 string style_prompt(const Persona &p, const string &user) {

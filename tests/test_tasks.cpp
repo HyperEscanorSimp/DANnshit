@@ -980,6 +980,12 @@ static void test_persona() {
   r = "[Iv";
   strip_speakers(r, "Ivy", "Nick", true);
   CHECK(r.empty());
+  r = "*I lean forward,* \"Hm.\" *I lean forward eagerly I lean forward confidently*";
+  strip_speakers(r, "Ivy", "Nick");
+  CHECK(r == "*I lean forward,* \"Hm.\"");
+  r = "*I smile and wave, then I smile and nod*";
+  strip_speakers(r, "Ivy", "Nick");
+  CHECK(r == "*I smile and wave, then*");
   CHECK(take_scene_tag(t) == "a misty lake at dawn" && t == "Look at this!");
   t = "*[image: <lora:x:1> red barn]* Nice.";
   CHECK(take_scene_tag(t) == "lora:x:1 red barn" && t == "Nice.");
