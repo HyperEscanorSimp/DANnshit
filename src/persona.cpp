@@ -72,6 +72,8 @@ string persona_prompt(const Persona &p) {
   if (!p.desc.empty()) s += " " + p.desc;
   if (!p.look.empty()) s += "\nYour appearance: " + p.look;
   s += "\nStay in character as " + who + " and speak in the first person.";
+  if (!p.name.empty())
+    s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
   return s;
 }
