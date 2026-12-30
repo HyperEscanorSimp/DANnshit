@@ -1,0 +1,49 @@
+name: Android update
+
+# Keeps the release behind the in-app Update button current.
+on:
+  push:
+    branches: [main]
+    paths: ['mobile/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-update
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          # A different key would make installed apps reject the update.
+          [ -n "$KEYSTORE" ] || { echo "Add the ANDROID_KEYSTORE_B64 and ANDROID_KEYSTORE_PASS secrets."; exit 1; }
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/android.keystore"
+      - name: Raise the version above every earlier build
+        run: |
+          code=$((1000 + GITHUB_RUN_NUMBER))
+          sed -i "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$code\"/" mobile/android/AndroidManifest.xml
+      - name: Build
+        env:
+          DAN_KEYSTORE: ${{ runner.temp }}/android.keystore
+          DAN_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          sh mobile/android/build.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload android-1.1 mobile/build/DAN.apk --clobber
+          gh release upload android-1.1 mobile/build/update.txt --clobber
