@@ -52,6 +52,7 @@ Persona load_persona(const string &data_dir, int chat) {
   auto get = [&](const char *k) { return j.contains(k) && j.at(k).is_string() ? j.at(k).get<string>() : string(); };
   p.preset = get("preset"), p.name = get("name"), p.desc = get("desc"), p.look = get("look"), p.traits = get("traits");
   p.drawn = get("drawn") == "yes";
+  p.gender = get("gender"), p.age = get("age");
   return p;
 }
 
@@ -59,7 +60,7 @@ void save_persona(const string &data_dir, int chat, const Persona &p) {
   std::error_code ec;
   std::filesystem::create_directories(data_dir + "/chats", ec);
   string f = persona_file(data_dir, chat);
-  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}}).dump_safe(1) << "\n";
+  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}}).dump_safe(1) << "\n";
   std::filesystem::rename(f + ".tmp", f, ec);
 }
 
@@ -68,8 +69,50 @@ void drop_persona(const string &data_dir, int chat) {
   std::remove(persona_picture(data_dir, chat).c_str());
 }
 
+const char *const kNotePrompt =
+    "\nWhen something lasting changes, such as the place, positions, clothing or a physical state like wet, dry, muddy or "
+    "tired, end your reply with [Note: thing: how it is now] in a few words. Drying off with a towel changes wet to dry. "
+    "Otherwise add no note.";
+
+void strip_notes(string &text, bool streaming) {
+  string l = lower(text);
+  for (size_t a; (a = l.find("[note:")) != string::npos;) {
+    size_t e = l.find(']', a);
+    size_t n = e == string::npos ? string::npos : e + 1 - a;
+    text.erase(a, n), l.erase(a, n);
+  }
+  // Hold back the start of a tag while it streams in.
+  size_t a = l.rfind('[');
+  if (streaming && a != string::npos && string("[note:").compare(0, l.size() - a, l, a, string::npos) == 0) text.resize(a);
+  while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
+}
+
+string scene_notes(const std::vector<string> &replies) {
+  std::vector<string> notes;
+  for (auto &r : replies) {
+    string l = lower(r);
+    for (size_t a = 0; (a = l.find("[note:", a)) != string::npos; a += 6) {
+      size_t e = l.find(']', a);
+      if (e == string::npos) break;
+      string note = trim(r.substr(a + 6, std::min<size_t>(e - a - 6, 120)));
+      // A newer note about the same thing replaces the old one, so "hair: dry" ends "hair: wet".
+      auto thing = [](const string &n) { return lower(trim(n.substr(0, n.find(':')))); };
+      for (size_t i = 0; i < notes.size(); i++)
+        if (thing(notes[i]) == thing(note)) notes.erase(notes.begin() + i--);
+      if (!note.empty()) notes.push_back(note);
+    }
+  }
+  string s;
+  for (size_t i = notes.size() > 12 ? notes.size() - 12 : 0; i < notes.size(); i++) s += (s.empty() ? "" : "; ") + notes[i];
+  return s;
+}
+
+string persona_identity(const Persona &p) {
+  return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.");
+}
+
 bool trait_allowed(const Persona &p, const string &trait) {
-  string who = p.name + ". " + p.desc + ". " + p.look;
+  string who = persona_identity(p);
   if (!describes_minor(who)) return true;
   string t = lower(trait);
   for (const char *w : {"flirt", "romantic", "seduc"})
@@ -81,7 +124,9 @@ string persona_prompt(const Persona &p) {
   string who = p.name.empty() ? "this character" : p.name;
   string s = p.name.empty() ? "You are playing a character in this conversation." : "You are " + p.name + ".";
   if (!p.desc.empty()) s += " " + p.desc;
-  bool child = describes_minor(p.name + ". " + p.desc + ". " + p.look);
+  if (!p.gender.empty()) s += "\nYour gender: " + p.gender + ".";
+  if (!p.age.empty()) s += "\nYour age: " + p.age + ".";
+  bool child = describes_minor(persona_identity(p));
   string t;
   std::istringstream in(p.traits);
   for (string x; std::getline(in, x, ',');)
@@ -98,15 +143,19 @@ string persona_prompt(const Persona &p) {
 }
 
 string persona_portrait(const Persona &p) {
-  string s = "Portrait of a character";
+  // Gender and adulthood are said first, as small image models otherwise pick for themselves.
+  bool child = describes_minor(persona_identity(p));
+  string s = string("Anime illustration of ") + (child ? "a " : "an adult ") + (p.gender.empty() ? "" : p.gender + " ") + "character";
   if (!p.name.empty()) s += " named " + p.name;
+  if (!p.age.empty()) s += ", " + p.age + " years old";
   if (!p.desc.empty()) {
     size_t n = std::min<size_t>(400, p.desc.size());
     while (n < p.desc.size() && n && ((unsigned char)p.desc[n] & 0xC0) == 0x80) n--;
     s += ". " + p.desc.substr(0, n);
     while (!s.empty() && s.back() == '.') s.pop_back();
   }
-  return s + ". Head and shoulders, centered, detailed, soft lighting.";
+  // An adult's pose and framing come from the description.
+  return s + (child ? ". Head and shoulders, centered, detailed, soft lighting." : ". Detailed, soft lighting.");
 }
 
 string persona_request(const string &text) {

@@ -6,6 +6,8 @@
 struct Persona {
   std::string preset, name, desc;
   std::string traits;  // comma-separated personality traits
+  std::string gender;  // "male", "female" or "" for unset
+  std::string age;     // in years, or "" for unset
   std::string look;  // cached description of the picture
   bool drawn = false;  // the picture was drawn from the description, so it is not described again
   bool empty() const { return name.empty() && desc.empty(); }
@@ -23,6 +25,15 @@ std::string persona_picture(const std::string &data_dir, int chat);
 Persona load_persona(const std::string &data_dir, int chat);
 void save_persona(const std::string &data_dir, int chat, const Persona &p);
 void drop_persona(const std::string &data_dir, int chat);
+// Everything that says who the character is, for the child checks. A set age can mark a child but never
+// overrides a description that does.
+std::string persona_identity(const Persona &p);
+// Asks the model to jot down lasting details as they happen, so old messages need not be read again.
+extern const char *const kNotePrompt;
+// Removes [Note: ...] tags from a reply for showing or speaking it.
+void strip_notes(std::string &text, bool streaming = false);
+// The newest few distinct notes saved in these replies, or "".
+std::string scene_notes(const std::vector<std::string> &replies);
 // The system prompt text that keeps the AI in character.
 std::string persona_prompt(const Persona &p);
 // The prompt for drawing the character's picture.

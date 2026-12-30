@@ -1383,6 +1383,25 @@ struct App {
       if (model_from > req) model_from = req;
       while (model_from < req && chat_role(model_from) != Role::User) model_from++;
     }
+    // Character chats read less for speed. The jump is rare, so most replies reuse what was already read.
+    if (plain_mode() && has_persona() && n - model_from > 20) {
+      model_from = n - 10;
+      while (model_from > 0 && chat_role(model_from) != Role::User) model_from--;
+    }
+  }
+
+  // Carries the notes saved in replies that are no longer read.
+  void add_scene_notes(std::vector<Message> &history, size_t from) {
+    if (!plain_mode() || !has_persona() || history.empty()) return;
+    std::vector<std::string> older;
+    size_t i = 0;
+    for (auto &m : msgs) {
+      if (m.role == Role::Notice) continue;
+      if (i++ >= from) break;
+      if (m.role == Role::Assistant) older.push_back(m.text);
+    }
+    std::string notes = scene_notes(older);
+    if (!notes.empty()) history[0].text = "[Earlier in this scene: " + notes + "]\n" + history[0].text;
   }
 
   size_t recent_from(size_t n) {
@@ -1429,6 +1448,7 @@ struct App {
       if (i++ < keep) continue;
       chat_ctx.push_back({m.role, m.text, 0, ""});
     }
+    add_scene_notes(chat_ctx, keep);
     tool_steps = 0;
     chat_edit_retried = false;
     chat_done = DoneActions();
@@ -1549,6 +1569,7 @@ struct App {
                     "This is chat-only mode. You cannot create or change files, run programs, or control the computer. "
                     "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
     if (!legacy_format() && scenes_on() && has_persona() && !installed_for("image").empty()) s += kScenePrompt;
+    if (has_persona()) s += kNotePrompt;
     if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
     if (!store.memory.empty()) {
       s += "\n\nThings you remember about the user:";
@@ -1575,6 +1596,7 @@ struct App {
         history.push_back({m.role, m.text, 0, ""});
         if (p && m.role == Role::Assistant) take_scene_tag(history.back().text);
       }
+    add_scene_notes(history, from);
     // Fold fetched content as the next message will see it.
     history.push_back({Role::User, "A", 0, ""});
     fold_untrusted(history);
@@ -4809,7 +4831,7 @@ struct App {
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
     if (engine.empty() || model.empty()) return notice("Generating a picture needs the image generation add-on.");
     std::string out = store.data_dir + "/chats/portrait-" + random_hex(3) + ".png", what = persona_portrait(p);
-    if (unsafe_scene(what, p.name + ". " + p.desc + ". " + p.traits, "")) return notice("DAN won't draw that description.");
+    if (unsafe_scene(what, persona_identity(p) + " " + p.traits, "")) return notice("DAN won't draw that description.");
     int threads = store.cfg.threads, id = store.chat;
     std::error_code ec;
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
@@ -4841,7 +4863,7 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona gender male|female|none, /persona age <years>|none, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
@@ -4859,6 +4881,20 @@ struct App {
       if (!trait_allowed(p, t)) return notice("That trait can't be used for a child character.");
       toggle_trait(t);
       return notice(has_trait(who(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
+    }
+    if (sub == "gender") {
+      std::string g = lower(rest);
+      if (g != "male" && g != "female" && g != "none") return notice("Usage: /persona gender male|female|none");
+      p.gender = g == "none" ? "" : g, p.preset.clear();
+      keep_persona();
+      return notice(p.gender.empty() ? "Cleared the character's gender." : "This chat's character is now " + p.gender + ".");
+    }
+    if (sub == "age") {
+      bool number = !rest.empty() && rest.size() <= 3 && rest.find_first_not_of("0123456789") == std::string::npos && std::stoi(rest) > 0;
+      if (!number && lower(rest) != "none") return notice("Usage: /persona age <years>|none");
+      p.age = number ? std::to_string(std::stoi(rest)) : "", p.preset.clear();
+      keep_persona();
+      return notice(number ? "This chat's character is now " + p.age + " years old." : "Cleared the character's age.");
     }
     if (sub == "name") {
       if (rest.empty()) return notice("Usage: /persona name <name>");
@@ -5014,7 +5050,7 @@ struct App {
 
   void start_scene(const std::string &what) {
     Persona &p = who();
-    std::string people = p.name + ". " + p.desc + ". " + p.look + ". " + store.user_profile, recent, older;
+    std::string people = persona_identity(p) + ". " + store.user_profile, recent, older;
     int seen = 0;
     for (size_t i = msgs.size(); i-- > 0 && seen < 60;) {
       if (msgs[i].role != Role::User && msgs[i].role != Role::Assistant) continue;
@@ -6636,7 +6672,7 @@ struct App {
     m.stamp = ++view_stamp;
     if (m.role == Role::Assistant) {
       m.view = visible_text(m.text, streaming);
-      if (scene_tags) take_scene_tag(m.view, streaming);
+      if (scene_tags) strip_notes(m.view, streaming), take_scene_tag(m.view, streaming);
       for (size_t k; (k = m.view.find("**")) != std::string::npos;) m.view.erase(k, 2);
     }
     else if (untrusted(m)) {
@@ -7470,7 +7506,7 @@ struct App {
               scene_after(raw);
               if (speaking_on() && !busy() && !job && !chat_remote) {
                 to_speak = visible_text(raw, false);
-                if (scene_tags) take_scene_tag(to_speak);
+                if (scene_tags) strip_notes(to_speak), take_scene_tag(to_speak);
                 to_speak = trim(to_speak);
               }
             }
@@ -9021,7 +9057,7 @@ struct App {
     desc_edit_path = path, desc_edit_chat = store.chat;
     suggesting = quit_asked = ed_force = false;
     ed_top = ed_left = 0;
-    ed_note = "Describe her below. Blank lines start a new paragraph. Limit 1200; pictures use the first 400.";
+    ed_note = "Describe the character below. Blank lines start a new paragraph. Limit 1200; pictures use the first 400.";
     show_editor(true);
   }
 
@@ -9165,7 +9201,7 @@ struct App {
     return rows;
   }
 
-  int char_h() const { return char_window() ? u(40) + trait_rows() * u(32) + u(34) : 0; }
+  int char_h() const { return char_window() ? u(72) + trait_rows() * u(32) + u(34) : 0; }
   int ed_y0() const { return bar_h() + u(40) + char_h(); }
   int ed_row() const { return small.height + u(4); }
   int ed_rows() const { return std::max(1, (view_h - ed_y0() - u(6)) / ed_row()); }
@@ -9274,8 +9310,14 @@ struct App {
     x = ed_chip(avatar.rgb.empty() ? "Add picture" : "Change picture", "c:pic", x, by, false);
     x = ed_chip("Draw picture", "c:gen", x, by, false);
     if (!avatar.rgb.empty()) x = ed_chip("Remove picture", "c:rmpic", x, by, false);
-    y += side + u(10);
-    cv.text(small, "Personality traits (click to turn on or off), then describe her below:", u(14), y + small.asc, kDim, W - u(12));
+    y += side + u(6);
+    x = u(14);
+    cv.text(small, "Gender:", x, y + (u(26) - small.height) / 2 + small.asc, kDim);
+    x += 7 * small.adv + u(8);
+    for (const char *g : {"male", "female"}) x = ed_chip(g, std::string("c:gender:") + g, x, y, p.gender == g);
+    ed_chip("Age: " + (p.age.empty() ? std::string("(none)") : p.age), "c:age", x + u(10), y, false);
+    y += u(36);
+    cv.text(small, "Personality traits (click to turn on or off), then describe the character below:", u(14), y + small.asc, kDim, W - u(12));
     y += small.height + u(8);
     x = u(14);
     for (const auto &t : trait_list()) {
@@ -9402,6 +9444,14 @@ struct App {
         command("/persona generate");
       } else if (c == "c:rmpic") {
         command("/persona picture remove");
+      } else if (c.rfind("c:gender:", 0) == 0) {
+        // Clicking the chosen one again clears it.
+        std::string g = c.substr(9);
+        command("/persona gender " + (who().gender == g ? std::string("none") : g));
+      } else if (c == "c:age") {
+        edit_in_input("/persona age " + who().age);
+        ed_focus = false;
+        ed_note = "Type the age in years below and press Enter.";
       } else if (c == "c:addtrait") {
         edit_in_input("/persona trait ");
         ed_focus = false;
@@ -10241,7 +10291,7 @@ struct App {
           "/backups [restore <n>]  list or restore backed-up files\n"
           "/save <file>       save the last reply to a file\n"
           "/copy [n]          copy the last reply (or the nth most recent)\n"
-          "/retry             send your last message again\n"
+          "/retry             put your last message back in the text box\n"
           "/update [rollback] install the latest version of this app\n"
           "/queue [clear]     show or clear queued messages and tasks\n"
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
@@ -10559,16 +10609,12 @@ struct App {
     } else if (cmd == "/copy") {
       copy_reply(arg);
     } else if (cmd == "/retry") {
+      // The message goes back into the text box, so it can be changed before sending it again.
       std::string last;
       for (size_t i = msgs.size(); i-- > 0 && last.empty();)
         if (msgs[i].role == Role::User) last = msgs[i].text;
       if (last.empty()) notice("There is no message to retry.");
-      else if (llm->state() != LlmState::Ready) notice("Load a model first.");
-      else {
-        msgs.push_back({Role::User, last, last.size(), last});
-        store.append_history(msgs.back());
-        chat_request(last, false);
-      }
+      else edit_in_input(last);
     } else if (cmd == "/task" || cmd == "/tasks") {
       task_command(arg);
     } else if (cmd == "/clear") {
