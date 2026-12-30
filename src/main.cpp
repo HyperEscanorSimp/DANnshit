@@ -4115,8 +4115,8 @@ struct App {
     std::error_code ec;
     for (std::filesystem::directory_iterator it(store.data_dir + "/" + folder, ec), end; !ec && it != end; it.increment(ec)) {
       std::error_code e2;
-      if (!it->is_regular_file(e2)) continue;
-      v.push_back({it->path().filename().string(), it->path().string(), it->file_size(e2)});
+      if (!std::filesystem::is_regular_file(it->path(), e2)) continue;
+      v.push_back({it->path().filename().string(), it->path().string(), std::filesystem::file_size(it->path(), e2)});
     }
     std::sort(v.begin(), v.end(), [](const MediaFile &a, const MediaFile &b) { return a.name > b.name; });
     return v;
