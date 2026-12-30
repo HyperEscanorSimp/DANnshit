@@ -158,11 +158,19 @@ std::string image_request(const std::string &text) {
     if (l.compare(skip, std::string(p).size(), p) == 0) skip += std::string(p).size();
   for (const char *s : {"generate an image of ", "generate a picture of ", "create an image of ", "create a picture of ",
                         "make an image of ", "make a picture of ", "draw me ", "draw a picture of ", "draw an image of ",
-                        "paint a picture of ", "generate image of ", "make me a picture of ", "generate a photo of "}) {
+                        "paint a picture of ", "generate image of ", "make me a picture of ", "generate a photo of ",
+                        "make me an image of ", "draw a ", "draw an ", "paint a ", "paint an ", "sketch a ", "sketch an "}) {
     std::string k = s;
     if (l.compare(skip, k.size(), k) != 0) continue;
     std::string q = trim(t.substr(skip + k.size()));
-    while (!q.empty() && (q.back() == '?' || q.back() == '.' || q.back() == '!')) q.pop_back();
+    for (bool again = true; again;) {
+      again = false;
+      while (!q.empty() && (q.back() == '?' || q.back() == '.' || q.back() == '!' || q.back() == ',' || q.back() == ' ')) q.pop_back(), again = true;
+      for (const char *e : {" please", " for me"}) {
+        size_t n = std::string(e).size();
+        if (q.size() > n && lower(q.substr(q.size() - n)) == e) q.resize(q.size() - n), again = true;
+      }
+    }
     return trim(q);
   }
   return "";

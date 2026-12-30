@@ -726,6 +726,8 @@ static void test_imagegen() {
   CHECK(image_request("Generate an image of a red fox.") == "a red fox");
   CHECK(image_request("can you draw me a cat?") == "a cat");
   CHECK(image_request("what is an image").empty());
+  CHECK(image_request("draw a cat please") == "cat");
+  CHECK(image_request("Draw an owl for me, please!") == "owl");
   Specs s;
   s.ram_total = 16000000000LL, s.ram_free = 12000000000LL, s.disk_free = 100000000000LL, s.cpus = 4, s.avx2 = true;
   CHECK(suggest_image(s) == 0);
