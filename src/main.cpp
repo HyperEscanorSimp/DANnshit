@@ -4807,7 +4807,7 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description>, /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
@@ -4827,6 +4827,13 @@ struct App {
       p.desc = clip_utf8(rest, 1200), p.preset.clear();
       keep_persona();
       return notice("Updated the character's description.");
+    }
+    if (sub == "add" || sub == "append") {
+      if (rest.empty()) return notice("Usage: /persona add <more about the character>");
+      std::string all = p.desc.empty() ? rest : p.desc + "\n" + rest;
+      p.desc = clip_utf8(all, 1200), p.preset.clear();
+      keep_persona();
+      return notice(all.size() > 1200 ? "Added to the description, but it is limited to 1200 characters, so the end was cut off." : "Added to the character's description.");
     }
     if (sub == "picture" || sub == "image" || sub == "avatar") {
       if (lower(rest) == "remove" || lower(rest) == "clear") {
@@ -10423,7 +10430,7 @@ struct App {
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
-        {"/persona", {"desc", "generate", "name", "picture", "pictures", "preset", "reset", "show"}},
+        {"/persona", {"add", "desc", "generate", "name", "picture", "pictures", "preset", "reset", "show"}},
         {"/personality", {"reset"}},
         {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
