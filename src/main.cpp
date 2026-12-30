@@ -3633,6 +3633,11 @@ struct App {
 
   void dropped(const std::string &list) {
     std::istringstream in(list);
+    if (train_win) {
+      std::string paths;
+      for (std::string line; std::getline(in, line);) paths += uri_path(line) + "\n";
+      return tw_add(paths);
+    }
     for (std::string line; std::getline(in, line);) {
       std::string p = uri_path(line);
       if (p.empty()) continue;
@@ -5294,7 +5299,8 @@ struct App {
   Dataset found_data;
   std::function<void(const std::string &)> pick_then;
 
-  void pick_file(const std::string &title, const std::string &filter, const std::string &fallback, std::function<void(const std::string &)> then) {
+  void pick_file(const std::string &title, const std::string &filter, const std::string &fallback, std::function<void(const std::string &)> then,
+                 bool many = false) {
     if (picking) return;
     std::string z = find_program("zenity");
     if (z.empty()) {
@@ -5304,15 +5310,16 @@ struct App {
     pick_then = std::move(then);
     picking = true;
     picker_done = false;
-    picker = std::thread([this, z, title, filter] {
+    picker = std::thread([this, z, title, filter, many] {
       std::string out;
       const char *home = std::getenv("HOME");
       std::vector<std::string> args = {z, "--file-selection", "--title=" + title};
+      if (many) args.push_back("--multiple"), args.push_back("--separator=\n");
       if (!filter.empty()) args.push_back("--file-filter=" + filter), args.push_back("--file-filter=All files | *");
       args.push_back(std::string("--filename=") + (home ? home : "/") + "/");
       int rc = capture(args, out);
       out = rc == 0 ? trim(out) : "";
-      size_t nl = out.find_last_of('\n');
+      size_t nl = many ? std::string::npos : out.find_last_of('\n');
       picked = nl == std::string::npos ? out : out.substr(nl + 1);
       picker_done = true;
     });
@@ -5393,19 +5400,24 @@ struct App {
     });
   }
 
+  bool keep_samples(CustomAI &c, const std::vector<Sample> &samples, const std::string &path) {
+    if (!customs.add(c.name, samples)) return false;
+    c.samples += (int)samples.size();
+    c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
+    if (c.sources.size() > 200) c.sources = c.sources.substr(c.sources.size() - 200);
+    customs.save(c);
+    drawer_customs = customs.list();
+    return true;
+  }
+
   void add_dataset(CustomAI c, const std::string &given, size_t limit = 0) {
     std::string path = real_path(expand_path(given));
     run_job("reading the dataset...", [this, path] { found_data = read_dataset(path); }, [this, c, path, limit]() mutable {
       if (!found_data.error.empty()) return notice(found_data.error);
       if (limit && found_data.samples.size() > limit) found_data.samples.resize(limit);
-      if (!customs.add(c.name, found_data.samples)) return notice("Could not save the formatted dataset.");
-      c.samples += (int)found_data.samples.size();
-      c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
-      if (c.sources.size() > 200) c.sources = c.sources.substr(c.sources.size() - 200);
-      customs.save(c);
+      if (!keep_samples(c, found_data.samples, path)) return notice("Could not save the formatted dataset.");
       store.cfg.extra["custom"] = c.name;
       store.save_config();
-      drawer_customs = customs.list();
       const Sample &s = found_data.samples[0];
       std::string ex = s.prompt.empty() ? s.answer.substr(0, 120) : "Q: " + s.prompt.substr(0, 80) + "\nA: " + s.answer.substr(0, 80);
       std::string body = "Detected " + found_data.format + ".\nAdded " + std::to_string(found_data.samples.size()) + " formatted examples to " + c.name +
@@ -5457,10 +5469,12 @@ struct App {
       worker_result = res;
     }, [=]() mutable {
       gen_end(!job_cancel && media_err.empty());
+      if (tw_ai.name == c.name) tw_msg = job_cancel ? "Training cancelled." : !media_err.empty() ? media_err : "Done. " + worker_result;
       if (job_cancel) return notice("Stopped training " + c.name + ".");
       if (!media_err.empty()) return notice(media_err);
       c.model = out, c.result = worker_result;
       customs.save(c);
+      if (tw_ai.name == c.name) tw_ai = c;
       drawer_customs = customs.list();
       drawer_models = known_models();
       notice(c.name + " is trained. " + c.result + "\nSaved as " + base_name(out) + ". /custom use " + c.name + " switches to it.");
@@ -5482,7 +5496,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom data <name> <path or Hugging Face file link> [examples], /custom train <name> [long], /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path or Hugging Face file link> [examples], /custom train <name> [long], /custom use <name>, /custom delete <name>");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5521,6 +5535,10 @@ struct App {
                          "/custom data " + c.name + " ", [this, c](const std::string &p) { add_dataset(c, p); });
       return add_dataset(c, more);
     }
+    if (sub == "window" || sub == "files") {
+      if (find_custom(name, c)) open_train_win(c);
+      return;
+    }
     if (sub == "clear") {
       if (!find_custom(name, c)) return;
       return ask_prompt("Clear this dataset?", "Remove the formatted examples saved for " + c.name + ". Your original files are untouched.", "[Y] Clear", [this, c]() mutable {
@@ -5528,6 +5546,7 @@ struct App {
         c.samples = 0, c.sources.clear();
         customs.save(c);
         drawer_customs = customs.list();
+        if (tw_ai.name == c.name) tw_ai = c, tw_files.clear();
         notice("Cleared the dataset of " + c.name + ".");
       });
     }
@@ -5546,6 +5565,7 @@ struct App {
       return ask_prompt("Delete " + c.name + "?", "Delete the custom AI " + c.name + (c.model.empty() ? "" : " and its trained model") +
                         ". The base model and your original dataset files are kept.", "[Y] Delete", [this, c] {
         customs.remove(c.name);
+        if (tw_ai.name == c.name) train_win = false, tw_ai = CustomAI();
         drawer_customs = customs.list();
         if (!c.model.empty()) delete_model(c.model);
         drawer_models = known_models();
@@ -7615,6 +7635,7 @@ struct App {
       if (!voice_for(false).path.empty()) speak(t);
     }
 
+    tw_next();
     if (working && worker_done) {
       worker.join();
       working = false;
@@ -8641,7 +8662,7 @@ struct App {
           for (auto &c : drawer_customs) {
             head(c.name + (c.model.empty() ? " (untrained)" : ""));
             if (!c.model.empty()) run("Use " + c.name, "/custom use " + c.name, c.model == model_path);
-            run("Add dataset (" + std::to_string(c.samples) + ")", "/custom data " + c.name);
+            run("Files and training (" + std::to_string(c.samples) + ")", "/custom window " + c.name);
             if (c.samples) run(c.model.empty() ? "Train" : "Train again", "/custom train " + c.name);
             run("Delete", "/custom delete " + c.name);
           }
@@ -9727,6 +9748,172 @@ struct App {
     return (int)(time_s * 2) != (int)(drawn_at * 2);
   }
 
+  // ---------- Training window ----------
+
+  struct TrainFile {
+    std::string path, status;
+    bool done = false, failed = false;
+  };
+  bool train_win = false;
+  CustomAI tw_ai;
+  std::vector<TrainFile> tw_files;
+  std::vector<Btn> tw_btns;
+  std::string tw_msg;
+  int tw_scroll = 0;
+
+  bool training_now() const { return working && job_status.rfind("training ", 0) == 0; }
+
+  void open_train_win(const CustomAI &c) {
+    if (c.name != tw_ai.name) tw_files.clear(), tw_msg.clear(), tw_scroll = 0;
+    tw_ai = c;
+    train_win = true;
+    close_drawer();
+  }
+
+  void tw_add(const std::string &list) {
+    if (training_now()) return void(tw_msg = "Add files after training finishes.");
+    std::istringstream in(list);
+    for (std::string p; std::getline(in, p);) {
+      p = trim(p);
+      if (!p.empty()) tw_files.push_back({real_path(expand_path(p)), "waiting"});
+    }
+    tw_msg.clear();
+    tw_scroll = 1 << 20;  // show the newest
+  }
+
+  // Reads the next waiting file while DAN is free.
+  void tw_next() {
+    if (!train_win || busy() || task_id || job) return;
+    for (size_t i = 0; i < tw_files.size(); i++) {
+      if (tw_files[i].done) continue;
+      tw_files[i].status = "reading...";
+      std::string path = tw_files[i].path, name = tw_ai.name;
+      run_job("reading " + base_name(path) + "...", [this, path] { found_data = read_dataset(path); }, [this, path, name, i] {
+        Dataset d = std::move(found_data);
+        found_data = Dataset();
+        if (name != tw_ai.name || i >= tw_files.size() || tw_files[i].path != path) return;
+        TrainFile &f = tw_files[i];
+        f.done = true;
+        CustomAI c;
+        std::string err = d.error;
+        if (err.empty() && (!customs.get(name, c) || !keep_samples(c, d.samples, path))) err = "Could not save the formatted dataset.";
+        if (!err.empty()) return void((f.failed = true, f.status = err));
+        f.status = std::to_string(d.samples.size()) + (d.samples.size() == 1 ? " example" : " examples");
+        tw_ai = c;
+      });
+      return;
+    }
+  }
+
+  void tw_press(const std::string &cmd) {
+    CustomAI c;
+    if (cmd == "close") return void(train_win = false);
+    if (!customs.get(tw_ai.name, c)) return void(train_win = false);
+    tw_ai = c;
+    if (cmd == "stop") return custom_command("stop");
+    if (cmd == "cancel") {
+      if (training_now()) cancel_job();
+      return;
+    }
+    bool reading = std::any_of(tw_files.begin(), tw_files.end(), [](const TrainFile &f) { return !f.done; });
+    if (cmd == "add") {
+      if (find_program("zenity").empty()) return void(tw_msg = "Drag files onto this window to add them.");
+      std::string name = c.name;
+      return pick_file("Choose training files", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html",
+                       "/custom data " + name + " ", [this](const std::string &p) { tw_add(p); }, true);
+    }
+    if (busy() || task_id || reading) return void(tw_msg = "Wait for DAN to finish the current work.");
+    tw_msg.clear();
+    if (cmd == "clear") return custom_command("clear " + c.name);
+    offer_training(c, "", cmd == "long");
+    if (!confirming) train_win = false;  // the chat explains why it cannot train
+  }
+
+  bool tw_click(int x, int y, unsigned button) {
+    if (!train_win || y < bar_h() || y >= view_h) return false;
+    if (button == Button4) tw_scroll--;
+    if (button == Button5) tw_scroll++;
+    if (button == Button1)
+      for (auto &b : tw_btns)
+        if (b.hit(x, y)) {
+          tw_press(std::string(b.cmd));
+          break;
+        }
+    return true;
+  }
+
+  void draw_train_win() {
+    tw_btns.clear();
+    if (!train_win) return;
+    int pw = std::min(W - u(16), u(700)), ph = std::min(view_h - bar_h() - u(8), u(460));
+    int px = (W - pw) / 2, py = std::max(bar_h() + u(4), (view_h - ph) / 2);
+    int row = small.height + u(6), in = px + u(16), right = px + pw - u(16);
+    cv.rect(px, py, pw, ph, kGreen);
+    cv.rect(px + 2, py + 2, pw - 4, ph - 4, kPanel);
+    int y = py + u(12) + small.asc;
+    auto line = [&](const std::string &s, uint32_t color) {
+      cv.text(small, s, in, y, color, right);
+      y += row;
+    };
+    line("Train " + tw_ai.name, kNotice);
+    line("Base model: " + base_name(tw_ai.base) + (tw_ai.model.empty() ? "  (not trained yet)" : "  (trained)"), kDim);
+    line(std::to_string(tw_ai.samples) + " examples" + (tw_ai.sources.empty() ? "" : " from " + tw_ai.sources), kGreen);
+    line("Drop files here, or press Add files.", kDim);
+
+    bool training = training_now();
+    int bh = u(30), by = py + ph - bh - u(12);
+    int bar_y = by - u(16) - row;
+    int fit = std::max(0, (bar_y - row - (y - small.asc)) / row);
+    tw_scroll = std::clamp(tw_scroll, 0, std::max(0, (int)tw_files.size() - fit));
+    for (int i = tw_scroll; i < (int)tw_files.size() && i < tw_scroll + fit; i++) {
+      const TrainFile &f = tw_files[i];
+      int cols = std::max(10, (right - in) / small.adv);
+      std::string name = shorten(base_name(f.path), cols / 2);
+      cv.text(small, name, in, y, kGreen, right);
+      cv.text(small, f.status, in + (glyphs(name) + 2) * small.adv, y, f.failed ? kNotice : kDim, right);
+      y += row;
+    }
+
+    std::string status = tw_msg;
+    if (training) {
+      int step = gen.step, steps = gen.steps, phase = gen.phase;
+      long long ms = gen.sample_ms;
+      float done = phase == 2 ? 1.0f : steps > 0 ? (float)step / steps : 0.0f;
+      cv.rect(in, bar_y, right - in, u(10), kSep);
+      cv.rect(in, bar_y, (int)((right - in) * std::clamp(done, 0.0f, 1.0f)), u(10), kGreen);
+      status = phase == 2 ? "Saving..." : phase == 0 ? "Preparing..." : "Step " + std::to_string(step) + " of " + std::to_string(steps);
+      if (phase == 1 && ms > 0) {
+        long left = (long)((steps - step) * ms / 1000);
+        status += "  about " + (left >= 60 ? std::to_string(left / 60) + "m " : "") + std::to_string(left % 60) + "s left";
+      }
+    }
+    cv.text(small, status, in, bar_y + u(14) + small.asc, kNotice, right);
+
+    int x = in;
+    auto button = [&](const std::string &label, const char *cmd) {
+      Btn b;
+      b.cmd = cmd, b.x = x, b.y = by, b.h = bh, b.w = glyphs(label) * small.adv + u(16);
+      if (b.x + b.w > right) return;
+      cv.rect(b.x, b.y, b.w, b.h, kGreen);
+      cv.rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, b.hit(hover_x, hover_y) ? kHover : kPanel);
+      cv.text(small, label, b.x + u(8), b.y + (b.h - small.height) / 2 + small.asc, kGreen);
+      tw_btns.push_back(b);
+      x += b.w + u(8);
+    };
+    if (training) {
+      button("Stop and save", "stop");
+      button("Cancel", "cancel");
+    } else {
+      button("Add files", "add");
+      if (tw_ai.samples) {
+        button("Train", "train");
+        button("Train long", "long");
+        button("Clear", "clear");
+      }
+    }
+    button("Close", "close");
+  }
+
   void draw() {
     drawn_at = time_s;
     frame.wait(dpy);
@@ -9740,6 +9927,7 @@ struct App {
       draw_persona();
     }
     draw_preview();
+    draw_train_win();
     draw_drawers();
     draw_input();
     if (confirming) draw_confirm();
@@ -10836,7 +11024,7 @@ struct App {
         {"/music", {"download", "play"}},
         {"/media", {"delete", "list", "open"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
-        {"/custom", {"clear", "data", "delete", "info", "list", "new", "train", "use"}},
+        {"/custom", {"clear", "data", "delete", "info", "list", "new", "stop", "train", "use", "window"}},
         {"/video", {"download", "length", "open", "size"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
@@ -10917,7 +11105,7 @@ struct App {
         cursor = 0;
         return stop_flow();
       }
-      if (lower(line) == "/custom stop") {
+      if (lower(line) == "/custom stop" || lower(line).rfind("/custom window", 0) == 0) {
         input.clear();
         cursor = 0;
         to_stash = true;
@@ -11111,6 +11299,10 @@ struct App {
           if (ctrl) running = false;
           break;
       }
+      return;
+    }
+    if (train_win && ks == XK_Escape) {
+      train_win = false;
       return;
     }
     if (editing && ed_key(ks, e.state, n > 0 ? std::string(buf, n) : "")) return;
@@ -11397,6 +11589,7 @@ struct App {
               break;
             }
             if (drawer_click(e.xbutton.x, e.xbutton.y, e.xbutton.button)) break;
+            if (tw_click(e.xbutton.x, e.xbutton.y, e.xbutton.button)) break;
             if (editing && ed_click(e.xbutton.x, e.xbutton.y, e.xbutton.button, e.xbutton.state)) break;
             if (e.xbutton.button == Button4) scroll_by(-lh * 3.0f);
             if (e.xbutton.button == Button5) scroll_by(lh * 3.0f);

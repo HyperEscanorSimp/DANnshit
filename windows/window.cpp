@@ -348,20 +348,26 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DROPFILES: {
       HDROP d = (HDROP)wp;
-      std::wstring f(32768, 0);
-      f.resize(DragQueryFileW(d, 0, &f[0], (UINT)f.size()));
-      DragFinish(d);
-      if (f.empty()) return 0;
-      std::string uri = "file://";
-      for (unsigned char c : to_unix(f)) {
-        if (isalnum(c) || strchr("/-_.~", c)) uri += (char)c;
-        else {
-          char b[4];
-          snprintf(b, 4, "%%%02X", c);
-          uri += b;
+      std::string list;
+      UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
+      for (UINT i = 0; i < n; i++) {
+        std::wstring f(32768, 0);
+        f.resize(DragQueryFileW(d, i, &f[0], (UINT)f.size()));
+        if (f.empty()) continue;
+        std::string uri = "file://";
+        for (unsigned char c : to_unix(f)) {
+          if (isalnum(c) || strchr("/-_.~", c)) uri += (char)c;
+          else {
+            char b[4];
+            snprintf(b, 4, "%%%02X", c);
+            uri += b;
+          }
         }
+        list += uri + "\r\n";
       }
-      dropped = uri + "\r\n";
+      DragFinish(d);
+      if (list.empty()) return 0;
+      dropped = list;
       client(atom("XdndEnter"), (long)kDropSource);
       client(atom("XdndDrop"), (long)kDropSource);
       return 0;

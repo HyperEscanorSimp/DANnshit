@@ -74,12 +74,13 @@ static string opt(const vector<string> &a, const string &k) {
 static int pick(const vector<string> &a, string &out) {
   Com com;
   bool folder = std::find(a.begin(), a.end(), "--directory") != a.end();
+  bool many = std::find(a.begin(), a.end(), "--multiple") != a.end();
   IFileOpenDialog *d = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return 1;
   d->SetTitle(wide(opt(a, "--title=")).c_str());
   DWORD o = 0;
   d->GetOptions(&o);
-  d->SetOptions(o | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
+  d->SetOptions(o | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST) | (many ? FOS_ALLOWMULTISELECT : 0));
   vector<wstring> names, specs;
   for (auto &s : a) {
     if (s.compare(0, 14, "--file-filter=") != 0) continue;
@@ -110,16 +111,21 @@ static int pick(const vector<string> &a, string &out) {
   }
   int rc = 1;
   if (SUCCEEDED(d->Show(main_window()))) {
-    IShellItem *it = nullptr;
-    if (SUCCEEDED(d->GetResult(&it))) {
+    IShellItemArray *all = nullptr;
+    DWORD count = 0;
+    if (SUCCEEDED(d->GetResults(&all))) all->GetCount(&count);
+    for (DWORD i = 0; i < count; i++) {
+      IShellItem *it = nullptr;
+      if (FAILED(all->GetItemAt(i, &it))) continue;
       wchar_t *p = nullptr;
       if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
-        out = to_unix(p) + "\n";
+        out += to_unix(p) + "\n";
         CoTaskMemFree(p);
         rc = 0;
       }
       it->Release();
     }
+    if (all) all->Release();
   }
   d->Release();
   return rc;
