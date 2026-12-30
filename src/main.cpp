@@ -3931,6 +3931,7 @@ struct App {
     std::string what = subject.substr(0, 600);
     drop_scene();
     run_job("drawing an image...  (Esc to stop)", [=] {
+      trim_memory();
       room_for_media();
       image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
       if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid);
@@ -4801,6 +4802,7 @@ struct App {
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
     drop_scene();
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
+      trim_memory();
       room_for_media();
       image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
       if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid);
@@ -4895,6 +4897,7 @@ struct App {
   int scene_told = 0;     // the chat already told that pictures need the add-on
   int scene_fails = 0;
   int scene_held = 0;  // the drawing process held still during a reply
+  bool scene_trimmed = false;
   bool scene_cpu = true;
   bool scene_turn = false, scene_open = false;
   std::vector<std::pair<std::string, Image>> scene_cache;
@@ -5020,8 +5023,8 @@ struct App {
     scene_pid = 0;
     scene_err.clear();
     scene_img = Image();
-    // Half the cores at low priority keeps the chat responsive.
-    int cpu = std::max(1, model_threads(store.cfg.threads) / 2), fast = gpu ? media_threads(store.cfg.threads, true) : cpu;
+    // Drawing gets every core, as it pauses while the chat model answers on the CPU.
+    int cpu = model_threads(store.cfg.threads), fast = gpu ? media_threads(store.cfg.threads, true) : cpu;
     std::string out = scene_dir + "/" + scene_name;
     scene_thread = std::thread([=] {
       if (!gpu) lower_priority();
@@ -5096,7 +5099,13 @@ struct App {
     if (!scene_chat) return;
     if (scene_done) end_scene();
     else if (scene_stop) kill_scene();
-    else if (scene_cpu) {
+    else {
+      // While nobody is typing or being answered, the picture gets the memory the chat is not using.
+      bool idle = llm->state() != LlmState::Busy && time(nullptr) - last_input >= 5;
+      if (idle && !scene_trimmed) trim_memory();
+      scene_trimmed = idle;
+    }
+    if (!scene_done && !scene_stop && scene_cpu) {
       // On the CPU a reply gets the whole machine, and drawing goes on afterwards.
       int p = scene_pid;
       bool hold = llm->state() == LlmState::Busy && !llm->on_gpu();

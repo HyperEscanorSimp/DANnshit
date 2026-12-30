@@ -142,6 +142,10 @@ int poll(struct pollfd *fds, unsigned long long n, int ms) __asm__("dan_poll");
 #define SIGUSR1 10
 #define SIGHUP SIGBREAK
 #define SIGPIPE 13
+#define SIGCONT 18
+#define SIGSTOP 19
+// Lets Windows hand DAN's memory to other programs; DAN reads it back when it is next used.
+void dan_trim_memory();
 #define SIG_SETMASK 2
 #define SA_RESTART 0x10000000
 typedef unsigned long long sigset_t;

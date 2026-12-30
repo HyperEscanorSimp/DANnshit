@@ -12,6 +12,12 @@
 
 using namespace dan;
 
+// As in dan_win.h, which this file does not include.
+#ifndef SIGSTOP
+#define SIGCONT 18
+#define SIGSTOP 19
+#endif
+
 namespace {
 
 struct Child {
@@ -262,6 +268,12 @@ int kill(int pid, int sig) {
   }
   auto c = child(pid < 0 ? -pid : pid);
   if (!c) return errno = ESRCH, -1;
+  if (sig == SIGSTOP || sig == SIGCONT) {
+    typedef LONG(NTAPI * Fn)(HANDLE);
+    Fn fn = (Fn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), sig == SIGSTOP ? "NtSuspendProcess" : "NtResumeProcess");
+    if (!c->proc || !fn || fn(c->proc) < 0) return errno = EPERM, -1;
+    return 0;
+  }
   if (c->proc) {
     if (WaitForSingleObject(c->proc, 0) == WAIT_TIMEOUT) c->killed = sig;
     TerminateJobObject(c->job, 1);
@@ -270,6 +282,8 @@ int kill(int pid, int sig) {
   }
   return 0;
 }
+
+void dan_trim_memory() { SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
 
 int waitpid(int pid, int *st, int) {
   auto c = child(pid);

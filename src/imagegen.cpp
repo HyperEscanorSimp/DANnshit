@@ -204,10 +204,12 @@ void lower_priority() {
 }
 
 void hold_process(int pid, bool hold) {
-#ifdef _WIN32
-  (void)pid, (void)hold;
-#else
   if (pid > 0) kill(pid, hold ? SIGSTOP : SIGCONT);
+}
+
+void trim_memory() {
+#ifdef _WIN32
+  dan_trim_memory();
 #endif
 }
 

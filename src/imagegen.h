@@ -27,6 +27,8 @@ std::string image_request(const std::string &text);
 void lower_priority();
 // Holds a drawing process still while the chat model answers, or lets it go on.
 void hold_process(int pid, bool hold);
+// Frees this program's idle memory for a drawing process (Windows).
+void trim_memory();
 // The system prompt text that lets the model choose when to send a picture.
 extern const char *const kScenePrompt;
 // The same choice added to one message, for older models that overlook it in the system prompt.
