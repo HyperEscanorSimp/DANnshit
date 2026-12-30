@@ -4964,7 +4964,7 @@ struct App {
 
   // The model itself reads the recent conversation and says whether the character just showed something, and what it
   // looks like. This works from the meaning, not from particular words.
-  bool judging = false;
+  bool judging = false, judge_skipped = false;
   std::string judge_text;
 
   // Asks within the chat's own prompt, so the model keeps what it has read and the next reply stays quick.
@@ -7377,7 +7377,7 @@ struct App {
           warm_chat();
           break;
         case LlmEvent::Failed:
-          judging = false;
+          judging = judge_skipped = false;
           model_desc.clear();
           save_model = false;
           notice(e.text);
@@ -7397,6 +7397,10 @@ struct App {
         case LlmEvent::Piece:
           if (judging) {
             judge_text += e.text;
+            // Weak models often carry on in character instead. Stop as soon as it can't be a picture.
+            size_t k = judge_text.find_first_not_of(" \n\"[*");
+            std::string head = k == std::string::npos ? "" : lower(judge_text.substr(k, 8));
+            if (std::string("picture:").rfind(head, 0) != 0) llm->stop();
           } else if (task_gen) {
             task_msgs.back().text += e.text;
           } else if (active >= 0 && (theming || coding)) {
@@ -7413,7 +7417,11 @@ struct App {
           }
           break;
         case LlmEvent::Done:
-          if (judging) {
+          if (judging && judge_skipped) {
+            judging = judge_skipped = false;
+            judge_text.clear();
+            submit();
+          } else if (judging) {
             judge_done();
           } else if (task_gen) {
             task_done(e.text);
@@ -7776,6 +7784,7 @@ struct App {
     if (scene_here() && llm->state() != LlmState::Busy) status = "drawing a picture...  (Esc to stop)";
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
     if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
+    if (judging) status = "checking for a picture...  (Enter sends your message now)";
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
@@ -10845,6 +10854,12 @@ struct App {
     }
     if (!confirming && (lower(line) == "/quit" || lower(line) == "/exit")) {
       running = false;
+      return;
+    }
+    // A new message is worth more than the picture check, so cancel it and send once it stops.
+    if (judging) {
+      judge_skipped = true;
+      llm->stop();
       return;
     }
     if (busy()) return;  // keep the text until the reply finishes
