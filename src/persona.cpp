@@ -108,6 +108,32 @@ string scene_notes(const std::vector<string> &replies) {
   return s;
 }
 
+string tag_speaker(const string &name, const string &text) {
+  size_t at = 0;
+  if (text.rfind("[Earlier in this scene: ", 0) == 0) {
+    size_t n = text.find("]\n");
+    if (n != string::npos) at = n + 2;
+  }
+  return text.substr(0, at) + "[" + name + "] " + text.substr(at);
+}
+
+void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
+  string own = "[" + character + "]";
+  size_t a = reply.find_first_not_of(" \n");
+  if (a != string::npos) {
+    if (lower(reply.substr(a, own.size())) == lower(own)) {
+      size_t b = a + own.size();
+      if (b < reply.size() && reply[b] == ':') b++;
+      b = reply.find_first_not_of(" \n", b);
+      reply.erase(0, b);
+    } else if (streaming && lower(own).rfind(lower(reply.substr(a)), 0) == 0) {
+      reply.clear();
+    }
+  }
+  size_t theirs = lower(reply).find("\n[" + lower(user) + "]");
+  if (theirs != string::npos) reply.resize(theirs);
+}
+
 string persona_identity(const Persona &p) {
   return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.");
 }

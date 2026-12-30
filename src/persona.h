@@ -34,6 +34,10 @@ extern const char *const kNotePrompt;
 void strip_notes(std::string &text, bool streaming = false);
 // The newest few distinct notes saved in these replies, or "".
 std::string scene_notes(const std::vector<std::string> &replies);
+// Puts "[name] " before a user's message, after any earlier-scene notes.
+std::string tag_speaker(const std::string &name, const std::string &text);
+// Removes the character's own tag from the start of a reply, and any lines it wrote for the user.
+void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
 // The system prompt text that keeps the AI in character.
 std::string persona_prompt(const Persona &p);
 // The prompt for drawing the character's picture.

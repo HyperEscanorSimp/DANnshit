@@ -967,6 +967,13 @@ static void test_persona() {
   CHECK(persona_request("How are you today?").empty() && persona_request("Use the other door").empty());
 
   std::string t = "Look at this!\n\n[Picture: a misty lake at dawn]";
+  CHECK(tag_speaker("Nick", "[Earlier in this scene: hair: wet]\nhi") == "[Earlier in this scene: hair: wet]\n[Nick] hi");
+  std::string r = "[Ivy]: Hello!\n[Nick] Hi back";
+  strip_speakers(r, "Ivy", "Nick");
+  CHECK(r == "Hello!");
+  r = "[Iv";
+  strip_speakers(r, "Ivy", "Nick", true);
+  CHECK(r.empty());
   CHECK(take_scene_tag(t) == "a misty lake at dawn" && t == "Look at this!");
   t = "*[image: <lora:x:1> red barn]* Nice.";
   CHECK(take_scene_tag(t) == "lora:x:1 red barn" && t == "Nice.");

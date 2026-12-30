@@ -400,6 +400,8 @@ static constexpr int kSceneRows = 10;
 static std::string scene_dir, scene_loading;
 static bool scene_tags = false;  // hide picture tags in replies
 static bool is_scene(const Message &m) { return m.role == Role::Tool && m.text.rfind("[chat picture] ", 0) == 0; }
+// Speaker names shown in character chats; empty elsewhere.
+static std::string speaker_you, speaker_them;
 
 static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
   if (m.view.empty() && !live) return;
@@ -408,9 +410,11 @@ static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
     out.rows.push_back({(uint32_t)out.cps.size(), 0, -1});
     return;
   }
-  const char *prefix = m.role == Role::User ? "> " : m.role == Role::Notice ? "# " : m.role == Role::Tool ? "$ " : "";
+  std::string prefix = m.role == Role::User ? "> " : m.role == Role::Notice ? "# " : m.role == Role::Tool ? "$ " : "";
+  const std::string &speaker = m.role == Role::User ? speaker_you : m.role == Role::Assistant ? speaker_them : std::string();
+  if (!speaker.empty()) prefix = "[" + speaker + "] ";
   uint32_t start = (uint32_t)out.cps.size();
-  for (; *prefix; prefix++) out.add((unsigned char)*prefix, 0);
+  for (size_t i = 0; i < prefix.size();) out.add(next_cp(prefix, i), 0);
   auto flush = [&] {
     out.rows.push_back({start, (uint32_t)out.cps.size() - start, idx});
     start = (uint32_t)out.cps.size();
@@ -1542,6 +1546,7 @@ struct App {
     }
     scene_turn = plain && !merge && !chat_remote && has_persona() && !history.empty() && history.back().role == Role::User;
     if (scene_turn) offer_scene(history.back().text);
+    tag_history(history);
     if (scene_turn) judge_system = plain_prompt(), judge_history = history;
     note_prompt(history, src);
     eye.drop_ahead();
@@ -1565,12 +1570,26 @@ struct App {
   static constexpr const char *kPlainOff = "This is a chat-only conversation. /chat only off turns PC actions and tools back on.";
   bool plain_mode() const { return !job && store.plain_chat(); }
 
+  // In character chats the model is told who said each message.
+  void tag_history(std::vector<Message> &history) {
+    if (!plain_mode() || !has_persona()) return;
+    std::string you = user_name().empty() ? "User" : user_name();
+    for (auto &m : history)
+      if (m.role == Role::User) m.text = tag_speaker(you, m.text);
+      else if (m.role == Role::Assistant) strip_speakers(m.text, character_name(), you);
+  }
+
   std::string plain_prompt() {
     std::string s = (has_persona() ? persona_prompt(persona) : store.personality) + "\nKeep replies short unless the user asks for detail.\n"
                     "This is chat-only mode. You cannot create or change files, run programs, or control the computer. "
                     "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
     if (!legacy_format() && scenes_on() && has_persona() && !installed_for("image").empty()) s += kScenePrompt;
-    if (has_persona()) s += kNotePrompt;
+    if (has_persona()) {
+      std::string you = user_name().empty() ? "User" : user_name();
+      s += "\nThe user's messages start with [" + you + "]" + (user_name().empty() ? "" : ", which is their name") +
+           ". Reply only as " + character_name() + ", without a tag, and never write lines for " + you + ".";
+      s += kNotePrompt;
+    }
     if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
     if (!store.memory.empty()) {
       s += "\n\nThings you remember about the user:";
@@ -1598,6 +1617,7 @@ struct App {
         if (p && m.role == Role::Assistant) take_scene_tag(history.back().text);
       }
     add_scene_notes(history, from);
+    tag_history(history);
     // Fold fetched content as the next message will see it.
     history.push_back({Role::User, "A", 0, ""});
     fold_untrusted(history);
@@ -6815,6 +6835,7 @@ struct App {
     if (m.role == Role::Assistant) {
       m.view = visible_text(m.text, streaming);
       if (scene_tags) strip_notes(m.view, streaming), take_scene_tag(m.view, streaming);
+      if (!speaker_them.empty()) strip_speakers(m.view, speaker_them, speaker_you, streaming);
       for (size_t k; (k = m.view.find("**")) != std::string::npos;) m.view.erase(k, 2);
     }
     else if (untrusted(m)) {
@@ -6888,8 +6909,23 @@ struct App {
   }
 
   // Wraps the chat again from the first message that changed.
+  std::string user_name() {
+    auto it = store.cfg.extra.find("username");
+    return it == store.cfg.extra.end() ? "" : it->second;
+  }
+  std::string character_name() { return who().name.empty() ? "Character" : who().name; }
+
   void relayout() {
     dirty = false;
+    bool rp = store.plain_chat() && (!who().empty() || !avatar.rgb.empty());
+    std::string you = !rp ? "" : user_name().empty() ? "You" : user_name(), them = rp ? character_name() : "";
+    if (you != speaker_you || them != speaker_them) {
+      speaker_you = you, speaker_them = them;
+      laid.clear();
+      lines.truncate(0);
+      for (Message &m : msgs)
+        if (m.role == Role::Assistant) refresh_view(m, false);
+    }
     if (chat_ready) {
       laid_cols = cols;
       laid.assign(msgs.size(), {});
@@ -7649,6 +7685,7 @@ struct App {
               if (speaking_on() && !busy() && !job && !chat_remote) {
                 to_speak = visible_text(raw, false);
                 if (scene_tags) strip_notes(to_speak), take_scene_tag(to_speak);
+                if (!speaker_them.empty()) strip_speakers(to_speak, speaker_them, speaker_you);
                 to_speak = trim(to_speak);
               }
             }
@@ -10582,6 +10619,7 @@ struct App {
           "/personality <txt> set a new personality (or 'reset')\n"
           "/persona [preset]  give a chat-only chat its own character, name and picture\n"
           "/persona pictures on|off  let characters send pictures in chat\n"
+          "/name [your name]  the [name] tag on your messages in character chats\n"
           "/model [n|path]    list models or switch to one\n"
           "/custom new <name> create and fine-tune your own AI from a dataset\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
@@ -10697,6 +10735,21 @@ struct App {
       code_command(arg);
     } else if (cmd == "/brave") {
       brave_command(arg);
+    } else if (cmd == "/name") {
+      if (arg.empty()) {
+        notice(user_name().empty() ? "No name set. /name <your name> sets the tag on your messages in character chats."
+                                   : "Your name is " + user_name() + ". /name none clears it.");
+      } else {
+        std::string n;
+        for (char c : arg)
+          if (c != '[' && c != ']' && (unsigned char)c >= ' ') n += c;
+        n = trim(clip_utf8(n, 30));
+        if (n.empty() || lower(n) == "none") store.cfg.extra.erase("username"), n.clear();
+        else store.cfg.extra["username"] = n;
+        store.save_config();
+        llm->drop_prompt();
+        notice(n.empty() ? "Name cleared." : "Your name in character chats is now " + n + ".");
+      }
     } else if (cmd == "/persona" || cmd == "/character") {
       persona_command(arg);
     } else if (cmd == "/personality") {
@@ -11061,7 +11114,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/name", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
