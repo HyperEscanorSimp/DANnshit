@@ -12,7 +12,7 @@ html,body{height:100%}
 body{margin:0;background:transparent;color:var(--a);font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
 html{background:#000}
 #rain{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}
-body>*:not(#rain){position:relative;z-index:1}
+body>*:not(#rain):not(#pause){position:relative;z-index:1}
 header{display:flex;align-items:center;gap:5px;padding:8px 8px;border-bottom:1px solid var(--e)}
 header button{padding:8px 8px;font-size:13px}
 h1{font-size:16px;margin:0 auto 0 2px;font-weight:normal;color:var(--h)}
@@ -475,7 +475,8 @@ working=false;render();if(again)await ask(again)}
 const cv=$('rain'),cx=cv.getContext('2d');
 const KANA=[],ASCII='0123456789ABCDEFZ:.=*+-<>|'.split('');
 for(let c=0xFF66;c<=0xFF9D;c++)KANA.push(String.fromCharCode(c));
-let chars=ASCII,drops=[],cell=12,adv=8,W=0,H=0,t=0,prev=0,raf=0;
+let chars=ASCII,drops=[],cell=12,adv=8,W=0,H=0,t=0,prev=0,raf=0,last=0;
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const pal=()=>{const th=document.documentElement.dataset.theme;if(th=='amber')return[[255,211,107],[168,116,0]];if(th=='ice')return[[168,228,255],[58,134,173]];return[[128,255,160],[0,192,64]]};
 const shade=(rgb,k)=>'rgb('+((rgb[0]*k)>>8)+','+((rgb[1]*k)>>8)+','+((rgb[2]*k)>>8)+')';
 function fontOk(ch){cx.font=cell+'px "WenQuanYi Micro Hei Mono",ui-monospace,Menlo,Consolas,monospace';const a=cx.measureText(ch).width,m=cx.measureText('M').width;return a>0&&a<m*1.6}
@@ -488,9 +489,9 @@ for(let c=0;c<drops.length;c++){const d=drops[c],lead=d.y|0,x=c*adv;for(let k=0;
 const hsh=(c*7919+r*104729+((t*2+c)|0)*(k==0?31:0))>>>0,ch=chars[hsh%chars.length];
 if(k==0){cx.fillStyle=shade(head,(255*120+128)>>8)}else{const l=31*(d.len-k)/d.len|0;cx.fillStyle=shade(rain,(255*l*72/31+128)>>8)}
 cx.fillText(ch,x,y)}}}
-function tick(now){raf=0;if(document.hidden)return;const dt=Math.min(0.08,(now-(prev||now))/1000);prev=now;t+=dt;
+function tick(now){raf=0;if(document.hidden)return;if(now-last<33){raf=requestAnimationFrame(tick);return}last=now;const dt=Math.min(0.08,(now-(prev||now))/1000);prev=now;t+=dt;
 for(const d of drops){d.y+=d.speed*dt;if((d.y-d.len)*cell>H)reset(d,false)}draw();raf=requestAnimationFrame(tick)}
-function start(){if(!raf&&!document.hidden){prev=0;raf=requestAnimationFrame(tick)}}
+function start(){if(!raf&&!document.hidden&&!still){prev=0;raf=requestAnimationFrame(tick)}}
 addEventListener('resize',()=>{layout();draw()});document.addEventListener('visibilitychange',()=>{if(document.hidden){if(raf)cancelAnimationFrame(raf);raf=0}else start()});
 layout();draw();start()})();
 
