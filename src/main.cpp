@@ -4734,7 +4734,7 @@ struct App {
   void describe_persona(std::function<void()> then = nullptr) {
     int id = store.chat;
     std::string pic = persona_picture(store.data_dir, id);
-    if (!file_exists(pic) || !who().look.empty()) return then ? then() : void();
+    if (!file_exists(pic) || !who().look.empty() || who().drawn) return then ? then() : void();
     if (!vision_ready()) {
       notice("The picture is shown, but DAN needs the vision add-on to describe it to the character.");
       if (then) return then();
@@ -4764,7 +4764,8 @@ struct App {
     }, true);
   }
 
-  void set_persona_picture(const std::string &given) {
+  // `drawn` marks a picture DAN drew from the description, which needs no second look.
+  void set_persona_picture(const std::string &given, bool drawn = false) {
     std::string g = given;
     if (g.size() > 1 && (g[0] == '"' || g[0] == '\'') && g.back() == g[0]) g = g.substr(1, g.size() - 2);
     std::string path = real_path(expand_path(g)), dst = persona_picture(store.data_dir, store.chat);
@@ -4786,16 +4787,22 @@ struct App {
     }
     if (ec || !file_exists(dst)) return notice("Could not save that picture.");
     who().look.clear();
+    who().drawn = drawn;
     keep_persona();
     avatar = shrink(img, 160);
     persona_tried = store.chat;
     notice("Set the character's picture.");
-    describe_persona();
+    if (!drawn) describe_persona();
   }
 
   void draw_persona_picture() {
     // A second job would replace the running one's thread and end the program.
     if (busy() || task_id) return notice("Wait for DAN to finish first.");
+    // Draw from what is in the character window, saving it first.
+    if (!desc_edit_path.empty() && ed.path == desc_edit_path && desc_edit_chat == store.chat && ed.modified()) {
+      save_code();
+      if (ed.modified()) return;
+    }
     Persona &p = who();
     if (p.empty()) return notice("Give the character a name or description first.");
     std::string engine = image_engine(store.data_dir), model = image_model(), cpu_engine = engine;
@@ -4810,15 +4817,15 @@ struct App {
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
       trim_memory();
       room_for_media();
-      image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid, 384);
-      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid, 384);
+      image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
+      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid);
     }, [=] {
       if (job_cancel || !image_err.empty()) {
         std::remove(out.c_str());
         return notice(job_cancel ? "Stopped drawing." : image_err);
       }
       if (store.chat != id) return (void)std::remove(out.c_str());
-      set_persona_picture(out);
+      set_persona_picture(out, !who().desc.empty());
       std::remove(out.c_str());
     }, true);
   }
@@ -6201,7 +6208,7 @@ struct App {
   // Starts the reply to a message the user just sent.
   void chat_request(const std::string &line, bool remote_req) {
     if (plain_mode()) {
-      if (!remote_req && has_persona() && !avatar.rgb.empty() && persona.look.empty() && persona_tried != store.chat && vision_ready()) {
+      if (!remote_req && has_persona() && !avatar.rgb.empty() && persona.look.empty() && !persona.drawn && persona_tried != store.chat && vision_ready()) {
         persona_tried = store.chat;
         return describe_persona([this] { begin_chat(false); });
       }

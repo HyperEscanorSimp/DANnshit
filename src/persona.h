@@ -7,6 +7,7 @@ struct Persona {
   std::string preset, name, desc;
   std::string traits;  // comma-separated personality traits
   std::string look;  // cached description of the picture
+  bool drawn = false;  // the picture was drawn from the description, so it is not described again
   bool empty() const { return name.empty() && desc.empty(); }
 };
 
