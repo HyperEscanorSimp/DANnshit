@@ -1,4 +1,5 @@
 #pragma once
+#include "models.h"
 #include "specs.h"
 
 #include <map>
@@ -55,6 +56,12 @@ struct CustomAIs {
   void clear(const std::string &name) const;
 };
 std::string custom_name(const std::string &text);
+// "owner/repo" from that or a Hugging Face dataset page link, or "".
+std::string dataset_repo(const std::string &text);
+// The GGUF in a model repo best suited to training, or "".
+std::string training_gguf(const std::vector<RepoFile> &files);
+// The data file in a dataset repo most likely to be its training data, or "".
+std::string data_file(const std::vector<RepoFile> &files);
 // Turns a Hugging Face dataset file link into its download link and sets `file` to a local name, or returns "".
 std::string dataset_link(const std::string &link, std::string &file);
 std::vector<Sample> load_samples(const std::string &file);

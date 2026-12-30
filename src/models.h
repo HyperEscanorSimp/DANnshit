@@ -34,7 +34,7 @@ struct RepoFile {
 };
 // Normalizes "owner/name" or a huggingface.co URL; returns "" if invalid.
 std::string hf_repo_id(const std::string &s);
-// Lists the .gguf files in a public Hugging Face repository.
+// Lists the .gguf files in a public Hugging Face repository, or every file for "datasets/owner/name".
 std::vector<RepoFile> hf_list(const std::string &repo, std::string &error);
 std::string hf_file_url(const std::string &repo, const std::string &path);
 std::string human_size(double bytes);

@@ -342,7 +342,8 @@ std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
     error = "curl is not installed.";
     return files;
   }
-  std::string url = "https://huggingface.co/api/models/" + repo + "/tree/main?recursive=true";
+  bool dataset = repo.rfind("datasets/", 0) == 0;
+  std::string url = "https://huggingface.co/api/" + std::string(dataset ? "" : "models/") + repo + "/tree/main?recursive=true";
   if (fetch_url(url, 30, out)) {
     error = "Could not list " + repo + ": " + trim(out);
     return files;
@@ -352,14 +353,14 @@ std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
     for (size_t i = 0; i < j.size(); i++) {
       const common_json &f = j[i];
       std::string path = f.value("path", "");
-      if (f.value("type", "") != "file" || lower(fs::path(path).extension().string()) != ".gguf") continue;
+      if (f.value("type", "") != "file" || (!dataset && lower(fs::path(path).extension().string()) != ".gguf")) continue;
       files.push_back({path, f.contains("size") ? f.at("size").get<int64_t>() : 0});
     }
   } catch (const std::exception &) {
     error = "Unexpected response from Hugging Face.";
     return {};
   }
-  if (files.empty()) error = repo + " has no .gguf files.";
+  if (files.empty()) error = repo + (dataset ? " has no files." : " has no .gguf files.");
   return files;
 }
 

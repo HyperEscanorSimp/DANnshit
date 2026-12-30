@@ -5350,6 +5350,9 @@ struct App {
     const auto &bs = base_models();
     std::string path, url;
     int i = index_arg(base, bs.size());
+    std::string local = real_path(expand_path(base)), low = lower(base);
+    bool link = low.rfind("https://", 0) == 0 || low.rfind("hf.co/", 0) == 0 || low.rfind("huggingface.co/", 0) == 0;
+    bool gguf = low.size() > 5 && low.compare(low.size() - 5, 5, ".gguf") == 0;
     if (i < 0 && base.find('/') == std::string::npos) {
       std::vector<std::string> names;
       for (auto &b : bs) names.push_back(std::string(b.name) + " " + url_model_name(b.url));
@@ -5360,9 +5363,43 @@ struct App {
         int k = find_model(have, base, err);
         if (k >= 0) path = have[k];
       }
-    } else if (i < 0) path = real_path(expand_path(base));
-    if (i >= 0) url = bs[i].url, path = store.data_dir + "/custom-bases/" + url_model_name(url);
-    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(bs.size()) + ".");
+    } else if (i < 0 && !file_exists(local) && !hf_repo_id(base).empty() && (link || !gguf)) {
+      std::string id = hf_repo_id(base);
+      for (const char *k : {"/resolve/main/", "/blob/main/"}) {
+        size_t at = base.find(k);
+        if (at == std::string::npos) continue;
+        std::string file = base.substr(at + std::string(k).size());
+        url = "https://huggingface.co/" + id + "/resolve/main/" + file.substr(0, file.find_first_of("?#"));
+      }
+      if (url.empty()) return create_custom_from_repo(name, id);
+      return create_custom_with(name, store.data_dir + "/custom-bases/" + url_model_name(url), url, url_model_name(url));
+    } else if (i < 0) path = local;
+    std::string label;
+    if (i >= 0) {
+      url = bs[i].url, path = store.data_dir + "/custom-bases/" + url_model_name(url);
+      label = std::string(bs[i].name) + "  (" + human_size(bs[i].mb * 1e6) + ")";
+    }
+    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(bs.size()) + ", or give a Hugging Face repo (owner/name).");
+    create_custom_with(name, path, url, label);
+  }
+
+  void create_custom_from_repo(const std::string &name, const std::string &id) {
+    auto files = std::make_shared<std::vector<RepoFile>>();
+    auto err = std::make_shared<std::string>();
+    run_job("looking up " + id + "...", [files, err, id] { *files = hf_list(id, *err); }, [this, files, err, name, id] {
+      if (!err->empty()) return notice(*err);
+      std::string file = training_gguf(*files);
+      if (file.empty()) return notice(id + " has no single-file GGUF model to train. Try a GGUF version of it.");
+      int64_t size = 0;
+      for (auto &f : *files)
+        if (f.path == file) size = f.size;
+      std::string url = hf_file_url(id, file);
+      create_custom_with(name, store.data_dir + "/custom-bases/" + url_model_name(url), url,
+                         url_model_name(url) + "  (" + human_size((double)size) + ") from " + id);
+    });
+  }
+
+  void create_custom_with(const std::string &name, const std::string &path, const std::string &url, const std::string &label) {
     auto finish = [this, name, path] {
       std::string bad = untrainable(path);
       if (!bad.empty()) return notice(bad);
@@ -5377,9 +5414,22 @@ struct App {
     };
     if (file_exists(path)) return finish();
     if (url.empty()) return notice("No such file: " + path);
-    ask_prompt("Download the base model?", std::string("Download ") + bs[i].name + "  (" + human_size(bs[i].mb * 1e6) + ") as the base for " + name +
+    ask_prompt("Download the base model?", "Download " + label + " as the base for " + name +
                ".\nTraining makes a new model and leaves this base model unchanged.", "[Y] Download",
                [this, url, path, finish] { fetch_files({{url, path}}, finish); });
+  }
+
+  // "<owner/repo> [rows]": adds the training file of a Hugging Face dataset.
+  void add_dataset_repo(const CustomAI &c, const std::string &id, const std::string &rows) {
+    auto files = std::make_shared<std::vector<RepoFile>>();
+    auto err = std::make_shared<std::string>();
+    run_job("looking up " + id + "...", [files, err, id] { *files = hf_list("datasets/" + id, *err); }, [this, files, err, c, id, rows] {
+      if (!err->empty()) return notice(*err);
+      std::string file = data_file(*files);
+      if (file.empty())
+        return notice(id + " has no readable data file under 100 MB (.jsonl, .json, .csv, .tsv or .txt). Parquet files cannot be read.");
+      add_dataset_link(c, hf_file_url("datasets/" + id, file) + (rows.empty() ? "" : " " + rows));
+    });
   }
 
   // "<link> [rows]": downloads a Hugging Face dataset file and adds it, or just its first rows.
@@ -5498,7 +5548,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path or Hugging Face file link> [examples], /custom train <name> [long], /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom train <name> [long], /custom use <name>, /custom delete <name>");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5515,7 +5565,7 @@ struct App {
       std::string o = "Choose a base model for " + n + ":";
       const auto &bs = base_models();
       for (size_t i = 0; i < bs.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + bs[i].name + "  " + human_size(bs[i].mb * 1e6);
-      return notice(o + "\nType a number to pick one, or choose it in the Models drawer.");
+      return notice(o + "\nType a number to pick one, choose it in the Models drawer, or /custom base <Hugging Face repo>.");
     }
     if (sub == "base") {
       if (custom_new.empty()) return notice("Start with /custom new <name>.");
@@ -5523,6 +5573,17 @@ struct App {
     }
     CustomAI c;
     if (sub == "data" || sub == "dataset") {
+      // A repo or link given without an AI name (names never contain "/").
+      if (name.find('/') != std::string::npos) more = rest, name = ".";
+      size_t sp = more.find(' ');
+      std::string first = more.substr(0, sp), rows = sp == std::string::npos ? "" : trim(more.substr(sp + 1));
+      std::string id = dataset_repo(first), ext = lower(first.substr(first.find_last_of('.') + 1));
+      // "folder/file.csv" is a mistyped path rather than a repo.
+      bool path_like = id == first && (file_exists(expand_path(first)) || std::filesystem::exists(expand_path(first)) || ext == "jsonl" || ext == "json" || ext == "csv" || ext == "tsv" || ext == "txt");
+      if (!id.empty() && !path_like && rows.size() <= 7 && rows.find_first_not_of("0123456789") == std::string::npos) {
+        if (!find_custom(name, c)) return;
+        return add_dataset_repo(c, id, rows);
+      }
       if (lower(more).rfind("https://", 0) == 0) {
         if (!find_custom(name, c)) return;
         return add_dataset_link(c, more);

@@ -1034,6 +1034,12 @@ static void test_custom() {
   CHECK(dataset_link("https://huggingface.co/datasets/a/b/resolve/main/x.parquet", local).empty());
   CHECK(dataset_link("https://huggingface.co/datasets/a/b", local).empty());
   CHECK(dataset_link("https://example.com/x.jsonl", local).empty());
+  CHECK(dataset_repo("https://huggingface.co/datasets/a/b") == "a/b" && dataset_repo("a/b") == "a/b");
+  CHECK(dataset_repo("/home/x.csv").empty() && dataset_repo("https://example.com/a/b").empty());
+  CHECK(training_gguf({{"mmproj-f16.gguf", 1}, {"m-Q4_K_M.gguf", 2}, {"m-Q8_0.gguf", 4}, {"m-f16.gguf", 8}}) == "m-Q8_0.gguf");
+  CHECK(training_gguf({{"m-00001-of-00002.gguf", 9}}).empty());
+  CHECK(data_file({{"README.md", 1}, {"data/test.jsonl", 2}, {"data/train.jsonl", 3}, {"notes.txt", 1}}) == "data/train.jsonl");
+  CHECK(data_file({{"README.md", 1}, {"data/train.parquet", 2}}).empty());
   CHECK(custom_request("Create a custom AI called Chef using Qwen3 0.6B.") == "new chef Qwen3 0.6B");
   CHECK(custom_request("create a custom ai") == "new ");
   CHECK(custom_request("add the dataset ~/food.jsonl to chef") == "data chef ~/food.jsonl");

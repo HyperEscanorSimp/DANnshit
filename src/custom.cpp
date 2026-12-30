@@ -607,6 +607,51 @@ string custom_name(const string &text) {
   return o.substr(0, 40);
 }
 
+string dataset_repo(const string &text) {
+  string s = trim(text);
+  static const string start = "https://huggingface.co/datasets/";
+  if (lower(s).rfind(start, 0) == 0) return hf_repo_id(s.substr(start.size()));
+  return lower(s).rfind("https://", 0) != 0 && hf_repo_id(s) == s ? s : "";
+}
+
+string training_gguf(const std::vector<RepoFile> &files) {
+  string best;
+  int best_rank = 0;
+  int64_t best_size = 0;
+  for (auto &f : files) {
+    string n = lower(f.path);
+    if (n.find("mmproj") != string::npos || n.find("-of-0") != string::npos) continue;
+    int rank = 6;
+    const char *const order[] = {"q8_0", "f16", "q6_k", "q5_k", "q4_k"};  // f16 also matches bf16
+    for (int i = 0; i < 5; i++)
+      if (n.find(order[i]) != string::npos) {
+        rank = i;
+        break;
+      }
+    if (best.empty() || rank < best_rank || (rank == best_rank && f.size < best_size)) best = f.path, best_rank = rank, best_size = f.size;
+  }
+  return best;
+}
+
+string data_file(const std::vector<RepoFile> &files) {
+  string best;
+  int best_rank = 0;
+  for (auto &f : files) {
+    string n = lower(f.path), base = n.substr(n.find_last_of('/') + 1), e = base.substr(base.find_last_of('.') + 1);
+    if (f.size > 100000000 || base == "readme.md" || base.find("dataset_info") == 0 || base == "state.json" ||
+        base == "requirements.txt" || base == "license.txt" || base == "license.md" || base[0] == '.')
+      continue;
+    int rank = -1;
+    if (e == "jsonl" || e == "ndjson" || e == "json" || e == "csv" || e == "tsv") rank = 0;
+    else if (e == "txt" || e == "md" || e == "pdf" || e == "docx" || e == "odt" || e == "html" || e == "htm") rank = 3;
+    if (rank < 0) continue;
+    if (n.find("train") == string::npos)
+      rank += n.find("test") != string::npos || n.find("valid") != string::npos || n.find("eval") != string::npos ? 2 : 1;
+    if (best.empty() || rank < best_rank) best = f.path, best_rank = rank;
+  }
+  return best;
+}
+
 string dataset_link(const string &link, string &file) {
   static const string start = "https://huggingface.co/datasets/";
   if (link.compare(0, start.size(), start) != 0) return "";
