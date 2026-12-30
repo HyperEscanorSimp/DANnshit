@@ -415,6 +415,8 @@ int train_main(int argc, char **argv) {
 
   int epochs = nd <= 8 ? 8 : nd <= 20 ? 4 : 2;
   total_steps = (int)nd * epochs;
+  // Many steps at full strength can drown the base model until it writes gibberish, so long runs go gentler.
+  const float gentle = std::min(1.0f, std::sqrt(64.0f / total_steps));
   ggml_opt_result_t r = ggml_opt_result_init(), e = ggml_opt_result_init();
   double before = 0, after = 0;
   // Adds the trained LoRA weights into the base weights, so the result is an ordinary model file.
@@ -464,7 +466,7 @@ int train_main(int argc, char **argv) {
     _exit(save());
   };
   for (; ep < epochs; ep++) {
-    st.lr = 1e-3f * (1.0f - 0.8f * ep / epochs);
+    st.lr = 1e-3f * gentle * (1.0f - 0.8f * ep / epochs);
     llama_opt_epoch(ctx, ds, r, e, nd, on_step, nullptr);
     double loss = 0;
     ggml_opt_result_loss(r, &loss, nullptr);

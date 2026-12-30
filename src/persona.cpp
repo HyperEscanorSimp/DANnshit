@@ -104,7 +104,7 @@ string scene_notes(const std::vector<string> &replies) {
     }
   }
   string s;
-  for (size_t i = notes.size() > 12 ? notes.size() - 12 : 0; i < notes.size(); i++) s += (s.empty() ? "" : "; ") + notes[i];
+  for (size_t i = notes.size() > 30 ? notes.size() - 30 : 0; i < notes.size(); i++) s += (s.empty() ? "" : "; ") + notes[i];
   return s;
 }
 
