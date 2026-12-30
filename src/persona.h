@@ -26,5 +26,7 @@ void drop_persona(const std::string &data_dir, int chat);
 std::string persona_prompt(const Persona &p);
 // The prompt for drawing the character's picture.
 std::string persona_portrait(const Persona &p);
+// Whether a personality trait fits the character; romantic and sexual ones never fit a child.
+bool trait_allowed(const Persona &p, const std::string &trait);
 // The /persona arguments for a plain-text request, or "".
 std::string persona_request(const std::string &text);

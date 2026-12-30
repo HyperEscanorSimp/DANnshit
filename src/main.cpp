@@ -1522,6 +1522,7 @@ struct App {
     }
     scene_turn = plain && !merge && !chat_remote && has_persona() && !history.empty() && history.back().role == Role::User;
     if (scene_turn) offer_scene(history.back().text);
+    if (scene_turn) judge_system = plain_prompt(), judge_history = history;
     note_prompt(history, src);
     eye.drop_ahead();
     llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
@@ -4833,7 +4834,7 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
@@ -4842,6 +4843,15 @@ struct App {
       persona = Persona(), avatar = Image();
       dirty = true;
       return notice("This chat uses the default personality again.");
+    }
+    if (sub == "trait") {
+      std::string t = lower(rest);
+      std::replace(t.begin(), t.end(), ',', ' ');
+      t = clip_utf8(trim(t), 40);
+      if (t.empty()) return notice("Usage: /persona trait <trait> (typing it again removes it)");
+      if (!trait_allowed(p, t)) return notice("That trait can't be used for a child character.");
+      toggle_trait(t);
+      return notice(has_trait(who(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
     }
     if (sub == "name") {
       if (rest.empty()) return notice("Usage: /persona name <name>");
@@ -4905,6 +4915,8 @@ struct App {
   bool scene_trimmed = false;
   bool scene_cpu = true;
   bool scene_turn = false, scene_open = false;
+  std::string judge_system;
+  std::vector<Message> judge_history;
   std::vector<std::pair<std::string, Image>> scene_cache;
 
   bool legacy_format() const { return !format_used.empty() && format_used != "model"; }
@@ -4948,22 +4960,19 @@ struct App {
   bool judging = false;
   std::string judge_text;
 
-  void start_judge() {
-    std::string talk;
-    int n = 0;
-    for (size_t i = msgs.size(); i-- > 0 && n < 6;) {
-      if (msgs[i].role != Role::User && msgs[i].role != Role::Assistant) continue;
-      std::string who_ = msgs[i].role == Role::User ? "User" : (who().name.empty() ? "Character" : who().name);
-      talk = who_ + ": " + visible_text(msgs[i].text, false) + "\n" + talk;
-      n++;
-    }
+  // Asks within the chat's own prompt, so the model keeps what it has read and the next reply stays quick.
+  void start_judge(const std::string &raw) {
+    std::vector<Message> history = judge_history;
+    std::string reply = raw;
+    take_scene_tag(reply);
+    history.push_back({Role::Assistant, reply, 0, ""});
+    history.push_back({Role::User,
+                       "[Out of character. Did your last message show, hand over, send or hold up something that can be looked at? "
+                       "If so, answer PICTURE: and a short visual description in under 25 words. If not, answer NONE.]",
+                       0, ""});
     judging = true;
     judge_text.clear();
-    llm->generate(
-        "You read a roleplay conversation and decide whether the character's last message shows, hands over, sends or holds up "
-        "something the user could look at, such as a drawing, a photo or an object. If so, reply with one short visual description of it "
-        "in under 25 words, using details from the conversation. If not, reply with exactly NONE.",
-        {{Role::User, talk, 0, ""}}, false, 60);
+    llm->generate(judge_system, history, false, 60);
   }
 
   void judge_done() {
@@ -4972,8 +4981,10 @@ struct App {
     judge_text.clear();
     while (!d.empty() && (d.front() == '"' || d.front() == '[' || d.front() == '*')) d.erase(0, 1);
     while (!d.empty() && (d.back() == '"' || d.back() == ']' || d.back() == '*')) d.pop_back();
-    if (d.rfind("Picture:", 0) == 0) d = trim(d.substr(8));
-    if (d.empty() || lower(d).rfind("none", 0) == 0 || d.size() > 200 || scene_chat || !plain_mode()) return;
+    // Anything without the label is a reply in character, not a description.
+    if (lower(d).rfind("picture:", 0) != 0) return;
+    d = trim(d.substr(8));
+    if (d.empty() || d.size() > 200 || scene_chat || !plain_mode()) return;
     start_scene(d);
   }
 
@@ -4988,7 +4999,7 @@ struct App {
       if (!what.empty() && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
     }
     if (what.empty()) {
-      if (!stopped && llm->state() == LlmState::Ready && scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos) start_judge();
+      if (!stopped && llm->state() == LlmState::Ready && scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos) start_judge(raw);
       return;
     }
     start_scene(what);
@@ -9114,15 +9125,17 @@ struct App {
 
   bool char_window() const { return editing && !desc_edit_path.empty() && ed.path == desc_edit_path; }
 
-  // "flirty" is only offered for adult characters.
-  const std::vector<std::string> &trait_list() const {
-    static const std::vector<std::string> v = {"shy", "cheerful", "playful", "caring", "curious", "teasing", "calm", "bold", "sarcastic", "serious", "moody", "loyal"};
-    static const std::vector<std::string> adult = [] {
-      auto a = v;
-      a.push_back("flirty");
-      return a;
-    }();
-    return describes_minor(persona.name + ". " + persona.desc + ". " + persona.look) ? v : adult;
+  static constexpr const char *kAddTrait = "+ Custom trait";
+
+  // The built-in chips, the character's own traits, and the chip that adds one.
+  std::vector<std::string> trait_list() const {
+    std::vector<std::string> v = {"shy", "cheerful", "playful", "caring", "curious", "teasing", "calm", "bold", "sarcastic", "serious", "moody", "loyal", "flirty"};
+    std::istringstream in(persona.traits);
+    for (std::string x; std::getline(in, x, ',');)
+      if (!x.empty() && std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x);
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string &t) { return !trait_allowed(persona, t); }), v.end());
+    v.push_back(kAddTrait);
+    return v;
   }
 
   // Rows of trait chips that fit the window width.
@@ -9252,7 +9265,7 @@ struct App {
     for (const auto &t : trait_list()) {
       int w = (int)(t.size() + 2) * small.adv + u(16);
       if (x + w > W - u(12)) x = u(14), y += u(32);
-      x = ed_chip(t, "c:trait:" + t, x, y, has_trait(p, t));
+      x = ed_chip(t, t == kAddTrait ? std::string("c:addtrait") : "c:trait:" + t, x, y, has_trait(p, t));
     }
   }
 
@@ -9373,6 +9386,10 @@ struct App {
         command("/persona generate");
       } else if (c == "c:rmpic") {
         command("/persona picture remove");
+      } else if (c == "c:addtrait") {
+        edit_in_input("/persona trait ");
+        ed_focus = false;
+        ed_note = "Type a trait below and press Enter.";
       } else if (c.rfind("c:trait:", 0) == 0) {
         toggle_trait(c.substr(8));
       }

@@ -67,20 +67,25 @@ void drop_persona(const string &data_dir, int chat) {
   std::remove(persona_picture(data_dir, chat).c_str());
 }
 
+bool trait_allowed(const Persona &p, const string &trait) {
+  string who = p.name + ". " + p.desc + ". " + p.look;
+  if (!describes_minor(who)) return true;
+  string t = lower(trait);
+  for (const char *w : {"flirt", "romantic", "seduc"})
+    if (t.find(w) != string::npos) return false;
+  return !unsafe_scene(t, who, "");
+}
+
 string persona_prompt(const Persona &p) {
   string who = p.name.empty() ? "this character" : p.name;
   string s = p.name.empty() ? "You are playing a character in this conversation." : "You are " + p.name + ".";
   if (!p.desc.empty()) s += " " + p.desc;
   bool child = describes_minor(p.name + ". " + p.desc + ". " + p.look);
-  string t = p.traits;
-  if (child) {
-    size_t i = ("," + t + ",").find(",flirty,");
-    if (i != string::npos) t.erase(i ? i - 1 : 0, t.size() == 6 ? 6 : 7);
-  }
-  if (!t.empty()) {
-    for (size_t i = 0; (i = t.find(',', i)) != string::npos; i += 2) t.replace(i, 1, ", ");
-    s += "\nYour personality traits: " + t + ".";
-  }
+  string t;
+  std::istringstream in(p.traits);
+  for (string x; std::getline(in, x, ',');)
+    if (!x.empty() && trait_allowed(p, x)) t += (t.empty() ? "" : ", ") + x;
+  if (!t.empty()) s += "\nYour personality traits: " + t + ".";
   if (!p.look.empty()) s += "\nYour appearance: " + p.look;
   s += "\nStay in character as " + who + " and speak in the first person.";
   if (!p.name.empty())
