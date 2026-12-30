@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <regex>
 #include <sstream>
 
 using std::string;
@@ -111,9 +112,21 @@ string persona_identity(const Persona &p) {
   return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.");
 }
 
+// Whether the character is a child. For one with an adult age, "mother to two little girls" is about someone else.
+static bool describes_child(const Persona &p) {
+  string who = persona_identity(p);
+  if (!describes_minor(who)) return false;
+  if (p.age.empty() || std::atoi(p.age.c_str()) < 18) return true;
+  static const std::regex parent(
+      "\\b(mother|mom|mum|father|dad|parent)\\s+(of|to)\\s+((a|an|her|his|one|two|three|four|five|\\d)\\s+)?"
+      "((young|little|small|teenage)\\s+)?(girls?|boys?|daughters?|sons?|kids?|children|child|teenagers?|toddlers?)\\b",
+      std::regex::icase);
+  return describes_minor(std::regex_replace(who, parent, "parent"));
+}
+
 bool trait_allowed(const Persona &p, const string &trait) {
   string who = persona_identity(p);
-  if (!describes_minor(who)) return true;
+  if (!describes_child(p)) return true;
   string t = lower(trait);
   for (const char *w : {"flirt", "romantic", "seduc"})
     if (t.find(w) != string::npos) return false;
@@ -126,7 +139,7 @@ string persona_prompt(const Persona &p) {
   if (!p.desc.empty()) s += " " + p.desc;
   if (!p.gender.empty()) s += "\nYour gender: " + p.gender + ".";
   if (!p.age.empty()) s += "\nYour age: " + p.age + ".";
-  bool child = describes_minor(persona_identity(p));
+  bool child = describes_child(p);
   string t;
   std::istringstream in(p.traits);
   for (string x; std::getline(in, x, ',');)
@@ -144,7 +157,7 @@ string persona_prompt(const Persona &p) {
 
 string persona_portrait(const Persona &p) {
   // Gender and adulthood are said first, as small image models otherwise pick for themselves.
-  bool child = describes_minor(persona_identity(p));
+  bool child = describes_child(p);
   string s = string("Anime illustration of ") + (child ? "a " : "an adult ") + (p.gender.empty() ? "" : p.gender + " ") + "character";
   if (!p.name.empty()) s += " named " + p.name;
   if (!p.age.empty()) s += ", " + p.age + " years old";

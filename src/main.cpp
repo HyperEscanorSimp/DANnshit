@@ -1546,7 +1546,8 @@ struct App {
     note_prompt(history, src);
     eye.drop_ahead();
     llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
-                  (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools);
+                  (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools,
+                  plain && has_persona());
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
     dirty = true;
@@ -4009,6 +4010,9 @@ struct App {
   }
 
   void replace_image_model(const std::string &arg, const std::vector<std::string> &list) {
+    // Forget a swap whose new model never arrived while another model is in use: no drawing could complete it.
+    if (!image_old().empty() && !dl.active() && !image_model().empty() && !file_exists(store.cfg.get("image_replace_new")))
+      end_image_replace();
     if (!image_old().empty()) return notice("A replacement is waiting for the new model to draw. Use /draw revert to go back to " + base_name(image_old()) + ".");
     if (arg.empty()) return notice("Usage: /draw replace <number from /draw or https link to a .gguf>");
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
@@ -4266,10 +4270,24 @@ struct App {
              (v.empty() ? "" : ", " + human_size((double)media_bytes(v)));
       }
       return notice(o + "\nTotal: " + human_size((double)total) +
+                    "\n/media open <images|videos|sounds> [file] shows or plays one, or the newest." +
                     "\n/media delete <images|videos|sounds|all> removes them. /media delete <kind> <file> removes one.\n" +
                     "Pictures in chats stay in the chat history.");
     }
-    if (verb != "delete" && verb != "remove" && verb != "clear") return notice("Usage: /media, /media delete <images|videos|sounds|all> [file]");
+    if (verb == "open" || verb == "play" || verb == "show") {
+      for (auto &k : kMediaKinds) {
+        if (kind != k.id) continue;
+        for (auto &f : scan_media(k.id)) {
+          if (!rest.empty() && f.name != rest) continue;
+          if (kind == "images") return show_image(f.path);
+          return kind == "sounds" ? play_media(f.path) : open_media(f.path);
+        }
+        return notice(rest.empty() ? "There are no " + kind + " yet." : "No file named " + rest + " in " + kind + ".");
+      }
+      return notice("Say what to open: images, videos or sounds.");
+    }
+    if (verb != "delete" && verb != "remove" && verb != "clear")
+      return notice("Usage: /media, /media open <images|videos|sounds> [file], /media delete <images|videos|sounds|all> [file]");
     std::vector<std::string> kinds;
     if (kind == "all") {
       for (auto &k : kMediaKinds) kinds.push_back(k.id);
@@ -8750,10 +8768,14 @@ struct App {
           std::string id = kMediaKinds[k].id;
           if (more(std::string(kMediaKinds[k].label) + " (" + std::to_string(m.size()) + ", " + human_size((double)media_bytes(m)) + ")", id)) {
             sure("Delete all " + std::string(kMediaKinds[k].label), "/media delete " + id);
-            for (size_t i = 0; i < m.size() && i < 40; i++) sure("Delete " + m[i].name + " (" + human_size((double)m[i].size) + ")", "/media delete " + id + " " + m[i].name);
+            for (size_t i = 0; i < m.size() && i < 40; i++) {
+              run((id == "images" ? "Show " : "Play ") + m[i].name, "/media open " + id + " " + m[i].name);
+              sure("Delete " + m[i].name + " (" + human_size((double)m[i].size) + ")", "/media delete " + id + " " + m[i].name);
+            }
             if (m.size() > 40) head("and " + std::to_string(m.size() - 40) + " older ones");
           }
         }
+        if (player.playing()) run("Stop playing", "/sound stop");
         if (files > 0) sure("Delete everything", "/media delete all");
         break;
       }
@@ -10316,7 +10338,7 @@ struct App {
           "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
           "/sound <text>      make a sound effect (/sound download adds it)\n"
           "/music <text>      make music (/music download adds it)\n"
-          "/media             list generated images, videos and sounds (/media delete <kind> removes them)\n"
+          "/media             list generated images, videos and sounds (/media open <kind> plays, delete removes)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
@@ -10771,7 +10793,7 @@ struct App {
         {"/optimize", {"speed"}},
         {"/sound", {"download", "open", "play", "stop"}},
         {"/music", {"download", "play"}},
-        {"/media", {"delete", "list"}},
+        {"/media", {"delete", "list", "open"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
         {"/custom", {"clear", "data", "delete", "info", "list", "new", "train", "use"}},
         {"/video", {"download", "length", "open", "size"}},

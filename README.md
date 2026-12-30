@@ -304,7 +304,7 @@ Audio generation is an optional add-on. `/sound download` adds a sound effect mo
 
 ## Generated files
 
-The Media tab finds every image, video and sound DAN has made, with counts and sizes. Open a section to delete one file, or choose Delete all for that type or Delete everything; each delete asks you to click twice. From the input box, `/media` lists totals and `/media delete <images|videos|sounds|all> [file]` removes them. Pictures shown in a chat stay in that chat's history, and models are never touched.
+The Media tab finds every image, video and sound DAN has made, with counts and sizes. Open a section to show a picture, play a sound or video, or delete one file (`/media open <images|videos|sounds> [file]` does the same, newest first). You can also choose Delete all for that type or Delete everything; each delete asks you to click twice. From the input box, `/media` lists totals and `/media delete <images|videos|sounds|all> [file]` removes them. Pictures shown in a chat stay in that chat's history, and models are never touched.
 
 ## Custom AIs
 

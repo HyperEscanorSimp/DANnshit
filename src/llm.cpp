@@ -97,6 +97,26 @@ void Llm::warm(const std::string &system, bool tools, const std::vector<Message>
   cv_.notify_one();
 }
 
+void Llm::make_sampler() {
+  const llama_vocab *vocab = llama_model_get_vocab(model_);
+  if (smpl_) llama_sampler_free(smpl_);
+  smpl_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
+  llama_sampler_chain_add(smpl_, llama_sampler_init_top_k(50));
+  llama_sampler_chain_add(smpl_, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.1f, 0.0f, 0.0f));
+  if (unloop_) {
+    // DRY penalizes continuing any run of tokens that has appeared before.
+    const char *breakers[] = {"\n", ":", "\"", "*"};
+    llama_sampler_chain_add(smpl_, llama_sampler_init_dry(vocab, 0.8f, 1.75f, 3, 1024, breakers, 4));
+  }
+  llama_sampler_chain_add(smpl_, llama_sampler_init_top_p(0.95f, 1));
+  if (cfg_.temperature <= 0) {
+    llama_sampler_chain_add(smpl_, llama_sampler_init_greedy());
+  } else {
+    llama_sampler_chain_add(smpl_, llama_sampler_init_temp(cfg_.temperature));
+    llama_sampler_chain_add(smpl_, llama_sampler_init_dist((uint32_t)std::time(nullptr)));
+  }
+}
+
 void Llm::stop_warm() {
   std::lock_guard<std::mutex> l(mu_);
   has_warm_ = false;
@@ -104,8 +124,9 @@ void Llm::stop_warm() {
 }
 
 void Llm::generate(const std::string &system, const std::vector<Message> &history, bool tools, int budget,
-                   int chat_tools) {
+                   int chat_tools, bool unloop) {
   std::lock_guard<std::mutex> l(mu_);
+  pending_unloop_ = unloop;
   pending_system_ = system;
   pending_history_ = history;
   pending_tools_ = tools;
@@ -183,6 +204,7 @@ void Llm::run() {
       bool tools = pending_tools_;
       int budget = pending_budget_;
       int chat_tools = pending_chat_tools_;
+      unloop_ = pending_unloop_;
       has_gen_ = false;
       l.unlock();
       fresh_ = false;
@@ -477,16 +499,6 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   if (!ctx_) return fail("Could not create a context for: " + path);
 
   const llama_vocab *vocab = llama_model_get_vocab(model_);
-  smpl_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
-  llama_sampler_chain_add(smpl_, llama_sampler_init_top_k(50));
-  llama_sampler_chain_add(smpl_, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.1f, 0.0f, 0.0f));
-  llama_sampler_chain_add(smpl_, llama_sampler_init_top_p(0.95f, 1));
-  if (cfg_.temperature <= 0) {
-    llama_sampler_chain_add(smpl_, llama_sampler_init_greedy());
-  } else {
-    llama_sampler_chain_add(smpl_, llama_sampler_init_temp(cfg_.temperature));
-    llama_sampler_chain_add(smpl_, llama_sampler_init_dist((uint32_t)std::time(nullptr)));
-  }
   batch_ = llama_batch_ext_init(ctx_);
   hybrid_ = llama_model_is_hybrid(model_) || llama_model_is_recurrent(model_);
   guess_max_ = mp.n_gpu_layers > 0 ? 0 : hybrid_ ? std::min(kGuess, (int)llama_n_rs_seq(ctx_)) : kGuess;
@@ -1033,7 +1045,10 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   }
   cached_.resize(common);
   if (!hybrid_) snap_ = Snap();
-  llama_sampler_reset(smpl_);
+  make_sampler();
+  // Lets the anti-loop penalties see recent replies, so they are not copied.
+  if (unloop_ && !warming_)
+    for (size_t i = prompt.size() > 512 ? prompt.size() - 512 : 0; i < prompt.size(); i++) llama_sampler_accept(smpl_, prompt[i]);
 
   auto fail = [&] {
     if (cancel_) {

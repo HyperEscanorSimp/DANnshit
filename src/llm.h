@@ -38,9 +38,9 @@ class Llm {
   ~Llm();
   void load(const std::string &path, const std::string &format = "auto");
   void unload_model();
-  // `budget` overrides the reply length in tokens when nonzero.
+  // `budget` overrides the reply length in tokens when nonzero. `unloop` pushes harder against repeated lines.
   void generate(const std::string &system, const std::vector<Message> &history, bool tools = false, int budget = 0,
-                int chat_tools = 0);
+                int chat_tools = 0, bool unloop = false);
   // Prefills the system prompt and any earlier turns in the background so the next reply starts sooner.
   void warm(const std::string &system, bool tools, const std::vector<Message> &history = {});
   // Stops a background warmup so other work gets the CPU.
@@ -97,6 +97,8 @@ class Llm {
   std::string gpu_note_, loaded_path_;
   int pending_budget_ = 0;
   int pending_chat_tools_ = 0;
+  bool pending_unloop_ = false, unloop_ = false;
+  void make_sampler();
   double prompt_rate_ = 0, gen_rate_ = 0;  // tokens per second
   double typical_ = 0;                     // usual reply length in tokens
   int prompt_left_ = 0;

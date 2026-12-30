@@ -947,6 +947,13 @@ static void test_persona() {
   CHECK(persona_prompt(kid).find("is a child") != std::string::npos);
   kid.desc = "A thirty year old baker.";
   CHECK(persona_prompt(kid).find("shy, flirty") != std::string::npos);
+  Persona mum;
+  mum.desc = "She is the mother to two little girls.", mum.age = "45";
+  CHECK(persona_prompt(mum).find("is a child") == std::string::npos);
+  mum.desc = "A little girl who plays mother to two dolls.";
+  CHECK(persona_prompt(mum).find("is a child") != std::string::npos);
+  mum.desc = "She is the mother to two little girls.", mum.age = "";
+  CHECK(persona_prompt(mum).find("is a child") != std::string::npos);
   drop_persona(dir, 2);
   CHECK(load_persona(dir, 2).empty() && !std::filesystem::exists(persona_picture(dir, 2)));
   std::filesystem::remove_all(dir);
