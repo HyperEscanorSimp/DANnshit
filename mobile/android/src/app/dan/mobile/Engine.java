@@ -21,8 +21,6 @@ final class Engine {
 
   static native String setPersona(byte[] name, byte[] desc, byte[] look);
 
-  static native boolean minorLike(byte[] text);
-
   static native void unload();
 
   static native void stop();

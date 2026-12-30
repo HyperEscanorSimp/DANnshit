@@ -50,26 +50,20 @@ public class MainActivity extends Activity {
     return Build.VERSION.SDK_INT >= 28 && ImageEngine.supported();
   }
 
-  private boolean adult() {
-    return prefs.getBoolean("adult", false);
-  }
-
   private File file(Images.Model m) {
     return new File(getNoBackupFilesDir(), m.file);
   }
 
-  private File picture(boolean adult) {
-    return new File(getNoBackupFilesDir(), adult ? "last-adult.jpg" : "last.jpg");
+  private File picture() {
+    return new File(getNoBackupFilesDir(), "last.jpg");
   }
 
   private JSONObject imageState() throws Exception {
-    boolean a = adult();
-    Images.Model m = Images.pick(a);
-    JSONObject o = new JSONObject().put("adult", a).put("name", m.name).put("bytes", m.bytes)
-        .put("ready", file(m).isFile()).put("supported", imageSupported())
-        .put("stored", file(Images.STANDARD).isFile() || file(Images.ADULT).isFile());
-    if (a) o.put("words", Images.allowedWords());
-    File pic = picture(a);
+    Images.Model m = Images.STANDARD;
+    boolean have = file(m).isFile();
+    JSONObject o = new JSONObject().put("name", m.name).put("bytes", m.bytes)
+        .put("ready", have).put("supported", imageSupported()).put("stored", have);
+    File pic = picture();
     if (pic.isFile()) o.put("image", dataUrl(java.nio.file.Files.readAllBytes(pic.toPath())));
     return o;
   }
@@ -266,8 +260,7 @@ public class MainActivity extends Activity {
 
   private JSONObject personaState() throws Exception {
     JSONObject o = new JSONObject().put("name", persona("name")).put("desc", persona("desc")).put("look", persona("look"));
-    boolean shown = avatar().isFile() && (!prefs.getBoolean("rp.adultPic", false) || adult());
-    if (shown) o.put("image", dataUrl(java.nio.file.Files.readAllBytes(avatar().toPath())));
+    if (avatar().isFile()) o.put("image", dataUrl(java.nio.file.Files.readAllBytes(avatar().toPath())));
     return o;
   }
 
@@ -314,7 +307,6 @@ public class MainActivity extends Activity {
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(avatar())) {
           sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out);
         }
-        prefs.edit().putBoolean("rp.adultPic", false).apply();
         return personaState();
       } catch (Exception e) {
         throw new Exception("Could not open that picture.");
@@ -338,7 +330,7 @@ public class MainActivity extends Activity {
   }
 
   private long stored() {
-    long n = file(Images.STANDARD).length() + file(Images.ADULT).length();
+    long n = file(Images.STANDARD).length();
     for (File f : models()) n += f.length();
     return n;
   }
@@ -421,7 +413,10 @@ public class MainActivity extends Activity {
       java.util.List<File> all = models();
       model = all.isEmpty() ? legacy() : all.get(0);
     }
-    for (File f : new File[] {legacy(), file(Images.STANDARD), file(Images.ADULT)})
+    Images.dropLeftovers(getNoBackupFilesDir(), prefs.getBoolean("rp.adultPic", false));
+    if (prefs.contains("adult") || prefs.contains("rp.adultPic"))
+      prefs.edit().remove("adult").remove("rp.adultPic").apply();
+    for (File f : new File[] {legacy(), file(Images.STANDARD)})
       new File(f.getPath() + ".part").delete();
     File[] parts = modelDir().listFiles((d, n) -> n.endsWith(".part"));
     if (parts != null) for (File f : parts) f.delete();
@@ -769,13 +764,8 @@ public class MainActivity extends Activity {
               return modelState();
             });
             break;
-          case "imageAdult":
-            if (drawing) throw new Exception("Stop the image first.");
-            prefs.edit().putBoolean("adult", m.getBoolean("on")).apply();
-            reply(id, imageState(), null);
-            break;
           case "imageDownload": {
-            Images.Model im = Images.pick(adult());
+            Images.Model im = Images.STANDARD;
             imageNet.beginDownload();
             keepAwake(true);
             run(imageDownloads, id, () -> {
@@ -798,8 +788,7 @@ public class MainActivity extends Activity {
             reply(id, null, null);
             break;
           case "draw": {
-            boolean a = adult();
-            Images.Model im = Images.pick(a);
+            Images.Model im = Images.STANDARD;
             String prompt = m.getString("prompt");
             boolean ch = m.optBoolean("character"), face = ch && m.optBoolean("avatar");
             if (ch) {
@@ -807,17 +796,10 @@ public class MainActivity extends Activity {
                 reply(id, null, "Describe the character's appearance first with /persona look.");
                 break;
               }
-              prompt = Images.character(persona("look"), prompt, a);
-              if (a) {
-                Engine.init();
-                if (Engine.minorLike(utf8(persona("name") + " . " + persona("desc") + " . " + prompt))) {
-                  reply(id, null, "Adult mode is only for fictional adults. That character is not allowed.");
-                  break;
-                }
-              }
+              prompt = Images.character(persona("look"), prompt);
             }
             final String text = prompt;
-            String why = Images.refuse(text, a);
+            String why = Images.refuse(text);
             if (!why.isEmpty()) {
               reply(id, null, why);
               break;
@@ -840,7 +822,7 @@ public class MainActivity extends Activity {
                   seed = prefs.getLong("rp.seed", seed);
                   prefs.edit().putLong("rp.seed", seed).apply();
                 }
-                check(ImageEngine.draw(utf8(file(im).getPath()), utf8(Images.prepare(text, a)), utf8(im.negative),
+                check(ImageEngine.draw(utf8(file(im).getPath()), utf8(Images.prepare(text)), utf8(im.negative),
                     Images.SIZE, im.steps, im.cfg, utf8(im.sampler), seed, px, new ImageEngine.Sink() {
                       @Override
                       public void progress(String stage, int done, int total) {
@@ -855,11 +837,8 @@ public class MainActivity extends Activity {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out);
                 b.recycle();
-                java.nio.file.Files.write(picture(a).toPath(), out.toByteArray());
-                if (face) {
-                  java.nio.file.Files.write(avatar().toPath(), out.toByteArray());
-                  prefs.edit().putBoolean("rp.adultPic", a).apply();
-                }
+                java.nio.file.Files.write(picture().toPath(), out.toByteArray());
+                if (face) java.nio.file.Files.write(avatar().toPath(), out.toByteArray());
                 return new JSONObject().put("image", dataUrl(out.toByteArray()));
               } finally {
                 drawing = false;
@@ -873,7 +852,7 @@ public class MainActivity extends Activity {
             reply(id, null, null);
             break;
           case "imageSave": {
-            File pic = picture(adult());
+            File pic = picture();
             run(io, id, () -> {
               saveToGallery(pic);
               return null;
@@ -882,10 +861,8 @@ public class MainActivity extends Activity {
           }
           case "imageRemove":
             run(engine, id, () -> {
-              for (Images.Model im : new Images.Model[] {Images.STANDARD, Images.ADULT}) file(im).delete();
-              picture(false).delete();
-              picture(true).delete();
-              prefs.edit().putBoolean("adult", false).apply();
+              file(Images.STANDARD).delete();
+              picture().delete();
               return imageState();
             });
             break;

@@ -50,7 +50,6 @@ JNIEXPORT void JNICALL FN(setFormat)(JNIEnv *env, jclass, jbyteArray f) { dan_se
 JNIEXPORT jstring JNICALL FN(setPersona)(JNIEnv *env, jclass, jbyteArray n, jbyteArray d, jbyteArray l) {
   return env->NewStringUTF(dan_set_persona(bytes(env, n).c_str(), bytes(env, d).c_str(), bytes(env, l).c_str()));
 }
-JNIEXPORT jboolean JNICALL FN(minorLike)(JNIEnv *env, jclass, jbyteArray t) { return dan_minor_like(bytes(env, t).c_str()) != 0; }
 JNIEXPORT void JNICALL FN(unload)(JNIEnv *, jclass) { dan_unload(); }
 JNIEXPORT void JNICALL FN(stop)(JNIEnv *, jclass) { dan_stop(); }
 JNIEXPORT void JNICALL FN(resetStop)(JNIEnv *, jclass) { dan_reset_stop(); }

@@ -34,8 +34,8 @@ public class HubTest {
     check(Hub.best(f, 12 * gb, 2 * gb) == 0, "respects free storage");
     check(Hub.best(f, 4 * gb, 50 * gb) == 0, "respects memory");
     check(Hub.best(f, gb, 50 * gb) == -1, "nothing fits");
-    check(Images.character("woman with red hair", "on the beach", true).equals("woman with red hair, on the beach"), "appearance reused");
-    check(!Images.refuse(Images.character("Jane Example", "", true), true).isEmpty(), "adult allowlist applies to characters");
+    check(Images.character("woman with red hair", "on the beach").equals("woman with red hair, on the beach"), "appearance reused");
+    check(!Images.refuse(Images.character("a nude person", "")).isEmpty(), "image filter applies to characters");
     if (a.length > 0) check(Hub.fetch("unsloth/Qwen3-0.6B-GGUF").contains("\"siblings\""), "live lookup");
     System.exit(bad == 0 ? 0 : 1);
   }

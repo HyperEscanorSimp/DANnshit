@@ -26,7 +26,7 @@ Open the pause menu and tap **Start roleplay**, or type `/rp` or `/chat only new
 
 Open **Images**, tap **Download image model**, type a description and tap **Draw**. **Stop** cancels, and **Save to gallery** keeps a copy in `Pictures/DAN`. The default model is SDXS 512 (about 680 MB), the same one-step model the desktop app offers, run by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). Image generation needs Android 9 or newer and a phone processor from about 2018 or later.
 
-Adult mode is off by default. To turn it on, open the pause menu, choose **Adult mode...**, confirm that you are 21 or older and tap **Turn on adult mode**. DAN then downloads DreamShaper 8 LCM (about 1.6 GB). **Turn off adult mode** in the same menu returns to SDXS. Both models are text-to-image only. In adult mode DAN accepts only a fixed list of words, shown under **Allowed words**, so prompts cannot name real people or describe minors. **Remove image models** deletes the downloads and turns adult mode off.
+Image generation is text-to-image only and refuses explicit prompts. **Remove image models** in the pause menu deletes the download.
 
 ## Connecting to your desktop
 
@@ -100,7 +100,7 @@ mobile/build/host/dan_engine_test path/to/model.gguf
 javac -d mobile/build/nettest mobile/android/src/app/dan/mobile/Net.java mobile/tests/NetTest.java
 java -cp mobile/build/nettest app.dan.mobile.NetTest http://127.0.0.1:8765 YOUR_KEY
 
-# Image prompt checks. Add two model paths and an output folder to draw test images.
+# Image prompt checks. Add the model path and an output folder to draw a test image.
 A=mobile/android/src/app/dan/mobile
 javac -d mobile/build/nettest $A/Net.java $A/Images.java $A/ImageEngine.java mobile/tests/ImageTest.java
 java -cp mobile/build/nettest app.dan.mobile.ImageTest

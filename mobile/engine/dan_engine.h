@@ -17,8 +17,6 @@ void dan_stop(void);
 void dan_reset_stop(void);
 // Chooses the prompt format for the next dan_load. "" or "auto" uses the model's own.
 void dan_set_format(const char *format);
-// Whether a character reads as a minor, so adult pictures of them are refused.
-int dan_minor_like(const char *text);
 // Sets the roleplay character for later chats. Empty strings return to DAN.
 // Returns an error, and keeps the old character, if the character is not allowed.
 const char *dan_set_persona(const char *name, const char *desc, const char *look);

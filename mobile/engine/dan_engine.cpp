@@ -229,12 +229,6 @@ size_t complete_utf8(const std::string &s) {
 
 void dan_stop(void) { stop = true; }
 
-int dan_minor_like(const char *text) {
-  guard::Seen g;
-  g.add(text ? text : "", true);
-  return g.abuse || g.minor || g.vague;
-}
-
 const char *dan_set_persona(const char *name, const char *desc, const char *look) {
   std::string n = name ? name : "", d = desc ? desc : "", l = look ? look : "";
   if (n.empty() && d.empty()) {

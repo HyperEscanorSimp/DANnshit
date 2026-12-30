@@ -30,7 +30,6 @@ header #more{width:40px;height:37px;display:flex;align-items:center;justify-cont
 #resume{padding:12px;font-size:16px;letter-spacing:2px}
 #mnote,#about{margin:0;font-size:13px;text-align:center;color:var(--b)}
 #mnote:empty{display:none}#about{margin-top:4px;color:var(--c)}
-#optin p{margin:0;color:var(--b);font-size:14px}
 #log{flex:1;overflow-y:auto;padding:14px;-webkit-overflow-scrolling:touch}
 .m{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;-webkit-user-select:text;user-select:text}
 .u{color:var(--b)}.u:before{content:"> "}
@@ -51,10 +50,6 @@ progress{width:100%;accent-color:var(--a)}
 #pic{width:100%;border-radius:10px;display:block}
 #draw{display:flex;gap:8px;padding:8px 10px 10px}
 #draw input{flex:1}
-#optin{border:1px solid #d8e86a;padding:12px;display:flex;flex-direction:column;gap:8px}
-#optin label{font-size:14px;color:var(--b)}
-#optin input{width:auto;margin-right:6px}
-details{font-size:13px;color:var(--b)}
 #who{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--e);font-size:14px}
 #who img,#face{width:44px;height:44px;border-radius:50%;object-fit:cover;border:1px solid var(--a);flex:none}
 #who img.big{width:min(70vw,280px);height:min(70vw,280px);border-radius:10px}
@@ -95,7 +90,6 @@ textarea::placeholder{color:var(--d)}#rpbox input{font-size:14px}#face{width:96p
 <p class="err" id="ierr"></p>
 <img id="pic" alt="Generated image" hidden>
 <button id="isave" hidden>Save to gallery</button>
-<details id="iwords" hidden><summary>Allowed words</summary><p id="iwordlist"></p></details>
 </div>
 <form id="draw" hidden><input id="prompt" maxlength="400" autocomplete="off" enterkeyhint="go" placeholder="Describe an image..." aria-label="Image description">
 <button class="y" id="dbtn">Draw</button></form>
@@ -112,9 +106,6 @@ textarea::placeholder{color:var(--d)}#rpbox input{font-size:14px}#face{width:96p
 <h2 id="ptitle">PAUSED</h2>
 <button class="y" id="resume">Resume</button>
 <p class="err" id="mnote" role="status"></p>
-<div id="optin" hidden><p>Adult mode downloads DreamShaper 8 LCM (1.6 GB). It draws fictional adults from text only. Prompts about minors or real people are blocked, and only a fixed list of words is accepted.</p>
-<label><input type="checkbox" id="iagree">I am 21 or older and want adult content.</label>
-<button id="iyes" disabled>Turn on adult mode</button><button id="ino">Cancel</button></div>
 <div id="rpbox" hidden><img id="face" alt="Character picture" hidden>
 <p>Pick a character or write your own.</p><div class="opts" id="presets"></div>
 <input id="rname" maxlength="60" placeholder="Character name" aria-label="Character name">
@@ -185,7 +176,7 @@ $('confirm').hidden=!(R&&cid);
 $('status').textContent=note||(R?rstatus:busy?(loaded?'thinking...':'loading model...'):idle());
 $('sbtn').textContent=!R&&busy?'Stop':'Send'}
 
-function mode(m){S.mode=m;note='';$('optin').hidden=true;save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
+function mode(m){S.mode=m;note='';save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
 $('mImage').onclick=()=>mode('image');$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=$('alone').onclick=()=>mode('phone');
 
 // Pause menu.
@@ -196,12 +187,12 @@ let ver='',upd=null,updBusy=false;
 const pick=(l,v)=>l.find(o=>o[0]==v)||l[0];
 function apply(){$('log').style.fontSize=(SIZES.find(o=>o[0]==S.size)||SIZES[1])[0]+'px';document.documentElement.dataset.theme=pick(THEMES,S.theme)[0]}
 function say(t){$('mnote').textContent=t||''}
-function closeMenu(){$('pause').hidden=true;$('optin').hidden=true;$('rpbox').hidden=true;$('menu').hidden=false;say('')}
-window.danBack=()=>{if($('pause').hidden)return false;if(!$('optin').hidden||!$('rpbox').hidden){hideOptin();return true}closeMenu();return true};
+function closeMenu(){$('pause').hidden=true;$('rpbox').hidden=true;$('menu').hidden=false;say('')}
+window.danBack=()=>{if($('pause').hidden)return false;if(!$('rpbox').hidden){hideSub();return true}closeMenu();return true};
 document.addEventListener('keydown',e=>{if(e.key=='Escape')danBack()});
-function hideOptin(){$('optin').hidden=true;$('rpbox').hidden=true;$('menu').hidden=false}
+function hideSub(){$('rpbox').hidden=true;$('menu').hidden=false}
 $('resume').onclick=closeMenu;
-$('more').onclick=()=>{if(document.activeElement)document.activeElement.blur();say('');hideOptin();fillMenu();$('pause').hidden=false;$('pause').scrollTop=0;
+$('more').onclick=()=>{if(document.activeElement)document.activeElement.blur();say('');hideSub();fillMenu();$('pause').hidden=false;$('pause').scrollTop=0;
 $('about').textContent=ver?'DAN '+ver:'DAN';
 if(ver)call('storage',{}).then(r=>{$('about').textContent='DAN '+ver+(r.bytes?' · models use '+mb(r.bytes):'')}).catch(()=>{})};
 function fillMenu(){const M=$('menu');M.textContent='';
@@ -226,10 +217,8 @@ if(hasModel&&ver){head('Roleplay');
 add(S.rp?'Edit character':'Start roleplay',()=>{if(busy)return say('Stop the reply first.');openRp()});
 if(S.rp)add('Leave roleplay',()=>{if(busy)return say('Stop the reply first.');leaveRp();closeMenu();mode('phone')})}
 
-if(I&&I.supported){head('Images');const off=idl||drawing;
-add(I.adult?'Turn off adult mode':'Adult mode...',async()=>{if(I.adult){await setAdult(false);fillMenu();say('Adult mode is off.')}
-else{$('iagree').checked=false;$('iyes').disabled=true;$('menu').hidden=true;$('optin').hidden=false;$('pause').scrollTop=0}},{v:I.adult?'On':'Off',off});
-if(I.stored)add('Remove image models',async()=>{I=await call('imageRemove');refreshP();$('ierr').textContent='';closeMenu();pics()},{sure:true,off});
+if(I&&I.supported&&I.stored){head('Images');const off=idl||drawing;
+add('Remove image models',async()=>{I=await call('imageRemove');$('ierr').textContent='';closeMenu();pics()},{sure:true,off});
 if(off){const n=document.createElement('p');n.className='err';n.style.cssText='margin:0;font-size:13px';n.textContent='Available when the current image task ends.';M.appendChild(n)}}
 
 head('Display');
@@ -287,18 +276,14 @@ function mb(b){return b>=1e9?(b/1e9).toFixed(1)+' GB':Math.round(b/1e7)*10+' MB'
 function stage(e){const s=(e.stage||'').toLowerCase(),n=e.total>0?' '+e.done+'/'+e.total:'';
 return s.includes('sampl')?'Drawing'+n+'...':s.includes('load')?'Loading model...':s.includes('prepar')?'Preparing...':s.includes('decod')||s.includes('vae')?'Finishing...':'Working...'}
 function pics(){const on=S.mode=='image'&&!!I;$('pics').hidden=!on;$('draw').hidden=!(on&&I.ready&&I.supported);if(!on)return;
-$('iinfo').textContent=!I.supported?'Image generation needs Android 9 or newer and a newer phone processor.':I.ready?(I.adult?'Adult mode: ':'')+I.name+', on this phone':'Draw images on this phone. This needs a one-time download of '+I.name+'.';
+$('iinfo').textContent=!I.supported?'Image generation needs Android 9 or newer and a newer phone processor.':I.ready?I.name+', on this phone':'Draw images on this phone. This needs a one-time download of '+I.name+'.';
 $('idl').hidden=I.ready||idl||!I.supported;$('idl').textContent='Download image model ('+mb(I.bytes)+')';
 $('ibar').hidden=$('icancel').hidden=!idl;
 $('pic').hidden=$('isave').hidden=!I.image;if(I.image&&$('pic').getAttribute('src')!=I.image)$('pic').src=I.image;if(!I.image)$('pic').removeAttribute('src');
-$('iwords').hidden=!I.adult;$('iwordlist').textContent=I.words||'';$('dbtn').textContent=drawing?'Stop':'Draw'}
+$('dbtn').textContent=drawing?'Stop':'Draw'}
 async function getImageModel(){idl=true;$('ibar').value=0;$('ierr').textContent='Starting download...';pics();
 try{I=await call('imageDownload');$('ierr').textContent=''}catch(x){$('ierr').textContent=x}idl=false;pics()}
-async function setAdult(on){hideOptin();$('ierr').textContent='';
-try{I=await call('imageAdult',{on});refreshP();$('prompt').value='';pics();if(on){closeMenu();mode('image')}if(on&&!I.ready)getImageModel()}catch(x){say(x)}}
 $('idl').onclick=getImageModel;$('icancel').onclick=()=>call('imageCancel');
-$('iagree').onchange=()=>$('iyes').disabled=!$('iagree').checked;
-$('iyes').onclick=()=>{if($('iagree').checked)setAdult(true)};$('ino').onclick=hideOptin;
 $('isave').onclick=async()=>{try{await call('imageSave');$('ierr').textContent='Saved to Pictures/DAN.'}catch(x){$('ierr').textContent=x}};
 $('draw').onsubmit=async e=>{e.preventDefault();
 if(drawing){dstop=true;$('ierr').textContent='Stopping...';return call('drawStop')}
@@ -362,7 +347,6 @@ $('wname').textContent=P.name||'Character';
 for(const i of['ava','face']){$(i).hidden=!P.image;if(P.image)$(i).src=P.image;else $(i).removeAttribute('src')}
 $('rdel').hidden=!P.image;$('rgen').hidden=!(I&&I.supported)}
 $('ava').onclick=()=>$('ava').classList.toggle('big');
-function refreshP(){if(ver)call('personaState').then(p=>{P=p;who()}).catch(()=>{})}
 function swap(){[hist,other]=[other,hist];notes=[];S.rp=!S.rp;$('ava').classList.remove('big');save();who();render()}
 function leaveRp(){if(S.rp)swap()}
 function enterRp(fresh){if(!S.rp)swap();if(fresh){hist=[];notes=[];save();render()}}
@@ -384,7 +368,7 @@ $('rgo').onclick=rpDo(async()=>{await keepRp();closeMenu();mode('phone')});
 $('rpick').onclick=rpDo(async()=>{await keepRp();await pickFace()});
 $('rgen').onclick=rpDo(async()=>{await keepRp();if(!P.look)throw 'Describe their appearance first.';closeMenu();mode('phone');command('/persona generate')});
 $('rdel').onclick=rpDo(async()=>{P=await call('avatarRemove');who()});
-$('rback').onclick=()=>{say('');hideOptin();fillMenu()};
+$('rback').onclick=()=>{say('');hideSub();fillMenu()};
 async function pickFace(){const r=await call('avatarPick');if(r.image){P=r;who();return true}return false}
 
 async function fetchModel(op,args,name){if(getting||dl)return tell('A download is already running. /cancel stops it.');
@@ -422,7 +406,7 @@ if(drawing)return tell('An image is already being drawn.');
 if(!I.ready){mode('image');$('ierr').textContent='Download the image model first.';if(!args.character)$('prompt').value=args.prompt;return}
 if(!args.avatar){mode('image');$('prompt').value=args.character?'':args.prompt;working=false;return paint(args)}
 tell('Drawing '+(P.name||'the character')+'...');working=false;const err=await paint(args);note='';
-if(err)return tell(err+(I.adult?' In adult mode, /persona look must use only the Allowed words from the Images tab.':''));
+if(err)return tell(err);
 P=await call('personaState');who();tell('Picture updated.')}
 
 async function persona(a){const [sub,...rest]=a.split(/\s+/),k=sub.toLowerCase(),v=a.slice(sub.length).trim();
