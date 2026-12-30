@@ -140,7 +140,10 @@ string style_prompt(const Persona &p, const string &user) {
          " are together in the same place, face to face. Each thing the user writes is what they say or do right now. "
          "Answer with what you say and do, putting actions between asterisks, like *I lean on the counter* \"Morning!\" "
          "Notice what is around you, react to what " + user +
-         " does, and move the scene forward with something they can respond to. Never speak or act for " + user +
+         " does, and move the scene forward with something they can respond to. Take the lead: in each reply do one new thing that "
+         "changes the situation, and do it outright, like *I open the door and step outside*, not \"I could\", \"maybe\" or "
+         "\"should I?\". Never ask \"would you like\" or \"are you sure\". When " + user +
+         " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. Never speak or act for " + user +
          ", and never mention messages, texting or typing.";
 }
 
