@@ -136,7 +136,8 @@ bool trait_allowed(const Persona &p, const string &trait) {
 string persona_prompt(const Persona &p) {
   string who = p.name.empty() ? "this character" : p.name;
   string s = p.name.empty() ? "You are playing a character in this conversation." : "You are " + p.name + ".";
-  if (!p.desc.empty()) s += " " + p.desc;
+  // Unlabeled, a description can read as being about the user, above all where the template has no system turn.
+  if (!p.desc.empty()) s += "\nThis describes you, " + who + ", not the user: " + p.desc;
   if (!p.gender.empty()) s += "\nYour gender: " + p.gender + ".";
   if (!p.age.empty()) s += "\nYour age: " + p.age + ".";
   bool child = describes_child(p);
@@ -146,7 +147,13 @@ string persona_prompt(const Persona &p) {
     if (!x.empty() && trait_allowed(p, x)) t += (t.empty() ? "" : ", ") + x;
   if (!t.empty()) s += "\nYour personality traits: " + t + ".";
   if (!p.look.empty()) s += "\nYour appearance: " + p.look;
-  s += "\nStay in character as " + who + " and speak in the first person.";
+  if (!p.desc.empty() || !t.empty() || !p.look.empty())
+    s += "\nAll of these traits belong to you, " + who + ". Never say or assume the user has them.";
+  s += "\nStay in character as " + who + " and always speak in the first person.";
+  // Small models lose track of who is who without an example.
+  s += "\nPoint of view: \"I\", \"me\" and \"my\" in your replies mean you, " + who + ", and \"you\" means the user. Write your own actions as *I smile*, never *" +
+       (p.name.empty() ? "the character" : p.name) + " smiles*.";
+  s += " In the user's messages, \"you\" and \"your\" mean you, " + who + ", while \"I\", \"me\" and \"my\" mean the user. If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*.";
   if (!p.name.empty())
     s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
