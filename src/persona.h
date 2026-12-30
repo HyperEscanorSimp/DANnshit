@@ -9,6 +9,7 @@ struct Persona {
   std::string gender;  // "male", "female" or "" for unset
   std::string age;     // in years, or "" for unset
   std::string look;  // cached description of the picture
+  std::string style;  // "text" for text messages, "" for a live scene
   bool drawn = false;  // the picture was drawn from the description, so it is not described again
   bool empty() const { return name.empty() && desc.empty(); }
 };
@@ -36,6 +37,8 @@ void strip_notes(std::string &text, bool streaming = false);
 std::string scene_notes(const std::vector<std::string> &replies);
 // Puts "[name] " before a user's message, after any earlier-scene notes.
 std::string tag_speaker(const std::string &name, const std::string &text);
+// How the chat is played: a live scene or text messages.
+std::string style_prompt(const Persona &p, const std::string &user);
 // Removes the character's own tag from the start of a reply, and any lines it wrote for the user.
 void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
 // The system prompt text that keeps the AI in character.

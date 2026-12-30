@@ -931,6 +931,12 @@ static void test_persona() {
   CHECK(s.find("You are Ivy.") != std::string::npos && s.find("cheerful baker") != std::string::npos && s.find("white apron") != std::string::npos);
   CHECK(persona_portrait(q).find("an adult character named Ivy. A cheerful baker. Detailed") != std::string::npos);
   CHECK(s.find("is a child") == std::string::npos);
+  CHECK(style_prompt(q, "Nick").find("live scene") != std::string::npos);
+  Persona texting = q;
+  texting.style = "text";
+  save_persona(dir, 4, texting);
+  CHECK(load_persona(dir, 4).style == "text" && style_prompt(texting, "Nick").find("texting") != std::string::npos);
+  CHECK(persona_prompt(texting).find("*I smile*") == std::string::npos);
   q.gender = "male", q.age = "12";
   save_persona(dir, 2, q);
   Persona young = load_persona(dir, 2);

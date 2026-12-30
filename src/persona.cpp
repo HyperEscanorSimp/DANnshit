@@ -53,7 +53,7 @@ Persona load_persona(const string &data_dir, int chat) {
   auto get = [&](const char *k) { return j.contains(k) && j.at(k).is_string() ? j.at(k).get<string>() : string(); };
   p.preset = get("preset"), p.name = get("name"), p.desc = get("desc"), p.look = get("look"), p.traits = get("traits");
   p.drawn = get("drawn") == "yes";
-  p.gender = get("gender"), p.age = get("age");
+  p.gender = get("gender"), p.age = get("age"), p.style = get("style");
   return p;
 }
 
@@ -61,7 +61,7 @@ void save_persona(const string &data_dir, int chat, const Persona &p) {
   std::error_code ec;
   std::filesystem::create_directories(data_dir + "/chats", ec);
   string f = persona_file(data_dir, chat);
-  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}}).dump_safe(1) << "\n";
+  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}, {"style", p.style}}).dump_safe(1) << "\n";
   std::filesystem::rename(f + ".tmp", f, ec);
 }
 
@@ -134,6 +134,16 @@ void strip_speakers(string &reply, const string &character, const string &user, 
   if (theirs != string::npos) reply.resize(theirs);
 }
 
+string style_prompt(const Persona &p, const string &user) {
+  if (p.style == "text") return "\nYou and " + user + " are texting each other. Reply with a short text message, with no actions or narration.";
+  return "\nThis is a live scene, not a text chat: you and " + user +
+         " are together in the same place, face to face. Each thing the user writes is what they say or do right now. "
+         "Answer with what you say and do, putting actions between asterisks, like *I lean on the counter* \"Morning!\" "
+         "Notice what is around you, react to what " + user +
+         " does, and move the scene forward with something they can respond to. Never speak or act for " + user +
+         ", and never mention messages, texting or typing.";
+}
+
 string persona_identity(const Persona &p) {
   return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.");
 }
@@ -177,9 +187,10 @@ string persona_prompt(const Persona &p) {
     s += "\nAll of these traits belong to you, " + who + ". Never say or assume the user has them.";
   s += "\nStay in character as " + who + " and always speak in the first person.";
   // Small models lose track of who is who without an example.
-  s += "\nPoint of view: \"I\", \"me\" and \"my\" in your replies mean you, " + who + ", and \"you\" means the user. Write your own actions as *I smile*, never *" +
-       (p.name.empty() ? "the character" : p.name) + " smiles*.";
-  s += " In the user's messages, \"you\" and \"your\" mean you, " + who + ", while \"I\", \"me\" and \"my\" mean the user. If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*.";
+  s += "\nPoint of view: \"I\", \"me\" and \"my\" in your replies mean you, " + who + ", and \"you\" means the user.";
+  if (p.style != "text") s += " Write your own actions as *I smile*, never *" + (p.name.empty() ? "the character" : p.name) + " smiles*.";
+  s += " In the user's messages, \"you\" and \"your\" mean you, " + who + ", while \"I\", \"me\" and \"my\" mean the user.";
+  if (p.style != "text") s += " If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*.";
   if (!p.name.empty())
     s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";

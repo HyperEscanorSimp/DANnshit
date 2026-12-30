@@ -1570,12 +1570,12 @@ struct App {
   static constexpr const char *kPlainOff = "This is a chat-only conversation. /chat only off turns PC actions and tools back on.";
   bool plain_mode() const { return !job && store.plain_chat(); }
 
-  // In character chats the model is told who said each message.
+  // In a text-style chat the model is told who sent each message. In a live scene, tags read like a chat log.
   void tag_history(std::vector<Message> &history) {
     if (!plain_mode() || !has_persona()) return;
     std::string you = user_name().empty() ? "User" : user_name();
     for (auto &m : history)
-      if (m.role == Role::User) m.text = tag_speaker(you, m.text);
+      if (m.role == Role::User && who().style == "text") m.text = tag_speaker(you, m.text);
       else if (m.role == Role::Assistant) strip_speakers(m.text, character_name(), you);
   }
 
@@ -1585,9 +1585,10 @@ struct App {
                     "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
     if (!legacy_format() && scenes_on() && has_persona() && !installed_for("image").empty()) s += kScenePrompt;
     if (has_persona()) {
-      std::string you = user_name().empty() ? "User" : user_name();
-      s += "\nThe user's messages start with [" + you + "]" + (user_name().empty() ? "" : ", which is their name") +
-           ". Reply only as " + character_name() + ", without a tag, and never write lines for " + you + ".";
+      std::string you = user_name().empty() ? "the user" : user_name();
+      if (!user_name().empty()) s += "\nThe user's name is " + you + ".";
+      s += style_prompt(persona, you);
+      if (persona.style == "text") s += " Their messages start with their name in brackets; yours need no tag.";
       s += kNotePrompt;
     }
     if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
@@ -4907,7 +4908,7 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona gender male|female|none, /persona age <years>|none, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona gender male|female|none, /persona age <years>|none, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona style scene|text, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
@@ -4925,6 +4926,15 @@ struct App {
       if (!trait_allowed(p, t)) return notice("That trait can't be used for a child character.");
       toggle_trait(t);
       return notice(has_trait(who(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
+    }
+    if (sub == "style") {
+      std::string v = lower(rest);
+      if (v.empty()) v = p.style == "text" ? "scene" : "text";
+      if (v != "scene" && v != "text") return notice("Usage: /persona style scene|text");
+      p.style = v == "text" ? "text" : "";
+      keep_persona();
+      return notice(v == "text" ? "This chat is now text messages. /persona style scene switches back."
+                                : "This chat is now a live scene. /persona style text switches to text messages.");
     }
     if (sub == "gender") {
       std::string g = lower(rest);
@@ -8636,6 +8646,7 @@ struct App {
           run(avatar.rgb.empty() ? "Upload picture" : "Change picture", "/persona picture");
           if (drawer_can_draw && !p.empty()) run("Generate picture", "/persona generate");
           if (!avatar.rgb.empty()) stay("Remove picture", "/persona picture remove");
+          if (has_persona()) toggle("Text message style", p.style == "text", "/persona style");
           if (has_persona()) toggle("Character sends pictures", scenes_on() && drawer_can_draw, "/persona pictures");
           if (scene_here()) run("Stop drawing picture", "/persona pictures stop");
         }
@@ -11156,7 +11167,7 @@ struct App {
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
-        {"/persona", {"add", "desc", "edit", "generate", "name", "picture", "pictures", "preset", "reset", "show"}},
+        {"/persona", {"add", "desc", "edit", "generate", "name", "picture", "pictures", "preset", "reset", "show", "style"}},
         {"/personality", {"reset"}},
         {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
