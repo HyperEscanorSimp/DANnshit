@@ -13,6 +13,9 @@ std::string image_engine(const std::string &data_dir);
 std::string install_image_engine(const std::string &data_dir, const std::string &zip, bool gpu = false);
 std::vector<std::string> image_models(const std::string &data_dir);
 // Generates a PNG. Returns "" or an error.
+// True when the engine can run with little free memory (it reads the model from disk as needed).
+bool image_low_memory(const std::string &engine);
+
 std::string generate_image(const std::string &engine, const std::string &model, const std::string &prompt,
                            const std::string &out, int threads, std::atomic<int> *pid);
 // The subject of a chat message that asks for an image, or "".

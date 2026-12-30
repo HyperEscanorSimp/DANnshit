@@ -4969,7 +4969,8 @@ struct App {
     scene_cpu = !gpu, scene_held = 0;
     room_for_media();
     Specs sp = read_specs(store.data_dir);
-    if (!gpu && sp.ram_total > 0 && sp.ram_free < bytes_of(model) + (512ll << 20)) {
+    long long need = image_low_memory(engine) ? (384ll << 20) : bytes_of(model) + (512ll << 20);
+    if (!gpu && sp.ram_total > 0 && sp.ram_free < need) {
       if (scene_asked) notice("There is not enough free memory to draw a picture while chatting.");
       return;
     }

@@ -1,3 +1,5 @@
+#include <mutex>
+#include <map>
 #include "imagegen.h"
 
 #include "models.h"
@@ -132,6 +134,23 @@ std::vector<std::string> image_models(const std::string &data_dir) {
   return v;
 }
 
+// Newer engines can read the model from disk as needed (--mmap) and decode in tiles (--vae-tiling), which
+// lets a picture be drawn with little free memory. Whether the installed engine has them is read from --help.
+static bool engine_has(const std::string &engine, const std::string &flag) {
+  static std::mutex m;
+  static std::map<std::string, std::string> help;
+  std::lock_guard<std::mutex> lock(m);
+  auto it = help.find(engine);
+  if (it == help.end()) {
+    std::string out;
+    capture({engine, "--help"}, out);
+    it = help.emplace(engine, out).first;
+  }
+  return it->second.find(flag) != std::string::npos;
+}
+
+bool image_low_memory(const std::string &engine) { return engine_has(engine, "--mmap"); }
+
 std::string generate_image(const std::string &engine, const std::string &model, const std::string &prompt,
                            const std::string &out, int threads, std::atomic<int> *pid) {
   std::string n = lower(base_name(model));
@@ -141,9 +160,11 @@ std::string generate_image(const std::string &engine, const std::string &model, 
   else if (n.find("lcm") != std::string::npos) steps = "4", cfg = "1";
   int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
   std::string log;
-  int rc = capture({engine, "-m", model, "-p", prompt, "-o", out, "-W", "512", "-H", "512", "--steps", steps, "--cfg-scale", cfg,
-                    "-s", "-1", "-t", std::to_string(th)},
-                   log, pid);
+  std::vector<std::string> args = {engine, "-m", model, "-p", prompt, "-o", out, "-W", "512", "-H", "512", "--steps", steps, "--cfg-scale", cfg,
+                                   "-s", "-1", "-t", std::to_string(th)};
+  for (const char *f : {"--mmap", "--vae-tiling"})
+    if (engine_has(engine, f)) args.push_back(f);
+  int rc = capture(args, log, pid);
   if (rc == 0 && file_exists(out)) return "";
   size_t e = log.rfind("[E]");
   std::string why = e == std::string::npos ? "" : trim(log.substr(e, log.find('\n', e) - e));
