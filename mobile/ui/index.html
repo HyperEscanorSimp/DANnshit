@@ -9,7 +9,10 @@
 :root[data-theme=ice]{--a:#5cc8ff;--b:#c4ebff;--h:#a8e4ff;--c:#3a86ad;--d:#2d6a8a;--e:#12303f;--f:#040e14}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%}
-body{margin:0;background:#000;color:var(--a);font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
+body{margin:0;background:transparent;color:var(--a);font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
+html{background:#000}
+#rain{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}
+body>*:not(#rain):not(#pause){position:relative;z-index:1}
 header{display:flex;align-items:center;gap:5px;padding:8px 8px;border-bottom:1px solid var(--e)}
 header button{padding:8px 8px;font-size:13px}
 h1{font-size:16px;margin:0 auto 0 2px;font-weight:normal;color:var(--h)}
@@ -31,7 +34,7 @@ header #more{width:40px;height:37px;display:flex;align-items:center;justify-cont
 #mnote,#about{margin:0;font-size:13px;text-align:center;color:var(--b)}
 #mnote:empty{display:none}#about{margin-top:4px;color:var(--c)}
 #log{flex:1;overflow-y:auto;padding:14px;-webkit-overflow-scrolling:touch}
-.m{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;-webkit-user-select:text;user-select:text}
+.m{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;-webkit-user-select:text;user-select:text;text-shadow:0 0 6px #000,0 1px 2px #000}
 .u{color:var(--b)}.u:before{content:"> "}
 .t{color:#4fd6a0}.t:before{content:"$ "}
 .n{color:#d8e86a}.n:before{content:"# "}
@@ -62,6 +65,7 @@ textarea{width:100%;background:#000;color:var(--a);border:1px solid var(--a);bor
 textarea::placeholder{color:var(--d)}#rpbox input{font-size:14px}#face{width:96px;height:96px;align-self:center}
 [hidden]{display:none!important}
 </style></head><body>
+<canvas id="rain" aria-hidden="true"></canvas>
 <header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mImage" hidden>Images</button><button id="mRemote">Desktop</button><button id="more" aria-label="Pause menu and settings" title="Menu"><i></i><i></i></button></header>
 
 <form id="login" class="panel" hidden>
@@ -465,6 +469,31 @@ case 'status':{const r=await call('storage');tell('DAN '+ver+'\nModel: '+activeN
 default:tell(DESKTOP.includes(c)?'/'+c+' is only available in the desktop app. /help lists the commands here.':'Unknown command /'+c+'. Type /help to see the commands.')}
 }catch(x){tell(String(x||'Something went wrong.'))}
 working=false;render();if(again)await ask(again)}
+
+// Matrix rain, matching the desktop app: half-width katakana, dim green trails, brighter heads.
+(function(){
+const cv=$('rain'),cx=cv.getContext('2d');
+const KANA=[],ASCII='0123456789ABCDEFZ:.=*+-<>|'.split('');
+for(let c=0xFF66;c<=0xFF9D;c++)KANA.push(String.fromCharCode(c));
+let chars=ASCII,drops=[],cell=12,adv=8,W=0,H=0,t=0,prev=0,raf=0,last=0;
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const pal=()=>{const th=document.documentElement.dataset.theme;if(th=='amber')return[[255,211,107],[168,116,0]];if(th=='ice')return[[168,228,255],[58,134,173]];return[[128,255,160],[0,192,64]]};
+const shade=(rgb,k)=>'rgb('+((rgb[0]*k)>>8)+','+((rgb[1]*k)>>8)+','+((rgb[2]*k)>>8)+')';
+function fontOk(ch){cx.font=cell+'px "WenQuanYi Micro Hei Mono",ui-monospace,Menlo,Consolas,monospace';const a=cx.measureText(ch).width,m=cx.measureText('M').width;return a>0&&a<m*1.6}
+function reset(d,anywhere){d.len=6+(Math.random()*18|0);d.speed=3+(Math.random()*100)/12;d.y=anywhere?(Math.random()*(H/cell+40)|0)-20:-(Math.random()*60)}
+function layout(){const dpr=Math.min(window.devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=Math.max(1,W*dpr);cv.height=Math.max(1,H*dpr);cx.setTransform(dpr,0,0,dpr,0,0);
+cell=Math.max(12,Math.round(Math.min(W,H)/52));cx.font=cell+'px "WenQuanYi Micro Hei Mono",ui-monospace,Menlo,Consolas,monospace';adv=Math.max(8,cx.measureText('M').width);
+chars=fontOk(KANA[0])?KANA:ASCII;const n=Math.floor(W/adv)+1;drops=Array.from({length:n},()=>{const d={};reset(d,true);return d})}
+function draw(){cx.fillStyle='#000';cx.fillRect(0,0,W,H);const [head,rain]=pal();cx.font=cell+'px "WenQuanYi Micro Hei Mono",ui-monospace,Menlo,Consolas,monospace';cx.textBaseline='top';
+for(let c=0;c<drops.length;c++){const d=drops[c],lead=d.y|0,x=c*adv;for(let k=0;k<d.len;k++){const r=lead-k,y=r*cell;if(y<-cell)break;if(y>H)continue;
+const hsh=(c*7919+r*104729+((t*2+c)|0)*(k==0?31:0))>>>0,ch=chars[hsh%chars.length];
+if(k==0){cx.fillStyle=shade(head,(255*120+128)>>8)}else{const l=31*(d.len-k)/d.len|0;cx.fillStyle=shade(rain,(255*l*72/31+128)>>8)}
+cx.fillText(ch,x,y)}}}
+function tick(now){raf=0;if(document.hidden)return;if(now-last<33){raf=requestAnimationFrame(tick);return}last=now;const dt=Math.min(0.08,(now-(prev||now))/1000);prev=now;t+=dt;
+for(const d of drops){d.y+=d.speed*dt;if((d.y-d.len)*cell>H)reset(d,false)}draw();raf=requestAnimationFrame(tick)}
+function start(){if(!raf&&!document.hidden&&!still){prev=0;raf=requestAnimationFrame(tick)}}
+addEventListener('resize',()=>{layout();draw()});document.addEventListener('visibilitychange',()=>{if(document.hidden){if(raf)cancelAnimationFrame(raf);raf=0}else start()});
+layout();draw();start()})();
 
 (async()=>{const i=await call('init');I=i.images||null;$('mImage').hidden=!I;try{Object.assign(S,JSON.parse(i.state||'{}'))}catch(e){}
 if(S.mode=='image'&&!I)S.mode='phone';ver=i.version||'';if(i.models)M=i.models;if(i.persona)P=i.persona;if(!ver)S.rp=false;other=Array.isArray(S.other)&&S.other.length%2==0?S.other:[];if(ver)$("url").placeholder="Or paste owner/repo or a .gguf link";apply();if(ver&&S.awake)call('awake',{on:true}).catch(()=>{});hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
