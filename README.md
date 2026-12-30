@@ -299,6 +299,10 @@ The default clip size depends on your hardware: 448x256 on a typical CPU, up to 
 
 Audio generation is an optional add-on. `/sound download` adds a sound effect model and `/music download` adds a music model, both small Stable Audio 3 models run by the audio.cpp engine. The Models drawer has buttons for both. `/sound a dog barking` or "generate a sound effect of a dog barking" makes a sound effect, and `/music calm piano` or "generate some calm piano music" makes music. Put a length first to change it, as in `/music 30s jazz`. DAN plays the result and saves it in `~/.local/share/matrixchat/sounds`. `/sound play` replays the last one. The bundled engine needs Linux Mint 22, Ubuntu 24.04 or newer.
 
+## Generated files
+
+The Media tab finds every image, video and sound DAN has made, with counts and sizes. Open a section to delete one file, or choose Delete all for that type or Delete everything; each delete asks you to click twice. From the input box, `/media` lists totals and `/media delete <images|videos|sounds|all> [file]` removes them. Pictures shown in a chat stay in that chat's history, and models are never touched.
+
 ## Custom AIs
 
 `/custom new <name>`, **New custom AI** under Custom AIs in the Models drawer, or "create a custom AI called chef" starts a custom AI. Choose one of the small English base models (SmolLM2 360M, Qwen2.5 0.5B, Qwen3 0.6B or Llama 3.2 1B), then add a dataset with `/custom data chef ~/data.jsonl` or "add the dataset ~/data.jsonl to chef".

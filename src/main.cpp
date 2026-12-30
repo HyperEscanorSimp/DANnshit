@@ -4099,6 +4099,90 @@ struct App {
     notice(act.error.empty() ? run_action(act) : act.error);
   }
 
+  struct MediaFile {
+    std::string name, path;
+    uintmax_t size = 0;
+  };
+  struct MediaKind {
+    const char *id, *label;
+  };
+  static constexpr MediaKind kMediaKinds[3] = {{"images", "Images"}, {"videos", "Videos"}, {"sounds", "Sounds and music"}};
+  std::vector<MediaFile> drawer_media[3];
+
+  // Finds the pictures, videos and sounds DAN has made, newest first.
+  std::vector<MediaFile> scan_media(const std::string &folder) {
+    std::vector<MediaFile> v;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(store.data_dir + "/" + folder, ec), end; !ec && it != end; it.increment(ec)) {
+      std::error_code e2;
+      if (!it->is_regular_file(e2)) continue;
+      v.push_back({it->path().filename().string(), it->path().string(), it->file_size(e2)});
+    }
+    std::sort(v.begin(), v.end(), [](const MediaFile &a, const MediaFile &b) { return a.name > b.name; });
+    return v;
+  }
+
+  void refresh_media() {
+    for (int i = 0; i < 3; i++) drawer_media[i] = scan_media(kMediaKinds[i].id);
+  }
+
+  static uintmax_t media_bytes(const std::vector<MediaFile> &v) {
+    uintmax_t n = 0;
+    for (auto &f : v) n += f.size;
+    return n;
+  }
+
+  void forget_media(const std::string &path) {
+    if (last_image == path) last_image.clear();
+    if (last_video == path) last_video.clear();
+    if (last_audio == path) last_audio.clear();
+  }
+
+  void media_command(const std::string &arg) {
+    std::istringstream in(arg);
+    std::string verb, kind, rest;
+    in >> verb >> kind;
+    std::getline(in, rest);
+    rest = trim(rest);
+    verb = lower(verb), kind = lower(kind);
+    if (kind == "image" || kind == "pictures") kind = "images";
+    if (kind == "video") kind = "videos";
+    if (kind == "sound" || kind == "music" || kind == "audio") kind = "sounds";
+    if (verb.empty() || verb == "list") {
+      std::string o;
+      uintmax_t total = 0;
+      for (auto &k : kMediaKinds) {
+        auto v = scan_media(k.id);
+        total += media_bytes(v);
+        o += std::string(o.empty() ? "" : "\n") + k.label + ": " + std::to_string(v.size()) + " file" + (v.size() == 1 ? "" : "s") +
+             (v.empty() ? "" : ", " + human_size((double)media_bytes(v)));
+      }
+      return notice(o + "\nTotal: " + human_size((double)total) +
+                    "\n/media delete <images|videos|sounds|all> removes them. /media delete <kind> <file> removes one.\n" +
+                    "Pictures in chats stay in the chat history.");
+    }
+    if (verb != "delete" && verb != "remove" && verb != "clear") return notice("Usage: /media, /media delete <images|videos|sounds|all> [file]");
+    std::vector<std::string> kinds;
+    if (kind == "all") {
+      for (auto &k : kMediaKinds) kinds.push_back(k.id);
+    } else {
+      for (auto &k : kMediaKinds)
+        if (kind == k.id) kinds.push_back(k.id);
+    }
+    if (kinds.empty()) return notice("Say what to delete: images, videos, sounds or all.");
+    size_t count = 0;
+    uintmax_t bytes = 0;
+    std::error_code ec;
+    for (auto &id : kinds) {
+      for (auto &f : scan_media(id)) {
+        if (!rest.empty() && f.name != rest) continue;
+        if (std::filesystem::remove(f.path, ec)) count++, bytes += f.size, forget_media(f.path);
+      }
+    }
+    if (!rest.empty() && kinds.size() == 1 && count == 0) return notice("No file named " + rest + " in " + kinds[0] + ".");
+    notice(count == 0 ? "Nothing to delete." : "Deleted " + std::to_string(count) + " file" + (count == 1 ? "" : "s") + ", freeing " + human_size((double)bytes) + ".");
+  }
+
   void note_media(const std::string &text) {
     Message m{Role::Tool, text, 0, ""};
     refresh_view(m, false);
@@ -8031,7 +8115,7 @@ struct App {
     int x = 0, y = 0, w = 0, h = 0;
     bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
   };
-  static constexpr const char *kTabs[] = {"Chats", "Actions", "Models", "Tasks", "Peers", "Settings"};
+  static constexpr const char *kTabs[] = {"Chats", "Actions", "Models", "Tasks", "Peers", "Settings", "Media"};
   int drawer = -1;
   float drawer_open = 0;  // 0..1 while sliding
   int drawer_scroll = 0, drawer_max = 0, drawer_bottom = 0;
@@ -8069,6 +8153,7 @@ struct App {
     if (i == 1) can_pick = has_file_picker(), skills.load(store.config_dir);
     if (i == 0) drawer_can_draw = !installed_for("image").empty();
     if (i == 5) drawer_browsers = browsers(), drawer_fonts = mono_fonts();
+    if (i == 6) refresh_media();
     drawer_open = 0;
     if (i == 2) {
       drawer_models = known_models();
@@ -8411,6 +8496,24 @@ struct App {
           for (const Peer &p : peers.list) sure("Remove " + p.name, "/peer remove " + p.addr + ":" + std::to_string(p.port));
         }
         break;
+      case 6: {
+        uintmax_t total = 0;
+        size_t files = 0;
+        for (auto &m : drawer_media) total += media_bytes(m), files += m.size();
+        head(files == 0 ? "No generated files yet" : std::to_string(files) + " files, " + human_size((double)total));
+        for (int k = 0; k < 3; k++) {
+          auto &m = drawer_media[k];
+          if (m.empty()) continue;
+          std::string id = kMediaKinds[k].id;
+          if (more(std::string(kMediaKinds[k].label) + " (" + std::to_string(m.size()) + ", " + human_size((double)media_bytes(m)) + ")", id)) {
+            sure("Delete all " + std::string(kMediaKinds[k].label), "/media delete " + id);
+            for (size_t i = 0; i < m.size() && i < 40; i++) sure("Delete " + m[i].name + " (" + human_size((double)m[i].size) + ")", "/media delete " + id + " " + m[i].name);
+            if (m.size() > 40) head("and " + std::to_string(m.size() - 40) + " older ones");
+          }
+        }
+        if (files > 0) sure("Delete everything", "/media delete all");
+        break;
+      }
       case 5:
         toggle("PC actions", store.cfg.tools, "/tools");
         if (gpu_backend().empty()) {
@@ -9652,6 +9755,7 @@ struct App {
           "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
           "/sound <text>      make a sound effect (/sound download adds it)\n"
           "/music <text>      make music (/music download adds it)\n"
+          "/media             list generated images, videos and sounds (/media delete <kind> removes them)\n"
           "/listen            speak your next message (Ctrl+R)\n"
           "/speak [text]      read the last reply or some text aloud\n"
           "/voice [on|off|download]  spoken replies and the voice add-on\n"
@@ -9817,6 +9921,8 @@ struct App {
       audio_command(arg, false);
     } else if (cmd == "/music") {
       audio_command(arg, true);
+    } else if (cmd == "/media") {
+      media_command(arg);
     } else if (cmd == "/custom") {
       custom_command(arg);
     } else if (cmd == "/video") {
@@ -10078,7 +10184,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
@@ -10103,6 +10209,7 @@ struct App {
         {"/optimize", {"speed"}},
         {"/sound", {"download", "open", "play", "stop"}},
         {"/music", {"download", "play"}},
+        {"/media", {"delete", "list"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
         {"/custom", {"clear", "data", "delete", "info", "list", "new", "train", "use"}},
         {"/video", {"download", "length", "open", "size"}},
