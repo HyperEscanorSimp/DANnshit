@@ -9,6 +9,11 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+// spellcheck.h only declares its GUIDs unless initguid.h comes first.
+#include <initguid.h>
+#include <spellcheck.h>
+
+#include "../src/custom.h"
 
 #include <algorithm>
 #include <cstring>
@@ -315,6 +320,36 @@ int dan::run_helper(const string &name, const vector<string> &a, string &out, st
 }
 
 void dan_notify(const string &title, const string &body) { notify(title, body); }
+
+bool spell_suggest(const vector<string> &words, Spelling &out) {
+  Com com;
+  ISpellCheckerFactory *factory = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_SpellCheckerFactory, nullptr, CLSCTX_INPROC_SERVER, IID_ISpellCheckerFactory, (void **)&factory)))
+    return false;
+  ISpellChecker *checker = nullptr;
+  HRESULT made = factory->CreateSpellChecker(L"en-US", &checker);
+  factory->Release();
+  if (FAILED(made)) return false;
+  for (auto &word : words) {
+    wstring w = wide(word);
+    IEnumSpellingError *errors = nullptr;
+    if (FAILED(checker->Check(w.c_str(), &errors))) continue;
+    ISpellingError *error = nullptr;
+    bool wrong = errors->Next(&error) == S_OK;
+    if (error) error->Release();
+    errors->Release();
+    IEnumString *list = nullptr;
+    if (!wrong || FAILED(checker->Suggest(w.c_str(), &list))) continue;
+    LPOLESTR s = nullptr;
+    while (out[word].size() < 8 && list->Next(1, &s, nullptr) == S_OK) {
+      out[word].push_back(utf8(s));
+      CoTaskMemFree(s);
+    }
+    list->Release();
+  }
+  checker->Release();
+  return true;
+}
 
 // ---------- applications ----------
 

@@ -14,6 +14,10 @@
 #include <fstream>
 #include <initializer_list>
 #include <sstream>
+#ifndef _WIN32
+#include <cstdlib>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using std::string;
@@ -448,33 +452,98 @@ static Dataset read_raw(const string &path) {
 
 Dataset read_dataset(const string &path) {
   Dataset d = read_raw(path);
+  std::set<string> seen;
   for (auto &s : d.samples)
-    for (string *t : {&s.system, &s.prompt, &s.answer}) *t = autocorrect(*t);
+    for (const string *t : {&s.system, &s.prompt, &s.answer}) autocorrect(*t, {}, &seen);
+  Spelling spelling;
+  d.spellchecked = spell_suggest({seen.begin(), seen.end()}, spelling);
+  for (auto &s : d.samples)
+    for (string *t : {&s.system, &s.prompt, &s.answer}) *t = autocorrect(*t, spelling);
   return d;
 }
 
 // ---------- Autocorrect ----------
 
-static string fixed_word(const string &w) {
-  static const std::pair<const char *, const char *> fixes[] = {
-      {"i", "I"}, {"i'm", "I'm"}, {"i've", "I've"}, {"i'll", "I'll"}, {"i'd", "I'd"}, {"im", "I'm"}, {"ive", "I've"},
-      {"dont", "don't"}, {"doesnt", "doesn't"}, {"didnt", "didn't"}, {"isnt", "isn't"}, {"arent", "aren't"},
-      {"wasnt", "wasn't"}, {"werent", "weren't"}, {"couldnt", "couldn't"}, {"wouldnt", "wouldn't"},
-      {"shouldnt", "shouldn't"}, {"havent", "haven't"}, {"hasnt", "hasn't"}, {"youre", "you're"},
-      {"theyre", "they're"}, {"thats", "that's"}, {"whats", "what's"}, {"teh", "the"}, {"adn", "and"},
-      {"recieve", "receive"}, {"seperate", "separate"}, {"definately", "definitely"}, {"occured", "occurred"},
-      {"untill", "until"}, {"wich", "which"}, {"becuase", "because"}, {"thier", "their"}, {"alot", "a lot"}};
-  string l = lower(w);
-  for (auto &f : fixes)
-    if (l == f.first) {
-      string out = f.second;
-      if (std::isupper((unsigned char)w[0])) out[0] = (char)std::toupper((unsigned char)out[0]);
-      return out;
+#ifndef _WIN32  // Windows has its own in windows/helpers.cpp
+bool spell_suggest(const std::vector<string> &words, Spelling &out) {
+  string path = (fs::temp_directory_path() / "dan-spell-XXXXXX").string();
+  int fd = mkstemp(&path[0]);
+  if (fd < 0) return false;
+  close(fd);
+  {
+    std::ofstream f(path);
+    for (auto &w : words) f << '^' << w << '\n';  // ^ keeps a word from being read as a command
+  }
+  bool found = false;
+  for (const char *program : {"hunspell -a -i utf-8 -d en_US", "aspell -a --encoding=utf-8 -l en_US"}) {
+    FILE *p = popen((string(program) + " < '" + path + "' 2>/dev/null").c_str(), "r");
+    if (!p) continue;
+    string reply;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, p)) > 0;) reply.append(buf, n);
+    if (pclose(p) != 0 || reply.empty()) continue;
+    found = true;
+    std::istringstream in(reply);
+    // A misspelling reads "& word count offset: first, second".
+    for (string line; std::getline(in, line);) {
+      size_t colon = line.find(": ");
+      if (line.compare(0, 2, "& ") != 0 || colon == string::npos) continue;
+      auto &list = out[line.substr(2, line.find(' ', 2) - 2)];
+      for (size_t at = colon + 2; at < line.size() && list.size() < 8;) {
+        size_t end = line.find(", ", at);
+        if (end == string::npos) end = line.size();
+        list.push_back(line.substr(at, end - at));
+        at = end + 2;
+      }
     }
-  return w;
+    break;
+  }
+  std::remove(path.c_str());
+  return found;
+}
+#endif
+
+// Edits between two words, counting swapped neighbours as one.
+static size_t edits(const string &a, const string &b) {
+  std::vector<std::vector<size_t>> d(a.size() + 1, std::vector<size_t>(b.size() + 1));
+  for (size_t i = 0; i <= a.size(); i++) d[i][0] = i;
+  for (size_t j = 0; j <= b.size(); j++) d[0][j] = j;
+  for (size_t i = 1; i <= a.size(); i++)
+    for (size_t j = 1; j <= b.size(); j++) {
+      d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] != b[j - 1])});
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) d[i][j] = std::min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  return d[a.size()][b.size()];
 }
 
-string autocorrect(const string &text) {
+// The suggestion close enough to `word` to apply without asking, or `word`.
+// `strict` allows only a missing apostrophe or swapped letters, for words that may be names.
+static string best_fix(const string &word, const std::vector<string> &suggestions, bool strict) {
+  string l = lower(word);
+  if (l.size() < 3 || suggestions.empty()) return word;
+  auto without = [](string s, char c) {
+    s.erase(std::remove(s.begin(), s.end(), c), s.end());
+    return s;
+  };
+  string pick;
+  for (auto &s : suggestions)
+    if (pick.empty() && without(lower(s), '\'') == l) pick = s;
+  if (pick.empty() && without(suggestions[0], ' ') == l) pick = suggestions[0];  // "alot"
+  for (auto &s : suggestions) {
+    string sorted_s = lower(s), sorted_w = l;
+    std::sort(sorted_s.begin(), sorted_s.end()), std::sort(sorted_w.begin(), sorted_w.end());
+    if (pick.empty() && sorted_s == sorted_w && edits(l, lower(s)) == 1) pick = s;
+  }
+  // Short words have too many near neighbours to guess between ("wich": winch or which?).
+  for (auto &s : suggestions)
+    if (!strict && pick.empty() && l.size() > 4 && s.find_first_of(" -") == string::npos && edits(l, lower(s)) <= (l.size() > 7 ? 2u : 1u))
+      pick = s;
+  if (pick.empty()) return word;
+  if (std::isupper((unsigned char)word[0])) pick[0] = (char)std::toupper((unsigned char)pick[0]);
+  return pick;
+}
+
+string autocorrect(const string &text, const Spelling &spelling, std::set<string> *seen) {
   for (const char *code : {"```", "\t", "\n    ", "{", "();", "</", "#include", "def ", "://www."})
     if (text.find(code) != string::npos) return text;
   string out, gap;
@@ -505,8 +574,15 @@ string autocorrect(const string &text) {
     bool inner_capital = plain && std::any_of(word.begin() + 1, word.end(), [](unsigned char c) { return std::isupper(c); });
     bool label = word == "i" && b < chunk.size() && (chunk[b] == ')' || chunk[b] == '.');
     if (plain && !inner_capital && !label && chunk.find_first_of("/\\@_`=<>") == string::npos) {
-      word = fixed_word(word);
-      if (start && a == 0) word[0] = (char)std::toupper((unsigned char)word[0]);
+      bool capital = std::isupper((unsigned char)word[0]) != 0;
+      // A capital in mid-sentence marks a name.
+      if (!capital || start) {
+        if (seen) seen->insert(word);
+        auto found = spelling.find(word);
+        if (found != spelling.end()) word = best_fix(word, found->second, capital);
+      }
+      if (word == "im") word = "I'm";
+      if (word == "i" || word.compare(0, 2, "i'") == 0 || (start && a == 0)) word[0] = (char)std::toupper((unsigned char)word[0]);
       chunk = chunk.substr(0, a) + word + chunk.substr(b);
     }
     out += chunk;

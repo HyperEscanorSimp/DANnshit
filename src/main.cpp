@@ -5421,7 +5421,9 @@ struct App {
       const Sample &s = found_data.samples[0];
       std::string ex = s.prompt.empty() ? s.answer.substr(0, 120) : "Q: " + s.prompt.substr(0, 80) + "\nA: " + s.answer.substr(0, 80);
       std::string body = "Detected " + found_data.format + ".\nAdded " + std::to_string(found_data.samples.size()) + " formatted examples to " + c.name +
-                         ". The original file is unchanged.\n\nExample:\n" + ex;
+                         ". The original file is unchanged." +
+                         (found_data.spellchecked ? "" : " No spellchecker was found (on Linux, install hunspell and hunspell-en-us), so spelling was left as is.") +
+                         "\n\nExample:\n" + ex;
       found_data = Dataset();
       offer_training(c, body);
     });
@@ -9798,7 +9800,8 @@ struct App {
         std::string err = d.error;
         if (err.empty() && (!customs.get(name, c) || !keep_samples(c, d.samples, path))) err = "Could not save the formatted dataset.";
         if (!err.empty()) return void((f.failed = true, f.status = err));
-        f.status = std::to_string(d.samples.size()) + (d.samples.size() == 1 ? " example" : " examples");
+        f.status = std::to_string(d.samples.size()) + (d.samples.size() == 1 ? " example" : " examples") +
+                   (d.spellchecked ? "" : " (no spellchecker found)");
         tw_ai = c;
       });
       return;

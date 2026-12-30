@@ -1,6 +1,8 @@
 #pragma once
 #include "specs.h"
 
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -13,10 +15,16 @@ struct Dataset {
   std::string format;  // what was detected
   std::vector<Sample> samples;
   std::string error;
+  bool spellchecked = false;
 };
 
-// Fixes common typos, capitals and stray spaces. Text that looks like code is returned unchanged.
-std::string autocorrect(const std::string &text);
+// Misspelled words and the spellchecker's suggestions for them.
+using Spelling = std::map<std::string, std::vector<std::string>>;
+// Asks the system spellchecker (Windows, or Hunspell/Aspell on Linux) about each word. False if there is none.
+bool spell_suggest(const std::vector<std::string> &words, Spelling &out);
+// Fixes spelling, capitals and stray spaces. Text that looks like code is returned unchanged.
+// `seen` collects the words worth spellchecking.
+std::string autocorrect(const std::string &text, const Spelling &spelling = {}, std::set<std::string> *seen = nullptr);
 
 // Reads a dataset file or folder, detects its structure and autocorrects the examples. The original is only read.
 Dataset read_dataset(const std::string &path);

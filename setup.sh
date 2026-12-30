@@ -173,7 +173,7 @@ pkg_installed() {
 
 if have apt-get && have dpkg-query; then
   missing=
-  for pkg in build-essential cmake git curl ca-certificates libx11-dev libfreetype-dev fonts-dejavu-core xdg-utils zenity; do
+  for pkg in build-essential cmake git curl ca-certificates libx11-dev libfreetype-dev fonts-dejavu-core xdg-utils zenity hunspell hunspell-en-us; do
     pkg_installed "$pkg" || missing="$missing $pkg"
   done
   if [ "${GPU:-}" = vulkan ]; then

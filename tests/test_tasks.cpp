@@ -1009,10 +1009,14 @@ static void test_custom() {
   d = parse_dataset("Once upon a time there was a fox.\n\nIt lived in the woods.", "txt");
   CHECK(d.format == "Plain text" && d.samples.size() == 1 && d.samples[0].prompt.empty());
   CHECK(!parse_dataset("  ").error.empty());
-  CHECK(autocorrect("i dont know .  its teh  best") == "I don't know. Its the best");
+  CHECK(autocorrect("i know .  its  best") == "I know. Its best");
   CHECK(autocorrect("see e.g. main.cpp, or my iPhone. ok") == "See e.g. main.cpp, or my iPhone. Ok");
   CHECK(autocorrect("a wrapped\nline :)\n\nnew one") == "A wrapped\nline :)\n\nNew one");
   CHECK(autocorrect("for (i=0;;) { i++; }") == "for (i=0;;) { i++; }");
+  Spelling sp = {{"dont", {"font", "don't"}}, {"Teh", {"Eh", "The"}}, {"alot", {"a lot", "alto"}}, {"zzqqx", {}},
+                 {"Jamal", {"Jamaal"}}, {"definately", {"definitely"}}, {"qrs", {"completely different"}}};
+  CHECK(autocorrect("Teh cat. Jamal i dont alot", sp) == "The cat. Jamal I don't a lot");
+  CHECK(autocorrect("zzqqx definately qrs", sp) == "Zzqqx definitely qrs");
   CHECK(custom_name("My Chef Bot!") == "my-chef-bot");
   {
     std::ofstream("page.html") << "<html><head><title>Site</title></head><body><nav>Home Menu</nav>"
