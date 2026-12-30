@@ -3931,7 +3931,11 @@ struct App {
         std::remove(out.c_str());
         return notice("Stopped drawing.");
       }
-      if (!image_err.empty()) return notice(image_err);
+      if (!image_err.empty()) {
+        notice(image_err);
+        if (fail_image_replace()) notice("The new image model failed, so DAN went back to the old one.");
+        return;
+      }
       last_image = out;
       Message m{Role::Tool, "Image of \"" + what + "\" saved to " + out, 0, ""};
       refresh_view(m, false);
@@ -3940,6 +3944,7 @@ struct App {
       msgs.push_back(m);
       dirty = follow = true;
       show_image(out);
+      finish_image_replace();
     }, true);
   }
 
@@ -3950,6 +3955,20 @@ struct App {
     store.save_config();
   }
   bool image_replace_waiting() { return !image_old().empty() && file_exists(image_old()) && image_old() != image_model(); }
+
+  // The old image model is deleted once the new one has drawn a picture, and restored if drawing fails.
+  void finish_image_replace() {
+    if (!image_replace_waiting()) return;
+    std::string old = image_old();
+    end_image_replace();
+    if (std::remove(old.c_str()) == 0) notice("The new image model works, so " + base_name(old) + " was deleted to free space.");
+  }
+
+  bool fail_image_replace() {
+    if (!image_replace_waiting()) return false;
+    revert_image_model();
+    return true;
+  }
 
   void replace_image_model(const std::string &arg, const std::vector<std::string> &list) {
     if (image_replace_waiting())
@@ -3964,11 +3983,11 @@ struct App {
       if (list[i] == old) return end_image_replace(), notice("That image model is already in use.");
       store.cfg.extra["image"] = list[i];
       store.save_config();
-      return notice("Now using " + base_name(list[i]) + ". /draw keep deletes " + base_name(old) + ", /draw revert goes back to it.");
+      return notice("Now using " + base_name(list[i]) + ". " + base_name(old) + " is deleted after the first picture it draws. /draw revert goes back before that.");
     }
     ModelRequest r;
     r.kind = "image", r.target = arg, r.add = r.typed = true;
-    notice("Replacing " + base_name(old) + ". It stays until you run /draw keep. If the new model does not work, /draw revert goes back.");
+    notice("Replacing " + base_name(old) + ". It is deleted after the new model draws its first picture. If the new model fails, DAN goes back to the old one.");
     handle_model_request(r, true);
   }
 
@@ -7249,8 +7268,8 @@ struct App {
           if (format_used != "model")
             notice("Using the " + format_used + " prompt format. Change it with /template <name>.");
           if (!replace_old().empty() && model_path == replace_new())
-            notice("Try " + base_name(model_path) + " out. /model keep deletes " + base_name(replace_old()) +
-                   ", or /model revert goes back to it.");
+            notice("Say something to try " + base_name(model_path) + ". Once it replies, " + base_name(replace_old()) +
+                   " is deleted to free space. Until then /model revert goes back to it.");
           prev_model.clear();
           gpu_loaded();
           warm_chat();
@@ -7329,6 +7348,7 @@ struct App {
             active = -1;
             dirty = true;
             note_model_window();
+            if (!raw.empty()) finish_replace();
             if (!e.text.empty()) notice(e.text);
             else if (!stopped) {
               handle_tool_call(raw);
@@ -9396,6 +9416,15 @@ struct App {
     store.save_config();
   }
 
+  // The old model is deleted once the new one has answered, which frees disk space.
+  void finish_replace() {
+    if (replace_old().empty() || model_path != replace_new()) return;
+    std::string old = replace_old();
+    end_replace();
+    if (old != model_path && file_exists(old) && std::remove(old.c_str()) == 0)
+      notice("The new model works, so " + base_name(old) + " was deleted to free space.");
+  }
+
   void replace_model(const std::string &arg, const std::vector<std::string> &list) {
     if (!replace_old().empty() && file_exists(replace_old()))
       return notice("A replacement is waiting. Use /model keep to delete " + base_name(replace_old()) + " or /model revert to go back to it.");
@@ -9416,7 +9445,7 @@ struct App {
     store.cfg.extra["replace_old"] = old;
     store.cfg.extra["replace_new"] = dest;
     store.save_config();
-    notice("Replacing " + base_name(old) + " with " + base_name(dest) + ". The old model stays until you run /model keep.");
+    notice("Replacing " + base_name(old) + " with " + base_name(dest) + ". The old model is deleted once the new one replies. If it fails to load, DAN goes back to the old one.");
     if (lower(target).rfind("https://", 0) == 0) download_model(target);
     else switch_model(dest);
     if (llm->state() != LlmState::Loading && !dl.active() && model_path != dest) end_replace();
