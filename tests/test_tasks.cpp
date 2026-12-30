@@ -1010,6 +1010,12 @@ static void test_custom() {
   CHECK(d.format == "Plain text" && d.samples.size() == 1 && d.samples[0].prompt.empty());
   CHECK(!parse_dataset("  ").error.empty());
   CHECK(custom_name("My Chef Bot!") == "my-chef-bot");
+  std::string local;
+  CHECK(dataset_link("https://huggingface.co/datasets/a/b/blob/main/data/x.jsonl?download=true", local) ==
+            "https://huggingface.co/datasets/a/b/resolve/main/data/x.jsonl" && local == "a-b-resolve-main-data-x.jsonl");
+  CHECK(dataset_link("https://huggingface.co/datasets/a/b/resolve/main/x.parquet", local).empty());
+  CHECK(dataset_link("https://huggingface.co/datasets/a/b", local).empty());
+  CHECK(dataset_link("https://example.com/x.jsonl", local).empty());
   CHECK(custom_request("Create a custom AI called Chef using Qwen3 0.6B.") == "new chef Qwen3 0.6B");
   CHECK(custom_request("create a custom ai") == "new ");
   CHECK(custom_request("add the dataset ~/food.jsonl to chef") == "data chef ~/food.jsonl");

@@ -5374,10 +5374,29 @@ struct App {
                [this, url, path, finish] { fetch_files({{url, path}}, finish); });
   }
 
-  void add_dataset(CustomAI c, const std::string &given) {
+  // "<link> [rows]": downloads a Hugging Face dataset file and adds it, or just its first rows.
+  void add_dataset_link(const CustomAI &c, const std::string &given) {
+    size_t sp = given.find(' ');
+    std::string file, url = dataset_link(given.substr(0, sp), file);
+    std::string rows = sp == std::string::npos ? "" : trim(given.substr(sp + 1));
+    if (url.empty())
+      return notice("Link one file in a Hugging Face dataset, ending in .jsonl, .json, .csv, .tsv or .txt, such as "
+                    "https://huggingface.co/datasets/<owner>/<name>/resolve/main/train.jsonl. Parquet files cannot be read.");
+    if (rows.size() > 7 || rows.find_first_not_of("0123456789") != std::string::npos)
+      return notice("Usage: /custom data " + c.name + " <link> [number of examples]");
+    std::string dest = store.data_dir + "/datasets/" + file, name = c.name;
+    size_t limit = rows.empty() ? 0 : (size_t)std::atol(rows.c_str());
+    fetch_files({{url, dest}}, [this, name, dest, limit] {
+      CustomAI now;
+      if (customs.get(name, now)) add_dataset(now, dest, limit);
+    });
+  }
+
+  void add_dataset(CustomAI c, const std::string &given, size_t limit = 0) {
     std::string path = real_path(expand_path(given));
-    run_job("reading the dataset...", [this, path] { found_data = read_dataset(path); }, [this, c, path]() mutable {
+    run_job("reading the dataset...", [this, path] { found_data = read_dataset(path); }, [this, c, path, limit]() mutable {
       if (!found_data.error.empty()) return notice(found_data.error);
+      if (limit && found_data.samples.size() > limit) found_data.samples.resize(limit);
       if (!customs.add(c.name, found_data.samples)) return notice("Could not save the formatted dataset.");
       c.samples += (int)found_data.samples.size();
       c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
@@ -5395,7 +5414,7 @@ struct App {
     });
   }
 
-  void offer_training(const CustomAI &c, const std::string &why) {
+  void offer_training(const CustomAI &c, const std::string &why, bool longer = false) {
     if (c.samples == 0) return notice(c.name + " has no dataset yet. Add one with /custom data " + c.name + " <file or folder>.");
     if (!file_exists(c.base)) return notice("The base model " + c.base + " is missing.");
     std::string bad = untrainable(c.base);
@@ -5408,20 +5427,21 @@ struct App {
     if (!gpu && need > sp.ram_free) return notice(head + "Training needs about " + human_size((double)need) + " of free RAM.\nChecked: " + describe_specs(sp) + ".");
     if (disk > sp.disk_free) return notice(head + "Training needs about " + human_size((double)disk) + " of free disk space.");
     ask_prompt("Train " + c.name + "?", head + "Fine-tune a copy of " + base_name(c.base) + " on " + std::to_string(c.samples) + " examples using the " +
-               (gpu ? "GPU (" + gpu_backend() + ")" : std::string("CPU")) + ". The base model stays unchanged.", "[Y] Train",
-               [this, c, gpu] { start_training(c, gpu); });
+               (gpu ? "GPU (" + gpu_backend() + ")" : std::string("CPU")) + ". The base model stays unchanged." +
+               (longer ? "\n\nLonger training reads up to 4 times as much text and takes about 4 times as long." : ""), "[Y] Train",
+               [this, c, gpu, longer] { start_training(c, gpu, longer); });
   }
 
-  void start_training(CustomAI c, bool gpu) {
+  void start_training(CustomAI c, bool gpu, bool longer) {
     std::string out = real_path(models_dir(store.data_dir)) + "/" + c.name + "-custom.gguf";
     std::string data = customs.path(c.name) + "/dataset.jsonl";
     int threads = store.cfg.threads;
     std::string sys = store.personality + "\nKeep replies short unless the user asks for detail.";
-    gen_begin("training " + c.name, "eta_train", gpu ? 60.0f : 240.0f);
+    gen_begin("training " + c.name, longer ? "eta_train_long" : "eta_train", (gpu ? 60.0f : 240.0f) * (longer ? 4 : 1));
     run_job("training " + c.name + "...", [=] {
       std::string res;
       room_for_media();
-      media_err = train_model(c.base, data, out, sys, gpu, threads, &job_pid, job_cancel, gen, res);
+      media_err = train_model(c.base, data, out, sys, gpu, threads, &job_pid, job_cancel, gen, res, longer);
       worker_result = res;
     }, [=]() mutable {
       gen_end(!job_cancel && media_err.empty());
@@ -5445,7 +5465,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom data <name> <path>, /custom train <name>, /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom data <name> <path or Hugging Face file link> [examples], /custom train <name> [long], /custom use <name>, /custom delete <name>");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5470,6 +5490,10 @@ struct App {
     }
     CustomAI c;
     if (sub == "data" || sub == "dataset") {
+      if (lower(more).rfind("https://", 0) == 0) {
+        if (!find_custom(name, c)) return;
+        return add_dataset_link(c, more);
+      }
 #ifdef _WIN32
       if (!name.empty() && dan_user_path(name)[0] == '/') name = dan_user_path(name);
 #endif
@@ -5491,7 +5515,7 @@ struct App {
       });
     }
     if (sub == "train") {
-      if (find_custom(name, c)) offer_training(c, "");
+      if (find_custom(name, c)) offer_training(c, "", lower(more) == "long");
       return;
     }
     if (sub == "use") {

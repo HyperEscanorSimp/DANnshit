@@ -102,11 +102,14 @@ void Llm::make_sampler() {
   if (smpl_) llama_sampler_free(smpl_);
   smpl_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
   llama_sampler_chain_add(smpl_, llama_sampler_init_top_k(50));
-  llama_sampler_chain_add(smpl_, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.1f, 0.0f, 0.0f));
+  if (unloop_)
+    llama_sampler_chain_add(smpl_, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 256, 1.15f, 0.1f, 0.1f));
+  else
+    llama_sampler_chain_add(smpl_, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.1f, 0.0f, 0.0f));
   if (unloop_) {
     // DRY penalizes continuing any run of tokens that has appeared before.
     const char *breakers[] = {"\n", ":", "\"", "*"};
-    llama_sampler_chain_add(smpl_, llama_sampler_init_dry(vocab, 0.8f, 1.75f, 3, 1024, breakers, 4));
+    llama_sampler_chain_add(smpl_, llama_sampler_init_dry(vocab, 1.6f, 1.75f, 2, 2048, breakers, 4));
   }
   llama_sampler_chain_add(smpl_, llama_sampler_init_top_p(0.95f, 1));
   if (cfg_.temperature <= 0) {
@@ -1048,7 +1051,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   make_sampler();
   // Lets the anti-loop penalties see recent replies, so they are not copied.
   if (unloop_ && !warming_)
-    for (size_t i = prompt.size() > 512 ? prompt.size() - 512 : 0; i < prompt.size(); i++) llama_sampler_accept(smpl_, prompt[i]);
+    for (size_t i = prompt.size() > 2048 ? prompt.size() - 2048 : 0; i < prompt.size(); i++) llama_sampler_accept(smpl_, prompt[i]);
 
   auto fail = [&] {
     if (cancel_) {

@@ -173,8 +173,9 @@ bool can_train_on_gpu(const string &base) {
 }
 
 int train_main(int argc, char **argv) {
-  if (argc != 8) return 2;
+  if (argc != 8 && argc != 9) return 2;
   string base = argv[2], data = argv[3], out = argv[4], system = argv[7];
+  bool longer = argc == 9 && string(argv[8]) == "long";
   bool gpu = string(argv[5]) == "1";
   int threads = std::atoi(argv[6]);
   if (threads <= 0) threads = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
@@ -251,8 +252,8 @@ int train_main(int argc, char **argv) {
     }
     return t;
   };
-  // Keep a run short enough for a desktop computer.
-  const size_t cap = (gpu ? 160 : 32) * (size_t)N;
+  // Keep a run short enough for a desktop computer unless a longer one was asked for.
+  const size_t cap = (gpu ? 160 : 32) * (size_t)N * (longer ? 4 : 1);
   std::vector<llama_token> toks;
   size_t used = 0;
   for (size_t i = 0; i < samples.size() && toks.size() < cap;) {
@@ -360,7 +361,7 @@ int train_main(int argc, char **argv) {
 }
 
 string train_model(const string &base, const string &data, const string &out, const string &system, bool gpu, int threads, std::atomic<int> *pid,
-                   const std::atomic<bool> &cancel, GenProgress &progress, string &result) {
+                   const std::atomic<bool> &cancel, GenProgress &progress, string &result, bool longer) {
   char exe[4096] = {0};
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return "Could not find the DAN program.";
@@ -370,7 +371,9 @@ string train_model(const string &base, const string &data, const string &out, co
     bool finished = false;
     std::chrono::steady_clock::time_point first;
     progress.phase = 0, progress.step = 0, progress.steps = 0;
-    int rc = capture_live({self, "--train", base, data, out, on_gpu ? "1" : "0", std::to_string(threads), system}, log, pid,
+    std::vector<string> args{self, "--train", base, data, out, on_gpu ? "1" : "0", std::to_string(threads), system};
+    if (longer) args.push_back("long");
+    int rc = capture_live(args, log, pid,
         [&](const string &c) {
           pending += c;
           size_t at;

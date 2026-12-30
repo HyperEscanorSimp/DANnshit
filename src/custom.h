@@ -44,6 +44,8 @@ struct CustomAIs {
   void clear(const std::string &name) const;
 };
 std::string custom_name(const std::string &text);
+// Turns a Hugging Face dataset file link into its download link and sets `file` to a local name, or returns "".
+std::string dataset_link(const std::string &link, std::string &file);
 std::vector<Sample> load_samples(const std::string &file);
 
 // The /custom arguments for a plain-text request about custom AIs, or "".

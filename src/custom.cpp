@@ -409,6 +409,23 @@ string custom_name(const string &text) {
   return o.substr(0, 40);
 }
 
+string dataset_link(const string &link, string &file) {
+  static const string start = "https://huggingface.co/datasets/";
+  if (link.compare(0, start.size(), start) != 0) return "";
+  string url = link.substr(0, link.find_first_of("?#"));
+  size_t blob = url.find("/blob/");
+  if (blob != string::npos) url.replace(blob, 6, "/resolve/");
+  if (url.find("/resolve/") == string::npos) return "";
+  string e = lower(url.substr(url.find_last_of('.') + 1));
+  bool readable = false;
+  for (const char *ok : {"txt", "md", "json", "jsonl", "ndjson", "csv", "tsv", "pdf", "docx", "odt", "html", "htm"}) readable |= e == ok;
+  if (!readable) return "";
+  file = url.substr(start.size());
+  for (char &c : file)
+    if (!std::isalnum((unsigned char)c) && c != '.' && c != '_' && c != '-') c = '-';
+  return url;
+}
+
 static string slurp(const string &p) {
   std::ifstream f(p, std::ios::binary);
   std::ostringstream o;
