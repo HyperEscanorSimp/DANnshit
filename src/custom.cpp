@@ -3,6 +3,7 @@
 #include "json.h"
 #include "store.h"
 #include "upload.h"
+#include "web.h"
 
 #include "gguf.h"
 
@@ -335,12 +336,56 @@ static string ext_of(const string &p) {
   return e.empty() ? e : e.substr(1);
 }
 
+// The readable text of a web page's body, one paragraph per block, without menus, headers, footers or sidebars.
+static string body_text(const string &html) {
+  string low = lower(html);
+  auto tag_at = [&](size_t i, const string &tag) {
+    if (low.compare(i, tag.size(), tag) != 0 || i + tag.size() >= low.size()) return false;
+    char c = low[i + tag.size()];
+    return c == '>' || c == '/' || std::isspace((unsigned char)c);
+  };
+  size_t i = 0, end = low.size();
+  for (size_t at = low.find("<body"); at != string::npos; at = low.find("<body", at + 1))
+    if (tag_at(at, "<body")) {
+      i = at;
+      size_t close = low.rfind("</body");
+      if (close != string::npos && close > at) end = close;
+      break;
+    }
+  string out, part;
+  auto flush = [&] {
+    string t = html_text(part);
+    if (!t.empty()) out += t + "\n\n";
+    part.clear();
+  };
+  while (i < end) {
+    if (low[i] == '<') {
+      bool skipped = false;
+      for (const char *tag : {"script", "style", "nav", "header", "footer", "aside"})
+        if (tag_at(i, string("<") + tag)) {
+          size_t close = low.find(string("</") + tag, i);
+          if (close != string::npos) close = low.find('>', close);
+          i = close == string::npos ? end : close + 1;
+          skipped = true;
+          break;
+        }
+      if (skipped) continue;
+      for (const char *tag : {"</p", "</div", "</li", "</h1", "</h2", "</h3", "</h4", "</blockquote", "<br"})
+        if (tag_at(i, tag)) flush();
+    }
+    part += html[i++];
+  }
+  flush();
+  return out;
+}
+
 static Dataset read_one(const string &path) {
   Dataset d;
   string e = ext_of(path), text, err;
   std::error_code ec;
   if (e == "parquet" || e == "arrow") return d.error = "Export the dataset as JSON Lines, CSV or text first.", d;
-  bool plain = e == "json" || e == "jsonl" || e == "ndjson" || e == "csv" || e == "tsv" || e == "txt" || e == "md";
+  bool html = e == "html" || e == "htm";
+  bool plain = html || e == "json" || e == "jsonl" || e == "ndjson" || e == "csv" || e == "tsv" || e == "txt" || e == "md";
   if (plain) {
     auto size = fs::file_size(path, ec);
     if (ec) return d.error = "Could not open " + path + ".", d;
@@ -350,6 +395,10 @@ static Dataset read_one(const string &path) {
     o << f.rdbuf();
     text = o.str();
     if (text.find('\0') != string::npos) return d.error = base_name(path) + " is not a text file.", d;
+    if (html) {
+      text = body_text(text), e = "txt";
+      if (text.empty()) return d.error = "No readable body text was found in " + base_name(path) + ".", d;
+    }
   } else {
     text = read_document(path, err);
     if (text.empty()) return d.error = err, d;

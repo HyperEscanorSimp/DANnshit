@@ -1010,6 +1010,16 @@ static void test_custom() {
   CHECK(d.format == "Plain text" && d.samples.size() == 1 && d.samples[0].prompt.empty());
   CHECK(!parse_dataset("  ").error.empty());
   CHECK(custom_name("My Chef Bot!") == "my-chef-bot");
+  {
+    std::ofstream("page.html") << "<html><head><title>Site</title></head><body><nav>Home Menu</nav>"
+                                  "<p>The sea is wide and the wind is cold tonight.</p><footer>Copyright</footer></body></html>";
+    Dataset d = read_dataset("page.html");
+    std::string all;
+    for (auto &s : d.samples) all += s.answer;
+    CHECK(all.find("The sea is wide") != std::string::npos);
+    CHECK(all.find("Menu") == std::string::npos && all.find("Copyright") == std::string::npos && all.find("Site") == std::string::npos);
+    std::remove("page.html");
+  }
   std::string local;
   CHECK(dataset_link("https://huggingface.co/datasets/a/b/blob/main/data/x.jsonl?download=true", local) ==
             "https://huggingface.co/datasets/a/b/resolve/main/data/x.jsonl" && local == "a-b-resolve-main-data-x.jsonl");

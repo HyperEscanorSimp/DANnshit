@@ -5424,15 +5424,23 @@ struct App {
     bool gpu = gpu_on() && can_train_on_gpu(c.base);
     long long disk = bytes_of(c.base) * 3;
     std::string head = why.empty() ? "" : why + "\n\n";
-    if (!gpu && need > sp.ram_free) return notice(head + "Training needs about " + human_size((double)need) + " of free RAM.\nChecked: " + describe_specs(sp) + ".");
+    int layers = 0;  // the usual number
+    bool light = !gpu && need > sp.ram_free;
+    if (light) {
+      layers = train_layers(c.base, sp.ram_free);
+      if (!layers)
+        return notice(head + "Even light training needs about " + human_size((double)train_memory(c.base, 1)) +
+                      " of free RAM. Close other programs or use a smaller base model.\nChecked: " + describe_specs(sp) + ".");
+    }
     if (disk > sp.disk_free) return notice(head + "Training needs about " + human_size((double)disk) + " of free disk space.");
     ask_prompt("Train " + c.name + "?", head + "Fine-tune a copy of " + base_name(c.base) + " on " + std::to_string(c.samples) + " examples using the " +
                (gpu ? "GPU (" + gpu_backend() + ")" : std::string("CPU")) + ". The base model stays unchanged." +
-               (longer ? "\n\nLonger training reads up to 4 times as much text and takes about 4 times as long." : ""), "[Y] Train",
-               [this, c, gpu, longer] { start_training(c, gpu, longer); });
+               (longer ? "\n\nLonger training reads up to 4 times as much text and takes about 4 times as long." : "") +
+               (light ? "\n\nMemory is short, so this is light training of fewer layers. The effect will be weaker." : ""), "[Y] Train",
+               [this, c, gpu, longer, layers] { start_training(c, gpu, longer, layers); });
   }
 
-  void start_training(CustomAI c, bool gpu, bool longer) {
+  void start_training(CustomAI c, bool gpu, bool longer, int layers) {
     std::string out = real_path(models_dir(store.data_dir)) + "/" + c.name + "-custom.gguf";
     std::string data = customs.path(c.name) + "/dataset.jsonl";
     int threads = store.cfg.threads;
@@ -5441,7 +5449,7 @@ struct App {
     run_job("training " + c.name + "...", [=] {
       std::string res;
       room_for_media();
-      media_err = train_model(c.base, data, out, sys, gpu, threads, &job_pid, job_cancel, gen, res, longer);
+      media_err = train_model(c.base, data, out, sys, gpu, threads, &job_pid, job_cancel, gen, res, longer, layers);
       worker_result = res;
     }, [=]() mutable {
       gen_end(!job_cancel && media_err.empty());

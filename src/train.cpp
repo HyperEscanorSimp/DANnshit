@@ -60,7 +60,9 @@ struct Gguf {
   }
 };
 
-int first_trained(int layers) { return layers - std::max(2, std::min(12, layers / 3)); }
+int usual_trained(int layers) { return std::max(2, std::min(12, layers / 3)); }
+// `want` asks for fewer trained layers than usual, to save memory; 0 means the usual number.
+int first_trained(int layers, int want) { return layers - (want > 0 ? std::min(want, usual_trained(layers)) : usual_trained(layers)); }
 
 bool trainable(const char *name, int first) {
   int i = -1;
@@ -150,10 +152,8 @@ ggml_backend_dev_t gpu_dev() {
 
 }  // namespace
 
-long long train_memory(const string &base) {
-  Gguf g(base);
-  if (!g.ok()) return 0;
-  int first = first_trained(g.layers());
+static long long memory_for(Gguf &g, int layers) {
+  int first = first_trained(g.layers(), layers);
   long long total = 0;
   for (int64_t i = 0; i < gguf_get_n_tensors(g.g); i++) {
     if (trainable(gguf_get_tensor_name(g.g, i), first)) {
@@ -162,6 +162,19 @@ long long train_memory(const string &base) {
     } else total += (long long)gguf_get_tensor_size(g.g, i);
   }
   return total + 1500000000LL;
+}
+
+long long train_memory(const string &base, int layers) {
+  Gguf g(base);
+  return g.ok() ? memory_for(g, layers) : 0;
+}
+
+int train_layers(const string &base, long long free) {
+  Gguf g(base);
+  if (!g.ok()) return 0;
+  int n = usual_trained(g.layers());
+  while (n > 0 && memory_for(g, n) > free) n--;
+  return n;
 }
 
 bool can_train_on_gpu(const string &base) {
@@ -173,9 +186,10 @@ bool can_train_on_gpu(const string &base) {
 }
 
 int train_main(int argc, char **argv) {
-  if (argc != 8 && argc != 9) return 2;
+  if (argc != 10) return 2;
   string base = argv[2], data = argv[3], out = argv[4], system = argv[7];
-  bool longer = argc == 9 && string(argv[8]) == "long";
+  int layers = std::atoi(argv[8]);
+  bool longer = string(argv[9]) == "long";
   bool gpu = string(argv[5]) == "1";
   int threads = std::atoi(argv[6]);
   if (threads <= 0) threads = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
@@ -189,7 +203,7 @@ int train_main(int argc, char **argv) {
   Gguf src(base);
   if (!src.ok()) return fail("Could not read the base model.");
   State st;
-  st.first = first_trained(src.layers());
+  st.first = first_trained(src.layers(), layers);
   string work = out + ".work";
   std::printf("PHASE preparing\n"), std::fflush(stdout);
   bool ok = rewrite(src, work,
@@ -361,7 +375,7 @@ int train_main(int argc, char **argv) {
 }
 
 string train_model(const string &base, const string &data, const string &out, const string &system, bool gpu, int threads, std::atomic<int> *pid,
-                   const std::atomic<bool> &cancel, GenProgress &progress, string &result, bool longer) {
+                   const std::atomic<bool> &cancel, GenProgress &progress, string &result, bool longer, int layers) {
   char exe[4096] = {0};
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return "Could not find the DAN program.";
@@ -371,8 +385,8 @@ string train_model(const string &base, const string &data, const string &out, co
     bool finished = false;
     std::chrono::steady_clock::time_point first;
     progress.phase = 0, progress.step = 0, progress.steps = 0;
-    std::vector<string> args{self, "--train", base, data, out, on_gpu ? "1" : "0", std::to_string(threads), system};
-    if (longer) args.push_back("long");
+    std::vector<string> args{self, "--train", base, data, out, on_gpu ? "1" : "0", std::to_string(threads), system,
+                             std::to_string(layers), longer ? "long" : "short"};
     int rc = capture_live(args, log, pid,
         [&](const string &c) {
           pending += c;
