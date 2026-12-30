@@ -462,6 +462,8 @@ bool asks_for_scene(const std::string &text) {
   return false;
 }
 
+static string drawn_subject(const string &text);
+
 std::string asked_scene(const std::string &text, const std::string &reply) {
   string r = words_of(reply.substr(0, 300));
   if (has_any(r, "i cant|i cannot|i can not|i wont|i will not|i dont have|i do not have|unable to|not able to|no camera|sorry"))
@@ -480,13 +482,28 @@ std::string asked_scene(const std::string &text, const std::string &reply) {
     return q;
   }
   // "Show me it": the picture is whatever the character just said she drew.
-  string rl = lower(reply);
+  return drawn_subject(reply);
+}
+
+// What the character says she drew, painted or photographed, such as "a cute kitten playing with yarn".
+static string drawn_subject(const string &text) {
+  string tl = lower(text);
+  size_t best = string::npos, len = 0;
   for (const char *x : {"picture of ", "drawing of ", "painting of ", "sketch of ", "photo of ", "drew a ", "drew an ", "drawn a "}) {
-    size_t k = rl.find(x);
-    if (k == string::npos) continue;
-    k += std::strlen(x);
-    q = clean_scene(reply.substr(k, reply.find_first_of("?!.\n*,", k) - k));
+    size_t k = tl.find(x);
+    if (k != string::npos && (best == string::npos || k < best)) best = k, len = std::strlen(x);
+  }
+  while (best != string::npos) {
+    size_t k = best + len;
+    string q = clean_scene(text.substr(k, text.find_first_of("?!.\n*,", k) - k));
     if (q.size() > 3 && !has_any(words_of(q), "you|your|me|my|it|that|this|them|us")) return q;
+    // That mention named nobody in particular; try the next one.
+    best = string::npos;
+    size_t from = k;
+    for (const char *x : {"picture of ", "drawing of ", "painting of ", "sketch of ", "photo of ", "drew a ", "drew an ", "drawn a "}) {
+      size_t n = tl.find(x, from);
+      if (n != string::npos && (best == string::npos || n < best)) best = n, len = std::strlen(x);
+    }
   }
   return "";
 }

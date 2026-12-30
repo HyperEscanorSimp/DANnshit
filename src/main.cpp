@@ -1306,7 +1306,7 @@ struct App {
     notice("No task actions are waiting for approval.");
   }
 
-  bool busy() const { return active >= 0 || confirming || working; }
+  bool busy() const { return active >= 0 || confirming || working || judging; }
 
   bool task_tool_on = false, model_tool_on = false;
   int extra_tools = 0;  // other ChatTool flags for the current reply
@@ -4942,16 +4942,77 @@ struct App {
     scene_open = true;
   }
 
+  // Turns since the last picture in this chat (all of them if there was none).
+  int turns_since_scene() {
+    int turns = 0;
+    for (size_t i = msgs.size(); i-- > 0;) {
+      if (msgs[i].role == Role::User) turns++;
+      else if (is_scene(msgs[i])) break;
+    }
+    return turns;
+  }
+
+  // The model itself reads the recent conversation and says whether the character just showed something, and what it
+  // looks like. This works from the meaning, not from particular words.
+  bool judging = false;
+  std::string judge_text;
+
+  void start_judge() {
+    std::string talk;
+    int n = 0;
+    for (size_t i = msgs.size(); i-- > 0 && n < 6;) {
+      if (msgs[i].role != Role::User && msgs[i].role != Role::Assistant) continue;
+      std::string who_ = msgs[i].role == Role::User ? "User" : (who().name.empty() ? "Character" : who().name);
+      talk = who_ + ": " + visible_text(msgs[i].text, false) + "\n" + talk;
+      n++;
+    }
+    judging = true;
+    judge_text.clear();
+    llm->generate(
+        "You read a roleplay conversation and decide whether the character's last message shows, hands over, sends or holds up "
+        "something the user could look at, such as a drawing, a photo or an object. If so, reply with one short visual description of it "
+        "in under 25 words, using details from the conversation. If not, reply with exactly NONE.",
+        {{Role::User, talk, 0, ""}}, false, 60);
+  }
+
+  void judge_done() {
+    judging = false;
+    std::string d = trim(judge_text);
+    judge_text.clear();
+    while (!d.empty() && (d.front() == '"' || d.front() == '[' || d.front() == '*')) d.erase(0, 1);
+    while (!d.empty() && (d.back() == '"' || d.back() == ']' || d.back() == '*')) d.pop_back();
+    if (d.rfind("Picture:", 0) == 0) d = trim(d.substr(8));
+    if (d.empty() || lower(d).rfind("none", 0) == 0 || d.size() > 200 || scene_chat || !plain_mode()) return;
+    start_scene(d);
+  }
+
   void scene_after(const std::string &raw) {
     if (!scene_turn) return;
     scene_turn = false;
-    if (!scene_open || scene_chat || !plain_mode()) return;
+    if (scene_chat || !plain_mode() || !scenes_on() || installed_for("image").empty()) return;
     std::string text = visible_text(raw, false);
-    std::string what = take_scene_tag(text);
-    if (!what.empty() && !scene_asked && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
-    if (what.empty()) what = scene_action(text);
-    if (what.empty() && scene_asked) what = asked_scene(last_ask(chat_ctx), text);
+    std::string what;
+    if (scene_open) {
+      what = take_scene_tag(text);
+      if (!what.empty() && !scene_asked && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
+      if (what.empty()) what = scene_action(text);
+    }
+    if (what.empty() && !stopped && llm->state() == LlmState::Ready &&
+        (scene_asked || (scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos)))
+      return start_judge();
+    if (what.empty() && scene_asked) {
+      // "Show me it" can refer to something the character said a few turns ago.
+      std::string before = text;
+      int n = 0;
+      for (size_t i = msgs.size(); i-- > 0 && n < 4;)
+        if (msgs[i].role == Role::Assistant) before += "\n" + msgs[i].text, n++;
+      what = asked_scene(last_ask(chat_ctx), before);
+    }
     if (what.empty()) return;
+    start_scene(what);
+  }
+
+  void start_scene(const std::string &what) {
     Persona &p = who();
     std::string people = p.name + ". " + p.desc + ". " + p.look + ". " + store.user_profile, recent, older;
     int seen = 0;
@@ -7312,6 +7373,7 @@ struct App {
           warm_chat();
           break;
         case LlmEvent::Failed:
+          judging = false;
           model_desc.clear();
           save_model = false;
           notice(e.text);
@@ -7329,7 +7391,9 @@ struct App {
           }
           break;
         case LlmEvent::Piece:
-          if (task_gen) {
+          if (judging) {
+            judge_text += e.text;
+          } else if (task_gen) {
             task_msgs.back().text += e.text;
           } else if (active >= 0 && (theming || coding)) {
             msgs[active].text += e.text;
@@ -7345,7 +7409,9 @@ struct App {
           }
           break;
         case LlmEvent::Done:
-          if (task_gen) {
+          if (judging) {
+            judge_done();
+          } else if (task_gen) {
             task_done(e.text);
           } else if (active >= 0 && coding) {
             std::string raw = msgs[active].text;
