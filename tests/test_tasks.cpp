@@ -973,6 +973,10 @@ static void test_persona() {
   CHECK(persona_request("How are you today?").empty() && persona_request("Use the other door").empty());
 
   std::string t = "Look at this!\n\n[Picture: a misty lake at dawn]";
+  std::string words = "qwen coder under 1.5 GB";
+  CHECK(take_size_limit(words) == 1500000000 && words == "qwen coder");
+  words = "tiny chat";
+  CHECK(take_size_limit(words) == 0 && words == "tiny chat");
   CHECK(tag_speaker("Nick", "[Earlier in this scene: hair: wet]\nhi") == "[Earlier in this scene: hair: wet]\n[Nick] hi");
   std::string r = "[Ivy]: Hello!\n[Nick] Hi back";
   strip_speakers(r, "Ivy", "Nick");

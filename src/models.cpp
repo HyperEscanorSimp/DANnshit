@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <regex>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -362,6 +363,44 @@ std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
   }
   if (files.empty()) error = repo + (dataset ? " has no files." : " has no .gguf files.");
   return files;
+}
+
+int64_t take_size_limit(std::string &words) {
+  static const std::regex limit("\\b(under|below|max|up to)\\s+(\\d+(\\.\\d+)?)\\s*(gb|mb)\\b", std::regex::icase);
+  std::smatch m;
+  if (!std::regex_search(words, m, limit)) return 0;
+  int64_t bytes = (int64_t)(std::atof(m[2].str().c_str()) * (lower(m[4].str()) == "gb" ? 1e9 : 1e6));
+  words = trim(m.prefix().str() + m.suffix().str());
+  return bytes;
+}
+
+std::vector<RepoHit> hf_search(const std::string &words, std::string &error) {
+  std::vector<RepoHit> hits;
+  std::string q, out;
+  for (unsigned char c : words) {
+    if (std::isalnum(c) || std::strchr("-._", c)) q += (char)c;
+    else {
+      char b[4];
+      std::snprintf(b, sizeof b, "%%%02X", c);
+      q += b;
+    }
+  }
+  if (fetch_url("https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=20&search=" + q, 20, out)) {
+    error = "Could not search Hugging Face: " + trim(out);
+    return hits;
+  }
+  try {
+    common_json j = common_json::parse(out);
+    for (size_t i = 0; i < j.size(); i++) {
+      std::string id = hf_repo_id(j[i].value("id", ""));
+      if (!id.empty()) hits.push_back({id, j[i].contains("downloads") ? j[i].at("downloads").get<int64_t>() : 0});
+    }
+  } catch (const std::exception &) {
+    error = "Unexpected response from Hugging Face.";
+    return {};
+  }
+  if (hits.empty()) error = "No GGUF models have \"" + words + "\" in their name. Try fewer words.";
+  return hits;
 }
 
 std::string hf_file_url(const std::string &repo, const std::string &path) {

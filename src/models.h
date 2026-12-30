@@ -37,6 +37,14 @@ std::string hf_repo_id(const std::string &s);
 // Lists the .gguf files in a public Hugging Face repository, or every file for "datasets/owner/name".
 std::vector<RepoFile> hf_list(const std::string &repo, std::string &error);
 std::string hf_file_url(const std::string &repo, const std::string &path);
+struct RepoHit {
+  std::string id;
+  int64_t downloads;
+};
+// Public GGUF repositories whose name matches `words`, most downloaded first.
+std::vector<RepoHit> hf_search(const std::string &words, std::string &error);
+// Takes a size limit such as "under 2gb" out of search words, returning it in bytes, or 0 for none.
+int64_t take_size_limit(std::string &words);
 std::string human_size(double bytes);
 
 // Finds a program on PATH, or "".

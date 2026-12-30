@@ -515,6 +515,13 @@ struct App {
   bool listing = false;
   std::string repo, repo_err;
   std::vector<RepoFile> repo_files;
+  // Repositories found by /hf search, each with the file that fits best.
+  struct Found {
+    std::string id, file;
+    int64_t size, downloads;
+  };
+  std::vector<Found> found_repos;
+  bool searching = false;
 
   // Pending PC action awaiting the user's confirmation.
   bool confirming = false;
@@ -7721,7 +7728,10 @@ struct App {
     if (listing && lister_done && !busy() && !task_id && !job) {
       lister.join();
       listing = false;
+      bool search = searching;
+      searching = false;
       if (!repo_err.empty()) notice(repo_err);
+      else if (search) show_found();
       else offer_repo_file();
     }
     if (picking && picker_done && !busy() && !task_id) {
@@ -8794,6 +8804,7 @@ struct App {
             for (auto &m : drawer_models) have |= base_name(m) == f;
             if (!have) run(std::string(kCatalog[i].name) + " " + kCatalog[i].size, "/download " + num(i));
           }
+          fill("Search Hugging Face", "/hf search ");
           fill("Hugging Face repo", "/hf ");
           fill("Download from link", "/download https://");
           run("Choose a file", "/model choose");
@@ -10240,9 +10251,59 @@ struct App {
   int repo_best = -1, repo_chat = -1;
   std::string repo_want;  // a file named in the /hf link, or "list"
 
+  void search_models(std::string words) {
+    int64_t max = take_size_limit(words);
+    std::string query;
+    std::istringstream in(words);
+    for (std::string w; in >> w;) {
+      std::string l = lower(w);
+      // Coding models are mostly named "coder".
+      query += (query.empty() ? "" : " ") + (l == "coding" || l == "code" || l == "programming" ? std::string("coder") : w);
+    }
+    if (query.empty()) return notice("Usage: /hf search <words> [under 2gb], for example /hf search qwen coder under 1gb");
+    repo_err.clear();
+    repo_files.clear();
+    found_repos.clear();
+    listing = searching = true;
+    lister_done = false;
+    Specs sp = read_specs(store.data_dir);
+    lister = std::thread([this, query, max, sp] {
+      auto hits = hf_search(query, repo_err);
+      time_t start = time(nullptr);
+      for (size_t i = 0; i < hits.size() && found_repos.size() < 6 && time(nullptr) - start < 60; i++) {
+        std::string err, why;
+        std::vector<RepoFile> files;
+        for (auto &f : hf_list(hits[i].id, err))
+          if (!max || f.size <= max) files.push_back(f);
+        int k = best_gguf(files, sp, why);
+        if (k >= 0) found_repos.push_back({hits[i].id, base_name(files[k].path), files[k].size, hits[i].downloads});
+      }
+      if (repo_err.empty() && found_repos.empty())
+        repo_err = "Found matches, but none has a file that fits this computer" + std::string(max ? " and your size limit." : ".");
+      lister_done = true;
+    });
+    notice("Searching Hugging Face for " + query + "... this can take up to a minute.");
+  }
+
+  void show_found() {
+    std::string o = "Models that fit this computer, most downloaded first:";
+    for (size_t i = 0; i < found_repos.size(); i++) {
+      const Found &f = found_repos[i];
+      o += "\n" + std::to_string(i + 1) + ". " + f.id + "\n   " + f.file + "  " + human_size((double)f.size) + ", " +
+           std::to_string(f.downloads) + " downloads";
+    }
+    choices.clear();
+    repo_chat = store.chat;
+    notice(o + "\nType a number to pick one.");
+  }
+
   void hf_command(const std::string &arg) {
-    if (listing) return notice("Still fetching the file list.");
+    if (listing) return notice("Still fetching from Hugging Face.");
     repo_chat = -1;
+    size_t first = arg.find(' ');
+    if (lower(arg.substr(0, first)) == "search") return search_models(first == std::string::npos ? "" : trim(arg.substr(first + 1)));
+    int hit = index_arg(arg, found_repos.size());
+    if (hit >= 0) return hf_command(std::string(found_repos[hit].id));
     int i = index_arg(arg, repo_files.size());
     if (i >= 0) return download_model(hf_file_url(repo, repo_files[i].path));
     if (lower(arg) == "list" || (arg.empty() && !repo_files.empty())) return list_repo_files("");
@@ -10261,6 +10322,7 @@ struct App {
     repo = id, repo_want = want, repo_best = -1;
     repo_err.clear();
     repo_files.clear();
+    found_repos.clear();
     listing = true;
     lister_done = false;
     lister = std::thread([this, id] {
@@ -10638,6 +10700,7 @@ struct App {
           "/download [n|url]  download and load a model\n"
           "/hf <owner/repo>   pick the best GGUF file in a Hugging Face repo for this computer\n"
           "/hf list           list that repo's files; /hf <n> downloads one\n"
+          "/hf search <words> [under 2gb]  find models that fit this computer\n"
           "/template [name]   choose the prompt format\n"
           "/tools [on|off]    allow or block PC actions\n"
           "/permissions       let some file actions run without asking\n"
@@ -11162,7 +11225,7 @@ struct App {
         {"/vision", {"download", "off", "remove-type", "type", "types"}},
         {"/remote", {"history", "key", "local", "newkey", "off", "tailscale"}},
         {"/backups", {"restore"}},
-        {"/hf", {"list"}},
+        {"/hf", {"list", "search"}},
         {"/code", {"accept", "ask", "close", "open", "reject", "save"}},
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
@@ -11345,9 +11408,9 @@ struct App {
       if (k >= 0) return offer_upgrade(k);
     }
     if (repo_chat >= 0) {
-      int k = repo_chat == store.chat && !listing ? index_arg(line, repo_files.size()) : -1;
+      int k = repo_chat == store.chat && !listing ? index_arg(line, found_repos.empty() ? repo_files.size() : found_repos.size()) : -1;
       repo_chat = -1;
-      if (k >= 0) return confirm_repo_file(k, "");
+      if (k >= 0) return found_repos.empty() ? confirm_repo_file(k, "") : hf_command(line);
     }
     if (!choices.empty()) {
       if (choice_chat == store.chat && index_arg(line, choices.size()) >= 0) return pick_choice(line);
