@@ -17,6 +17,12 @@ final class Engine {
 
   static native String load(byte[] path);
 
+  static native void setFormat(byte[] format);
+
+  static native String setPersona(byte[] name, byte[] desc, byte[] look);
+
+  static native boolean minorLike(byte[] text);
+
   static native void unload();
 
   static native void stop();

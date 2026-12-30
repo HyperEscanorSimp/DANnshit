@@ -2,13 +2,25 @@
 
 A small phone app for DAN. It works on its own and is separate from the desktop app: desktop installs and updates never download it. It has these modes:
 
-- **Phone** is where the app opens. It chats with a small model that runs on the phone itself, with no computer needed. The default model is LFM2 350M (about 230 MB). After that one-time download, chat works offline. You can paste an `https://` link to another `.gguf` model instead. Phone mode is plain chat only.
+- **Phone** is where the app opens. It chats with a small model that runs on the phone itself, with no computer needed. The default model is LFM2 350M (about 230 MB). After that one-time download, chat works offline. You can paste an `https://` link to another `.gguf` model instead. On Android, Phone mode also has chat commands and roleplay.
 - **Desktop** optionally chats with DAN running on your computer through its existing [remote access](../README.md#remote-access). Messages, replies and action confirmations are the same ones the remote web page shows.
 - **Images** (Android only) draws pictures on the phone from a text description.
 
 ## Pause menu
 
 The pause button at the top right opens the settings menu. **Resume** or the Android back button closes it. The menu holds the chat, image and sign-out options, plus settings for reply length, remembering chat history, text size and color. On Android it can also copy the chat, keep the screen on and check for updates.
+
+## Commands on Android
+
+Type `/help` in Phone mode for the list. It includes `/clear`, `/chat new`, `/copy`, `/retry`, `/draw`, `/update`, `/theme`, `/font`, `/status` and `/template`.
+
+`/hf owner/repo` (or a Hugging Face link) picks the GGUF chat model in that repository that best fits the phone's memory and free storage. `/hf list` shows every file and `/hf <n>` downloads one. `/models` lists installed models, `/model <n>` switches and `/model delete <n>` removes one. `/hf` only gets chat models and never changes the image models.
+
+## Roleplay on Android
+
+Open the pause menu and tap **Start roleplay**, or type `/rp` or `/chat only new`. Pick a preset or set your own character with `/persona name` and `/persona desc`. `/rp off` or **Leave roleplay** returns to the normal chat. Roleplay that mixes sexual content with minors is blocked.
+
+`/persona picture` attaches a picture from the gallery and `/persona generate` draws one. `/persona look` sets an appearance that is reused, with a fixed seed, for every picture of the character, including `/draw character <scene>`. Pictures are generated from text only under the usual image limits. A gallery picture is only displayed.
 
 ## Images on Android
 
@@ -96,6 +108,10 @@ java -cp mobile/build/nettest app.dan.mobile.ImageTest
 # Update checks.
 javac -d mobile/build/nettest $A/Net.java $A/Update.java mobile/tests/UpdateTest.java
 java -cp mobile/build/nettest app.dan.mobile.UpdateTest
+
+# Hugging Face lookup checks.
+javac -d mobile/build/nettest $A/Net.java $A/Hub.java $A/Images.java mobile/tests/HubTest.java
+java -cp mobile/build/nettest app.dan.mobile.HubTest
 
 # The iOS networking and engine code, with a Swift toolchain on Linux:
 H=mobile/build/host

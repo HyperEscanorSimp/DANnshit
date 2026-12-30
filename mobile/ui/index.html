@@ -55,6 +55,16 @@ progress{width:100%;accent-color:var(--a)}
 #optin label{font-size:14px;color:var(--b)}
 #optin input{width:auto;margin-right:6px}
 details{font-size:13px;color:var(--b)}
+#who{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--e);font-size:14px}
+#who img,#face{width:44px;height:44px;border-radius:50%;object-fit:cover;border:1px solid var(--a);flex:none}
+#who img.big{width:min(70vw,280px);height:min(70vw,280px);border-radius:10px}
+#who b{font-weight:normal;color:var(--h)}#who small{display:block;color:var(--c);font-size:12px}
+.opts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;white-space:normal}
+.opts button{font-size:13px;padding:6px 10px;text-align:left;overflow-wrap:anywhere}
+#rpbox{border:1px solid var(--a);padding:12px;display:flex;flex-direction:column;gap:8px}
+#rpbox p{margin:0;color:var(--b);font-size:13px}#rpbox .opts{margin:0}
+textarea{width:100%;background:#000;color:var(--a);border:1px solid var(--a);border-radius:12px;padding:10px 12px;font:inherit;font-size:14px;outline:none;resize:vertical}
+textarea::placeholder{color:var(--d)}#rpbox input{font-size:14px}#face{width:96px;height:96px;align-self:center}
 [hidden]{display:none!important}
 </style></head><body>
 <header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mImage" hidden>Images</button><button id="mRemote">Desktop</button><button id="more" aria-label="Pause menu and settings" title="Menu"><i></i><i></i></button></header>
@@ -71,7 +81,7 @@ details{font-size:13px;color:var(--b)}
 <div id="setup" class="panel" hidden>
 <p>Chat with DAN on this phone. No computer is needed. Download the model once, and after that chat works offline.</p>
 <button class="y" id="dl">Download model (230 MB)</button>
-<input id="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Or paste an https:// link to a .gguf" aria-label="Model link">
+<input id="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Or paste owner/repo or a .gguf link" aria-label="Model link">
 <progress id="bar" max="1" value="0" hidden></progress>
 <button id="cancel" hidden>Cancel download</button>
 <p class="err" id="serr"></p>
@@ -90,6 +100,7 @@ details{font-size:13px;color:var(--b)}
 <form id="draw" hidden><input id="prompt" maxlength="400" autocomplete="off" enterkeyhint="go" placeholder="Describe an image..." aria-label="Image description">
 <button class="y" id="dbtn">Draw</button></form>
 
+<div id="who" hidden><img id="ava" alt="Character picture" hidden><div><b id="wname"></b><small>Roleplay · /rp off to leave</small></div></div>
 <div id="log" hidden></div>
 <div id="confirm" hidden><div class="n">Allow this action?</div><pre id="ctext"></pre>
 <button class="y" id="yes">Allow</button><button id="no">Cancel</button></div>
@@ -104,6 +115,14 @@ details{font-size:13px;color:var(--b)}
 <div id="optin" hidden><p>Adult mode downloads DreamShaper 8 LCM (1.6 GB). It draws fictional adults from text only. Prompts about minors or real people are blocked, and only a fixed list of words is accepted.</p>
 <label><input type="checkbox" id="iagree">I am 21 or older and want adult content.</label>
 <button id="iyes" disabled>Turn on adult mode</button><button id="ino">Cancel</button></div>
+<div id="rpbox" hidden><img id="face" alt="Character picture" hidden>
+<p>Pick a character or write your own.</p><div class="opts" id="presets"></div>
+<input id="rname" maxlength="60" placeholder="Character name" aria-label="Character name">
+<textarea id="rdesc" rows="4" maxlength="1200" placeholder="Who they are and how they talk" aria-label="Character description"></textarea>
+<textarea id="rlook" rows="2" maxlength="200" placeholder="Appearance, reused for every picture" aria-label="Appearance"></textarea>
+<button id="rgo" class="y">Start roleplay</button>
+<div class="opts"><button id="rpick">Choose picture</button><button id="rgen">Generate picture</button><button id="rdel">Remove picture</button></div>
+<button id="rback">Back</button></div>
 <div id="menu"></div>
 <p id="about"></p>
 </div></div>
@@ -118,16 +137,17 @@ function call(op,args){return new Promise((ok,no)=>{const id=++seq;calls[id]={ok
 if(window.DANNative)DANNative.post(m);else webkit.messageHandlers.dan.postMessage(m)})}
 window.danReply=r=>{const c=calls[r.id];delete calls[r.id];if(c)r.error?c.no(r.error):c.ok(r.data||{})};
 window.danEvent=e=>{
+if(e.type=='progress'&&hasModel){note=e.done<0?'Connection lost. Retrying...':'Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB · /cancel';render();return}
 if(e.type=='progress'){if(e.done<0){$('serr').textContent='Connection lost. Retrying...';return}const f=e.total>0?e.done/e.total:0;$('bar').value=f;$('serr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
 if(e.type=='piece'&&busy){raw+=e.text;hist[hist.length-1]=clean(raw);render()}
 if(e.type=='imageDownload'){if(e.done<0){$('ierr').textContent='Connection lost. Retrying...';return}$('ibar').value=e.total>0?e.done/e.total:0;$('ierr').textContent='Downloading '+Math.round(e.done/1e6)+(e.total>0?' of '+Math.round(e.total/1e6):'')+' MB'}
-if(e.type=='drawing'&&drawing&&!dstop){dtext=stage(e);$('ierr').textContent=dtext}
+if(e.type=='drawing'&&drawing&&!dstop){dtext=stage(e);$('ierr').textContent=dtext;if(S.mode=='phone'){note=dtext;render()}}
 if(e.type=='hidden'){hidden=true;clearTimeout(timer)}
 if(e.type=='shown'){hidden=false;tick()}};
 
 let S={mode:'phone',addr:'',hist:[]},tok='',hist=[],raw='',busy=false,halted=false,loaded=false,hasModel=false,dl=false;
 let remote=[],rstatus='',cid=0,timer=0,note='',last='',hidden=false,gen=0;
-const save=()=>call('save',{state:JSON.stringify(Object.assign(S,{hist:S.forget?[]:hist}))}).catch(()=>{});
+const save=()=>call('save',{state:JSON.stringify(Object.assign(S,{hist:S.forget?[]:hist,other:S.forget?[]:other}))}).catch(()=>{});
 
 function clean(t){t=t.replace(/<think>[\s\S]*?(<\/think>|$)/g,'');const i=t.indexOf('</think>');if(i>=0)t=t.slice(i+8);return t.trim()}
 
@@ -153,16 +173,16 @@ function view(){const R=S.mode=='remote',I=S.mode=='image',chat=I?false:R?!!tok:
 $('mRemote').className=R?'on':'';$('mPhone').className=S.mode=='phone'?'on':'';$('mImage').className=I?'on':'';
 pics();
 $('login').hidden=!(R&&!tok);$('setup').hidden=!(S.mode=='phone'&&!hasModel);if(!$('pause').hidden)fillMenu();
-for(const i of['log','status','send'])$(i).hidden=!chat;$('confirm').hidden=true;last='';$('log').textContent='';
+for(const i of['log','status','send'])$(i).hidden=!chat;$('confirm').hidden=true;last='';who();$('log').textContent='';
 if(chat)render()}
 
 function render(){const R=S.mode=='remote';if(S.mode=='image'||(R?!tok:!hasModel))return;
-const list=R?remote:hist.map((t,i)=>({r:i%2?'a':'u',t})).filter(m=>m.t);
+const list=R?remote:withNotes();
 const k=JSON.stringify(list);
 if(k!=last){const L=$('log'),end=!last||L.scrollHeight-L.scrollTop-L.clientHeight<80;last=k;L.textContent='';
-for(const m of list){const d=document.createElement('div');d.className='m '+m.r;d.textContent=m.t;L.appendChild(d)}if(end)L.scrollTop=L.scrollHeight}
+for(const m of list){const d=document.createElement('div');d.className='m '+m.r;d.textContent=m.t;if(m.o)d.appendChild(options(m.o));L.appendChild(d)}if(end)L.scrollTop=L.scrollHeight}
 $('confirm').hidden=!(R&&cid);
-$('status').textContent=note||(R?rstatus:busy?(loaded?'thinking...':'loading model...'):'on this phone');
+$('status').textContent=note||(R?rstatus:busy?(loaded?'thinking...':'loading model...'):idle());
 $('sbtn').textContent=!R&&busy?'Stop':'Send'}
 
 function mode(m){S.mode=m;note='';$('optin').hidden=true;save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
@@ -176,10 +196,10 @@ let ver='',upd=null,updBusy=false;
 const pick=(l,v)=>l.find(o=>o[0]==v)||l[0];
 function apply(){$('log').style.fontSize=(SIZES.find(o=>o[0]==S.size)||SIZES[1])[0]+'px';document.documentElement.dataset.theme=pick(THEMES,S.theme)[0]}
 function say(t){$('mnote').textContent=t||''}
-function closeMenu(){$('pause').hidden=true;$('optin').hidden=true;$('menu').hidden=false;say('')}
-window.danBack=()=>{if($('pause').hidden)return false;if(!$('optin').hidden){hideOptin();return true}closeMenu();return true};
+function closeMenu(){$('pause').hidden=true;$('optin').hidden=true;$('rpbox').hidden=true;$('menu').hidden=false;say('')}
+window.danBack=()=>{if($('pause').hidden)return false;if(!$('optin').hidden||!$('rpbox').hidden){hideOptin();return true}closeMenu();return true};
 document.addEventListener('keydown',e=>{if(e.key=='Escape')danBack()});
-function hideOptin(){$('optin').hidden=true;$('menu').hidden=false}
+function hideOptin(){$('optin').hidden=true;$('rpbox').hidden=true;$('menu').hidden=false}
 $('resume').onclick=closeMenu;
 $('more').onclick=()=>{if(document.activeElement)document.activeElement.blur();say('');hideOptin();fillMenu();$('pause').hidden=false;$('pause').scrollTop=0;
 $('about').textContent=ver?'DAN '+ver:'DAN';
@@ -195,17 +215,21 @@ add(t,()=>{S[k]=l[(i+1)%l.length][0];apply();save();fillMenu()},{v:l[i][1]})};
 const chatText=S.mode=='remote'?(tok?remote.map(m=>(m.r=='u'?'> ':'')+m.t).join('\n\n'):''):S.mode=='phone'&&hasModel?hist.map((t,i)=>(i%2?'':'> ')+t).join('\n\n'):'';
 
 head('Chat');
-if(hasModel)add('New chat',()=>{if(busy)return say('Stop the reply first.');hist=[];save();closeMenu();mode('phone')});
+if(hasModel)add('New chat',()=>{if(busy)return say('Stop the reply first.');if(S.rp)leaveRp();hist=[];notes=[];save();closeMenu();mode('phone')});
 if(ver&&chatText)add('Copy chat',async()=>{await call('copy',{text:chatText});say('Chat copied.')});
 cycle('Reply length',REPLIES,'reply','');
 add('Remember chat',()=>{S.forget=!S.forget;save();fillMenu();if(S.forget)say('Chat history is cleared when DAN closes.')},{v:S.forget?'Off':'On'});
+if(hasModel&&ver)add('Models',()=>{if(busy)return say('Stop the reply first.');closeMenu();mode('phone');command('/models')},{v:activeName().slice(0,16)});
 if(hasModel)add('Remove chat model',async()=>{if(busy)return say('Stop the reply first.');if(drawing)return say('Wait for the image to finish.');
-await call('removeModel');hasModel=loaded=false;closeMenu();view()},{sure:true});
+const r=await call('removeModel');loaded=false;if(r.list)setModels(r);else hasModel=false;closeMenu();view()},{sure:true});
+if(hasModel&&ver){head('Roleplay');
+add(S.rp?'Edit character':'Start roleplay',()=>{if(busy)return say('Stop the reply first.');openRp()});
+if(S.rp)add('Leave roleplay',()=>{if(busy)return say('Stop the reply first.');leaveRp();closeMenu();mode('phone')})}
 
 if(I&&I.supported){head('Images');const off=idl||drawing;
 add(I.adult?'Turn off adult mode':'Adult mode...',async()=>{if(I.adult){await setAdult(false);fillMenu();say('Adult mode is off.')}
 else{$('iagree').checked=false;$('iyes').disabled=true;$('menu').hidden=true;$('optin').hidden=false;$('pause').scrollTop=0}},{v:I.adult?'On':'Off',off});
-if(I.stored)add('Remove image models',async()=>{I=await call('imageRemove');$('ierr').textContent='';closeMenu();pics()},{sure:true,off});
+if(I.stored)add('Remove image models',async()=>{I=await call('imageRemove');refreshP();$('ierr').textContent='';closeMenu();pics()},{sure:true,off});
 if(off){const n=document.createElement('p');n.className='err';n.style.cssText='margin:0;font-size:13px';n.textContent='Available when the current image task ends.';M.appendChild(n)}}
 
 head('Display');
@@ -232,21 +256,28 @@ catch(x){$('lerr').textContent=x||'Could not sign in.'}finally{$('go').disabled=
 $('send').onsubmit=async e=>{e.preventDefault();
 if(S.mode=='phone'&&busy){halted=true;return call('stop')}
 const t=$('msg').value.trim();if(!t)return;
+if(S.mode=='phone'&&ver&&t[0]=='/'){$('msg').value='';return command(t)}
 if(S.mode=='phone'&&drawing)return flash('Wait for the image to finish.');
 if(S.mode=='remote'){try{const j=await api('/api/send',{text:t});$('msg').value='';if(j.queued)flash('Queued.');tick()}catch(x){if(x)flash(x)}return}
-$('msg').value='';busy=true;halted=false;raw='';hist.push(t,'');render();
-try{if(!loaded){await call('load');loaded=true;render()}if(!halted){const turns=hist.slice(0,-1);turns[turns.length-1]+=pick(REPLIES,S.reply)[2]||'';await call('chat',{turns})}}
-catch(x){flash(x)}
-busy=false;if(!hist[hist.length-1])hist[hist.length-1]='(no reply)';if(hist.length>40)hist=hist.slice(-40);save();render()};
+$('msg').value='';await ask(t)};
+async function ask(t){busy=true;halted=false;raw='';hist.push(t,'');render();
+try{if(!loaded){await call('load');loaded=true;render()}if(!halted){const turns=hist.slice(0,-1);turns[turns.length-1]+=pick(REPLIES,S.reply)[2]||'';await call('chat',{turns,rp:!!S.rp})}}
+catch(x){if(String(x).startsWith('Blocked')){hist.splice(-2,2);busy=false;tell(x);save();return}flash(x)}
+busy=false;if(!hist[hist.length-1])hist[hist.length-1]='(no reply)';if(hist.length>40){hist=hist.slice(-40);notes=[]}save();render()}
 
 async function decide(yes){try{await api('/api/confirm',{id:cid,yes})}catch(x){if(x)flash(x)}tick()}
 $('yes').onclick=()=>decide(true);$('no').onclick=()=>decide(false);
 
 function downloading(on){dl=on;$('dl').hidden=on;$('url').hidden=on;$('bar').hidden=!on;$('cancel').hidden=!on}
 $('dl').onclick=async()=>{const u=$('url').value.trim()||MODEL;$('serr').textContent='';
+if(ver&&u&&!/\.gguf([?#].*)?$/i.test(u)){try{$('serr').textContent='Looking up...';const r=await call('hf',{repo:u});
+if(r.best<0)return $('serr').textContent='None of its models fit this phone.';
+const f=r.files[r.best];$('bar').value=0;downloading(true);$('serr').textContent='Downloading '+f.path+'...';
+try{setModels(await call('hfGet',{repo:r.repo,i:r.best}));loaded=true;$('url').value='';$('serr').textContent='';downloading(false);view()}
+catch(x){downloading(false);$('serr').textContent=x}}catch(x){$('serr').textContent=x}return}
 if(!/^https:\/\/[^/?#]+\/[^?#]*\.gguf([?#].*)?$/i.test(u))return $('serr').textContent='Use an https:// link to a .gguf file.';
 $('bar').value=0;downloading(true);$('serr').textContent='Starting download...';
-try{await call('download',{url:u});hasModel=true;loaded=false;$('url').value='';$('serr').textContent='';downloading(false);view()}
+try{const r=await call('download',{url:u});hasModel=true;loaded=false;if(r.list){setModels(r);loaded=true}$('url').value='';$('serr').textContent='';downloading(false);view()}
 catch(x){downloading(false);$('serr').textContent=x}};
 $('cancel').onclick=()=>call('cancelDownload');
 
@@ -264,7 +295,7 @@ $('iwords').hidden=!I.adult;$('iwordlist').textContent=I.words||'';$('dbtn').tex
 async function getImageModel(){idl=true;$('ibar').value=0;$('ierr').textContent='Starting download...';pics();
 try{I=await call('imageDownload');$('ierr').textContent=''}catch(x){$('ierr').textContent=x}idl=false;pics()}
 async function setAdult(on){hideOptin();$('ierr').textContent='';
-try{I=await call('imageAdult',{on});$('prompt').value='';pics();if(on){closeMenu();mode('image')}if(on&&!I.ready)getImageModel()}catch(x){say(x)}}
+try{I=await call('imageAdult',{on});refreshP();$('prompt').value='';pics();if(on){closeMenu();mode('image')}if(on&&!I.ready)getImageModel()}catch(x){say(x)}}
 $('idl').onclick=getImageModel;$('icancel').onclick=()=>call('imageCancel');
 $('iagree').onchange=()=>$('iyes').disabled=!$('iagree').checked;
 $('iyes').onclick=()=>{if($('iagree').checked)setAdult(true)};$('ino').onclick=hideOptin;
@@ -272,12 +303,185 @@ $('isave').onclick=async()=>{try{await call('imageSave');$('ierr').textContent='
 $('draw').onsubmit=async e=>{e.preventDefault();
 if(drawing){dstop=true;$('ierr').textContent='Stopping...';return call('drawStop')}
 const t=$('prompt').value.trim();if(!t)return;if(busy){$('ierr').textContent='Wait for the reply to finish.';return}
+await paint({prompt:t})};
+async function paint(args){if(drawing)return 'An image is already being drawn.';
 drawing=true;dstop=false;dtext='Starting...';t0=Date.now();$('ierr').textContent=dtext;pics();
 clock=setInterval(()=>{if(!dstop)$('ierr').textContent=dtext+' '+Math.round((Date.now()-t0)/1000)+'s'},1000);
-try{const r=await call('draw',{prompt:t});I.image=r.image;$('ierr').textContent='Done in '+Math.max(1,Math.round((Date.now()-t0)/1000))+'s.'}
-catch(x){$('ierr').textContent=x}
-clearInterval(clock);drawing=false;pics()};
+let err='';try{const r=await call('draw',args);I.image=r.image;$('ierr').textContent='Done in '+Math.max(1,Math.round((Date.now()-t0)/1000))+'s.'}
+catch(x){$('ierr').textContent=err=x}
+clearInterval(clock);drawing=false;pics();return err}
+
+
+// Chat commands and roleplay (Android).
+let M={list:[],format:'auto'},P={name:'',desc:'',look:''},other=[],notes=[],R=null,getting=false,working=false;
+const PRESETS=[['friend','Friendly companion','Sam','A warm, easygoing friend who listens closely, asks thoughtful questions and shares encouragement.','friendly adult with short brown hair and a green sweater, warm smile'],
+['tutor','Patient tutor','Ms. Rivera','A patient tutor who explains ideas step by step with simple examples and checks that the learner follows.','kind woman with curly black hair and round glasses in a library'],
+['coach','Motivational coach','Coach Max','An upbeat coach who helps set goals, breaks them into small steps and keeps the mood energetic.','athletic man with a shaved head and a red tracksuit, energetic smile'],
+['storyteller','Storyteller','Old Bram','A wise old storyteller who speaks in vivid, imaginative language and loves a good tale.','old man with a long white beard and a brown hooded cloak by a fireplace'],
+['comedian','Comedian','Jinx','A playful comedian with quick, good-natured jokes and a light touch.','cheerful comedian with messy orange hair and a purple jacket holding a microphone'],
+['detective','Detective','Inspector Hale','A sharp, observant detective who reasons carefully, notices details and speaks with dry wit.','detective with grey eyes in a tan trench coat and fedora on a rainy street']];
+const FORMATS='auto chatml llama3 llama2 mistral gemma gemma4 phi3 zephyr alpaca vicuna'.split(' ');
+const HELP=`/hf owner/repo or link - get a GGUF chat model
+/hf list - files in that repo
+/hf <n> - download file n
+/models - installed models
+/model <n> - switch model
+/model delete <n> - remove a model
+/download <link> - get a .gguf by link
+/cancel - stop a download
+/template <name> - set the prompt format
+/clear - clear this chat
+/chat new - start a new chat
+/copy [n|all] - copy a reply or the chat
+/retry - answer again
+/draw <description> - draw an image
+/draw character [scene] - draw your character
+/rp - start roleplay; /rp off leaves
+/persona name|desc|look <text>
+/persona preset <name>
+/persona picture|generate|remove
+/update - check for an app update
+/theme green|amber|ice
+/font small|medium|large|xl
+/settings - open the menu
+/status - version and storage`;
+const size=b=>b>=1e9?(b/1e9).toFixed(1)+' GB':Math.max(1,Math.round(b/1e6))+' MB';
+const activeName=()=>(M.list.find(m=>m.on)||{name:''}).name;
+function idle(){if(!ver)return 'on this phone';return (activeName()||'on this phone')+' · /help'}
+function setModels(r){M=r;hasModel=r.list.length>0;render()}
+function withNotes(){const out=[];let k=0;const put=i=>{while(k<notes.length&&notes[k].at<=i)out.push(notes[k++])};
+hist.forEach((t,i)=>{put(i);if(t)out.push({r:i%2?'a':'u',t})});put(1e9);return out}
+function tell(t,o){const n={at:hist.length,r:'n',t};if(o&&o.length)n.o=o;notes.push(n);if(notes.length>30)notes.shift();render();$('log').scrollTop=$('log').scrollHeight;return n}
+function options(o){const d=document.createElement('div');d.className='opts';
+for(const [label,cmd] of o){const b=document.createElement('button');b.textContent=label;b.onclick=()=>{if(busy)return flash('Stop the reply first.');command(cmd)};d.appendChild(b)}return d}
+function num(a,n){return /^\d+$/.test(a)&&+a>=1&&+a<=n?+a-1:-1}
+
+function who(){const on=S.mode=='phone'&&hasModel&&!!S.rp;$('who').hidden=!on;
+$('msg').placeholder=on?'Talk to '+(P.name||'your character')+'...':'Ask anything...';
+$('wname').textContent=P.name||'Character';
+for(const i of['ava','face']){$(i).hidden=!P.image;if(P.image)$(i).src=P.image;else $(i).removeAttribute('src')}
+$('rdel').hidden=!P.image;$('rgen').hidden=!(I&&I.supported)}
+$('ava').onclick=()=>$('ava').classList.toggle('big');
+function refreshP(){if(ver)call('personaState').then(p=>{P=p;who()}).catch(()=>{})}
+function swap(){[hist,other]=[other,hist];notes=[];S.rp=!S.rp;$('ava').classList.remove('big');save();who();render()}
+function leaveRp(){if(S.rp)swap()}
+function enterRp(fresh){if(!S.rp)swap();if(fresh){hist=[];notes=[];save();render()}}
+async function setP(c,fresh){if(drawing)throw 'Wait for the image to finish.';
+P=await call('persona',{name:c.name||'',desc:c.desc||'',look:c.look||'',fresh:!!fresh});who()}
+const presetOf=q=>PRESETS.find(p=>[p[0],p[1],p[2]].some(x=>x.toLowerCase()==q.toLowerCase()));
+const fromPreset=p=>({name:p[2],desc:p[3],look:p[4]});
+const presetOpts=()=>PRESETS.map(p=>[p[1],'/persona preset '+p[0]]);
+function fillRp(c){$('rname').value=c.name||'';$('rdesc').value=c.desc||'';$('rlook').value=c.look||''}
+function openRp(){if($('pause').hidden)$('more').onclick();fillRp(P);say('');
+$('rgo').textContent=S.rp?'Save character':'Start roleplay';$('menu').hidden=true;$('rpbox').hidden=false;$('pause').scrollTop=0;who()}
+$('presets').append(...options(PRESETS.map(p=>[p[1],p[0]])).children);
+[...$('presets').querySelectorAll('button')].forEach((b,i)=>b.onclick=()=>{fillRp(fromPreset(PRESETS[i]))});
+async function keepRp(){const c={name:$('rname').value.trim(),desc:$('rdesc').value.trim(),look:$('rlook').value.trim()};
+if(!c.name&&!c.desc)throw 'Pick a preset or enter a name or description.';
+const fresh=c.name!=(P.name||'')&&!!(P.name||P.desc);await setP(c,fresh);enterRp(fresh);return c}
+const rpDo=f=>async()=>{say('');try{await f()}catch(x){say(x)}};
+$('rgo').onclick=rpDo(async()=>{await keepRp();closeMenu();mode('phone')});
+$('rpick').onclick=rpDo(async()=>{await keepRp();await pickFace()});
+$('rgen').onclick=rpDo(async()=>{await keepRp();if(!P.look)throw 'Describe their appearance first.';closeMenu();mode('phone');command('/persona generate')});
+$('rdel').onclick=rpDo(async()=>{P=await call('avatarRemove');who()});
+$('rback').onclick=()=>{say('');hideOptin();fillMenu()};
+async function pickFace(){const r=await call('avatarPick');if(r.image){P=r;who();return true}return false}
+
+async function fetchModel(op,args,name){if(getting||dl)return tell('A download is already running. /cancel stops it.');
+getting=true;tell('Getting '+name+'... You can keep chatting. /cancel stops the download.');
+try{setModels(await call(op,args));loaded=true;note='';tell('Now using '+activeName()+'.')}
+catch(x){note='';loaded=false;tell(x)}getting=false;render()}
+function listRepo(why){if(!R)return tell('Look up a repository first with /hf owner/repo.');
+tell(R.repo+':'+(why?'\n'+why:'')+'\n'+R.files.map((f,i)=>(i+1)+'. '+f.path+'  '+size(f.bytes)+(i==R.best?'  (best fit)':'')+(f.have?'  (installed)':'')+(f.why?'  ('+f.why+')':'')).join('\n')+'\n/hf <n> downloads one.',
+R.files.map((f,i)=>f.why?null:[(i+1)+'. '+f.path.split('/').pop(),'/hf '+(i+1)]).filter(Boolean).slice(0,12))}
+function getRepo(i){const f=R.files[i];if(f.why)return tell("Can't use "+f.path+': '+f.why+'.');fetchModel('hfGet',{repo:R.repo,i},f.path+' ('+size(f.bytes)+')')}
+function offer(i,why){const f=R.files[i];if(f.why)return listRepo(f.path+': '+f.why+'.');
+const o=[[f.have?'Switch':'Download','/hf '+(i+1)]];if(R.files.length>1)o.push(['Other files','/hf list']);
+tell((why||'Use this chat model?')+'\n'+f.path+'  '+size(f.bytes)+'\nFrom huggingface.co/'+R.repo+'\n/hf '+(i+1)+' confirms.',o)}
+async function hf(a){const l=a.toLowerCase();
+if(l=='list'||(!a&&R))return listRepo();
+if(!a)return tell('Usage: /hf owner/repo, for example /hf unsloth/Qwen3-0.6B-GGUF',[['Try Qwen3 0.6B','/hf unsloth/Qwen3-0.6B-GGUF']]);
+if(/^\d+$/.test(a)){if(!R)return tell('Look up a repository first with /hf owner/repo.');const i=num(a,R.files.length);return i<0?tell('Pick a number from 1 to '+R.files.length+'.'):getRepo(i)}
+const list=/\s+list$/i.test(a),q=a.replace(/\s+list$/i,'');const n=tell('Looking up '+q+'...');
+try{R=await call('hf',{repo:q})}finally{notes=notes.filter(x=>x!=n)}
+if(list)return listRepo();if(R.want>=0)return offer(R.want);
+if(R.best<0)return listRepo('None of these fit this phone (limit '+size(R.limit)+').');
+offer(R.best,'Best fit for this phone:')}
+async function models(a){setModels(await call('models'));const L=M.list;
+if(!a||a=='list')return tell('Models:\n'+L.map((m,i)=>(i+1)+'. '+m.name+'  '+size(m.bytes)+(m.on?'  (in use)':'')).join('\n')+'\n/model <n> switches, /model delete <n> removes, /hf gets another.',
+L.map((m,i)=>m.on?null:['Use '+m.name,'/model '+(i+1)]).filter(Boolean));
+const d=/^(delete|remove|rm)\s+(\S+)$/i.exec(a),q=d?d[2]:a;let i=num(q,L.length);
+if(i<0&&!/^\d+$/.test(q)){const h=L.filter(m=>m.name.toLowerCase().includes(q.toLowerCase()));if(h.length==1)i=L.indexOf(h[0])}
+if(i<0)return tell('No such model. /models lists them.');if(drawing)return tell('Wait for the image to finish.');
+if(d){const was=L[i].on;setModels(await call('deleteModel',{model:L[i].id}));if(was)loaded=false;if(!hasModel)return view();return tell('Removed '+L[i].name+'.'+(was?' Now using '+activeName()+'.':''))}
+note='Loading '+L[i].name+'...';render();loaded=false;
+try{setModels(await call('useModel',{model:L[i].id}));loaded=true}finally{note=''}tell('Now using '+activeName()+'.')}
+
+async function drawCmd(args){if(!I||!I.supported)return tell('Image generation is not available on this phone.');
+if(drawing)return tell('An image is already being drawn.');
+if(!I.ready){mode('image');$('ierr').textContent='Download the image model first.';if(!args.character)$('prompt').value=args.prompt;return}
+if(!args.avatar){mode('image');$('prompt').value=args.character?'':args.prompt;working=false;return paint(args)}
+tell('Drawing '+(P.name||'the character')+'...');working=false;const err=await paint(args);note='';
+if(err)return tell(err+(I.adult?' In adult mode, /persona look must use only the Allowed words from the Images tab.':''));
+P=await call('personaState');who();tell('Picture updated.')}
+
+async function persona(a){const [sub,...rest]=a.split(/\s+/),k=sub.toLowerCase(),v=a.slice(sub.length).trim();
+if(!k||k=='show')return tell((P.name||P.desc?(P.name||'(no name)')+'\n'+(P.desc||'')+(P.look?'\nAppearance: '+P.look:''):'No character yet.')+'\n/persona name|desc|look <text>, /persona preset <name>, /persona picture, /persona generate, /persona edit',
+[['Edit','/persona edit'],...presetOpts()]);
+if(k=='edit')return openRp();
+if(k=='preset'||k=='presets'){const p=presetOf(v);if(!p)return tell('Presets: '+PRESETS.map(p=>p[0]).join(', '),presetOpts());
+await setP(fromPreset(p),true);enterRp(true);return tell('Roleplaying with '+P.name+'.')}
+if(k=='name'||k=='desc'||k=='description'||k=='look'||k=='appearance'){const f={description:'desc',appearance:'look'}[k]||k;
+if(!v)return tell('Usage: /persona '+f+' <text>');if(f=='look'&&!P.name&&!P.desc)return tell('Set /persona name first.');
+await setP(Object.assign({},P,{[f]:v}));enterRp();return tell({name:'Name',desc:'Description',look:'Appearance'}[f]+' saved.')}
+if(k=='reset'){await setP({},true);if(S.rp){hist=[];swap();other=[];save()}return tell('Character cleared.')}
+if(['picture','upload','generate','remove'].includes(k)){if(!P.name&&!P.desc)return tell('Start a character first with /rp.');enterRp();
+if(k=='generate')return drawCmd({prompt:v,character:true,avatar:true});
+if(k=='remove'||v=='remove'){P=await call('avatarRemove');who();return tell('Picture removed.')}
+if(await pickFace())tell('Picture updated.');return}
+tell('Usage: /persona name|desc|look|preset|picture|generate|remove|reset')}
+
+async function rp(a){const l=a.toLowerCase();
+if(['off','exit','leave','stop','end'].includes(l)){if(!S.rp)return tell('Roleplay is already off.');leaveRp();return tell('Left roleplay.')}
+if(presetOf(a))return persona('preset '+a);
+if(P.name||P.desc){if(l=='new')enterRp(true);else enterRp();return tell('Roleplaying with '+(P.name||'your character')+'.',[['Edit character','/persona edit']])}
+tell('Choose a character, or write your own with /persona name and /persona desc.',[...presetOpts(),['Custom','/persona edit']])}
+
+const DESKTOP='addon addons attach audio background backup backups brave click code custom doubleclick edit exit files find foreground forget gpu listen memory music notify now optimize peer peers permission permissions profile queue quit remember remote save sfx skill skills sound speak split suggest task tasks tools upgrade upload video vision voice web workflow workflows'.split(' ');
+async function command(t){if(working)return flash('One moment...');
+const sp=t.search(/\s/),c=(sp<0?t:t.slice(0,sp)).slice(1).toLowerCase(),a=sp<0?'':t.slice(sp).trim(),l=a.toLowerCase();
+working=true;let again='';
+try{switch(c){
+case 'help':case '?':case 'commands':tell(HELP);break;
+case 'hf':await hf(a);break;
+case 'model':case 'models':await models(a);break;
+case 'download':if(!a)tell('Usage: /download https://.../model.gguf, or /hf owner/repo');else if(/^https:\/\/[^?#]+\.gguf([?#].*)?$/i.test(a)&&!/huggingface\.co|hf\.co/i.test(a))fetchModel('download',{url:a},a);else await hf(a);break;
+case 'cancel':if(getting)await call('cancelDownload');else tell('No download is running.');break;
+case 'template':if(!FORMATS.includes(l)){tell('Prompt format: '+M.format+'\nChoose with /template <name>: '+FORMATS.join(' '));break}
+if(drawing){tell('Wait for the image to finish.');break}setModels(await call('format',{format:l}));loaded=false;tell('Prompt format set to '+l+'.');break;
+case 'clear':hist=[];notes=[];save();render();break;
+case 'new':leaveRp();hist=[];notes=[];save();render();tell('New chat.');break;
+case 'chat':case 'chats':
+if(l=='new'){leaveRp();hist=[];notes=[];save();render();tell('New chat.')}
+else if(l=='only new')await rp('new');else if(l=='only'||l=='only on')await rp('');else if(l=='only off')await rp('off');
+else tell('Usage: /chat new, or /chat only new for roleplay.');break;
+case 'copy':{let x;if(l=='all')x=hist.map((h,i)=>(i%2?'':'> ')+h).join('\n\n');
+else{const n=a?num(a,hist.length/2):0;x=n<0?'':hist[hist.length-1-2*n]}
+if(!x){tell('There is no such reply to copy.');break}await call('copy',{text:x});tell(l=='all'?'Copied the chat.':'Copied the reply.');break}
+case 'retry':if(!hist.length){tell('There is no message to retry.');break}if(drawing){tell('Wait for the image to finish.');break}again=hist[hist.length-2];hist.splice(-2,2);break;
+case 'draw':case 'image':if(S.rp&&/^(character|scene)(\s|$)/i.test(a))await drawCmd({prompt:a.replace(/^\S+\s*/,''),character:true});
+else if(!a)mode('image');else await drawCmd({prompt:a});break;
+case 'update':$('more').onclick();$('pause').scrollTop=$('pause').scrollHeight;await update();break;
+case 'rp':case 'roleplay':await rp(a);break;
+case 'persona':case 'character':case 'personality':await persona(a);break;
+case 'theme':case 'style':if(!THEMES.some(o=>o[0]==l)){tell('Usage: /theme green|amber|ice');break}S.theme=l;apply();save();break;
+case 'font':{const i=['small','medium','large','xl'].indexOf(l);if(i<0){tell('Usage: /font small|medium|large|xl');break}S.size=SIZES[i][0];apply();save();break}
+case 'settings':case 'menu':$('more').onclick();break;
+case 'status':{const r=await call('storage');tell('DAN '+ver+'\nModel: '+activeName()+'\nModels use '+size(r.bytes)+(S.rp?'\nRoleplay: '+(P.name||'on'):''));break}
+default:tell(DESKTOP.includes(c)?'/'+c+' is only available in the desktop app. /help lists the commands here.':'Unknown command /'+c+'. Type /help to see the commands.')}
+}catch(x){tell(String(x||'Something went wrong.'))}
+working=false;render();if(again)await ask(again)}
 
 (async()=>{const i=await call('init');I=i.images||null;$('mImage').hidden=!I;try{Object.assign(S,JSON.parse(i.state||'{}'))}catch(e){}
-if(S.mode=='image'&&!I)S.mode='phone';ver=i.version||'';apply();if(ver&&S.awake)call('awake',{on:true}).catch(()=>{});hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
+if(S.mode=='image'&&!I)S.mode='phone';ver=i.version||'';if(i.models)M=i.models;if(i.persona)P=i.persona;if(!ver)S.rp=false;other=Array.isArray(S.other)&&S.other.length%2==0?S.other:[];if(ver)$("url").placeholder="Or paste owner/repo or a .gguf link";apply();if(ver&&S.awake)call('awake',{on:true}).catch(()=>{});hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
 </script></body></html>

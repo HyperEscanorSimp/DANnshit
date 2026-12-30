@@ -125,6 +125,13 @@ final class Images {
     return "";
   }
 
+  /** The prompt for a picture of a character. It always carries the same appearance. */
+  static String character(String look, String scene, boolean adult) {
+    String s = scene == null ? "" : scene.trim();
+    if (s.isEmpty()) s = adult ? "portrait" : "portrait, detailed";
+    return look.trim() + ", " + s;
+  }
+
   /** The text sent to the model. */
   static String prepare(String prompt, boolean adult) {
     if (!adult) return prompt.replaceAll("[<>]", " ").trim();

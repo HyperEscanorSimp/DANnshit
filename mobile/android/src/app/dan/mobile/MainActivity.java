@@ -35,7 +35,7 @@ public class MainActivity extends Activity {
   private static final String ALIAS = "dan-session";
   private WebView web;
   private SharedPreferences prefs;
-  private File model;
+  private volatile File model;
   private final Net net = new Net();
   private final ExecutorService io = Executors.newFixedThreadPool(3);
   // One queue for the whole process, since the engine holds a single model.
@@ -92,6 +92,245 @@ public class MainActivity extends Activity {
     }
   }
 
+  // Chat models. The first one may still be the model.gguf older versions saved.
+  private File legacy() {
+    return new File(getNoBackupFilesDir(), "model.gguf");
+  }
+
+  private File modelDir() {
+    File d = new File(getNoBackupFilesDir(), "models");
+    d.mkdirs();
+    return d;
+  }
+
+  private java.util.List<File> models() {
+    java.util.List<File> out = new java.util.ArrayList<>();
+    if (legacy().isFile()) out.add(legacy());
+    File[] fs = modelDir().listFiles((d, n) -> n.endsWith(".gguf"));
+    if (fs != null) {
+      java.util.Arrays.sort(fs);
+      out.addAll(java.util.Arrays.asList(fs));
+    }
+    return out;
+  }
+
+  private String label(File f) {
+    return f.equals(legacy())
+        ? "Original model" : f.getName().replaceAll("\\.gguf$", "");
+  }
+
+  private void use(File f) {
+    model = f;
+    prefs.edit().putString("model", f.getPath()).apply();
+  }
+
+  private File findModel(String name) throws Exception {
+    for (File f : models()) if (f.getName().equals(name)) return f;
+    throw new Exception("That model is no longer on this phone.");
+  }
+
+  private JSONObject modelState() throws Exception {
+    JSONArray a = new JSONArray();
+    for (File f : models())
+      a.put(new JSONObject().put("id", f.getName()).put("name", label(f)).put("bytes", f.length())
+          .put("on", f.equals(model)));
+    return new JSONObject().put("list", a).put("format", prefs.getString("format:" + model.getName(), "auto"));
+  }
+
+  private void dropModel(File f) {
+    boolean active = f.equals(model);
+    if (active && engineUsed) Engine.unload();
+    f.delete();
+    prefs.edit().remove("format:" + f.getName()).apply();
+    if (active) {
+      java.util.List<File> all = models();
+      use(all.isEmpty() ? legacy() : all.get(0));
+    }
+  }
+
+  private void loadModel(File f) throws Exception {
+    Engine.init();
+    engineUsed = true;
+    Engine.setFormat(utf8(prefs.getString("format:" + f.getName(), "auto")));
+    check(Engine.load(utf8(f.getPath())));
+  }
+
+  private long ram() {
+    android.app.ActivityManager.MemoryInfo i = new android.app.ActivityManager.MemoryInfo();
+    ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(i);
+    return i.totalMem;
+  }
+
+  private long free() {
+    return getNoBackupFilesDir().getUsableSpace();
+  }
+
+  private static final class Repo {
+    String id, rev;
+    final java.util.List<Hub.Entry> files = new java.util.ArrayList<>();
+  }
+
+  private volatile Repo repo;
+
+  private JSONObject lookup(String text) throws Exception {
+    String[] q = Hub.parse(text);
+    if (q == null) throw new Exception("Usage: /hf owner/repository, for example /hf unsloth/Qwen3-0.6B-GGUF");
+    JSONObject j = new JSONObject(Hub.fetch(q[0]));
+    Object gated = j.opt("gated");
+    if (gated != null && !Boolean.FALSE.equals(gated))
+      throw new Exception(q[0] + " needs a Hugging Face sign-in. Try a public copy of the same model.");
+    JSONObject g = j.optJSONObject("gguf");
+    JSONArray tags = j.optJSONArray("tags");
+    if (Hub.notChat(q[0], str(j, "pipeline_tag"), str(j, "library_name"), g == null ? "" : str(g, "architecture"),
+        tags == null ? "" : tags.toString()))
+      throw new Exception(q[0] + " is not a chat model. /hf only gets GGUF chat models.");
+    Repo r = new Repo();
+    r.id = q[0];
+    r.rev = str(j, "sha");
+    JSONArray sib = j.optJSONArray("siblings");
+    for (int i = 0; sib != null && i < sib.length(); i++) {
+      JSONObject o = sib.getJSONObject(i);
+      JSONObject lfs = o.optJSONObject("lfs");
+      Hub.Entry e = new Hub.Entry(str(o, "rfilename"), o.optLong("size"), lfs == null ? "" : str(lfs, "sha256"));
+      if (Hub.usable(e)) r.files.add(e);
+    }
+    if (r.files.isEmpty()) throw new Exception(q[0] + " has no single-file GGUF chat models.");
+    long ram = ram(), free = free();
+    int want = -1;
+    JSONArray a = new JSONArray();
+    for (int i = 0; i < r.files.size(); i++) {
+      Hub.Entry e = r.files.get(i);
+      if (e.path.equals(q[1])) want = i;
+      File have = new File(modelDir(), Hub.localName(e.path));
+      boolean here = have.isFile() && have.length() == e.size;
+      a.put(new JSONObject().put("path", e.path).put("bytes", e.size).put("have", here)
+          .put("why", here ? "" : Hub.misfit(e.size, ram, free)));
+    }
+    if (!q[1].isEmpty() && want < 0) throw new Exception("That link is not a usable GGUF chat model.");
+    repo = r;
+    return new JSONObject().put("repo", r.id).put("files", a).put("best", Hub.best(r.files, ram, free))
+        .put("want", want).put("limit", Math.min(Hub.memoryLimit(ram), Hub.diskLimit(free)));
+  }
+
+  private static String str(JSONObject o, String k) {
+    return o.isNull(k) ? "" : o.optString(k);
+  }
+
+  /** Downloads a chat model beside the others and switches to it only once it loads. */
+  private JSONObject getModel(String url, String sha, String name) throws Exception {
+    File dest = new File(modelDir(), name);
+    boolean fresh = !dest.isFile();
+    if (fresh) net.download(url, dest, sha, (done, total) -> {
+      try {
+        event("progress", new JSONObject().put("done", done).put("total", total));
+      } catch (Exception ignored) {
+      }
+    });
+    try {
+      engine.submit(() -> {
+        try {
+          loadModel(dest);
+        } catch (Exception e) {
+          if (fresh) dest.delete();
+          throw e;
+        }
+        use(dest);
+        return null;
+      }).get();
+    } catch (java.util.concurrent.ExecutionException e) {
+      throw new Exception(e.getCause().getMessage());
+    }
+    return modelState();
+  }
+
+  private void startModel(int id, String url, String sha, String name) {
+    net.beginDownload();
+    keepAwake(true);
+    run(downloads, id, () -> {
+      try {
+        return getModel(url, sha, name);
+      } finally {
+        keepAwake(false);
+      }
+    });
+  }
+
+  // The roleplay character. Its picture is only ever shown, never given to the image generator.
+  private File avatar() {
+    return new File(getNoBackupFilesDir(), "avatar.jpg");
+  }
+
+  private String persona(String k) {
+    return prefs.getString("rp." + k, "");
+  }
+
+  private JSONObject personaState() throws Exception {
+    JSONObject o = new JSONObject().put("name", persona("name")).put("desc", persona("desc")).put("look", persona("look"));
+    boolean shown = avatar().isFile() && (!prefs.getBoolean("rp.adultPic", false) || adult());
+    if (shown) o.put("image", dataUrl(java.nio.file.Files.readAllBytes(avatar().toPath())));
+    return o;
+  }
+
+  private static String clip(String s, int n) {
+    s = s.trim();
+    return s.length() > n ? s.substring(0, n) : s;
+  }
+
+  private int picking;
+
+  @Override
+  protected void onActivityResult(int req, int res, android.content.Intent data) {
+    super.onActivityResult(req, res, data);
+    if (req != 7 || picking == 0) return;
+    int id = picking;
+    picking = 0;
+    android.net.Uri uri = res == RESULT_OK && data != null ? data.getData() : null;
+    if (uri == null) {
+      reply(id, null, null);
+      return;
+    }
+    run(io, id, () -> {
+      try {
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+          android.graphics.BitmapFactory.decodeStream(in, null, o);
+        }
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = 1;
+        while (Math.min(o.outWidth, o.outHeight) / (o.inSampleSize * 2) >= 384) o.inSampleSize *= 2;
+        android.graphics.Bitmap b;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+          b = android.graphics.BitmapFactory.decodeStream(in, null, o);
+        }
+        if (b == null) throw new Exception();
+        int side = Math.min(b.getWidth(), b.getHeight());
+        android.graphics.Matrix mx = new android.graphics.Matrix();
+        float k = Math.min(1f, 384f / side);
+        mx.postScale(k, k);
+        mx.postRotate(rotation(uri));
+        android.graphics.Bitmap sq = android.graphics.Bitmap.createBitmap(b, (b.getWidth() - side) / 2,
+            (b.getHeight() - side) / 2, side, side, mx, true);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(avatar())) {
+          sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out);
+        }
+        prefs.edit().putBoolean("rp.adultPic", false).apply();
+        return personaState();
+      } catch (Exception e) {
+        throw new Exception("Could not open that picture.");
+      }
+    });
+  }
+
+  private int rotation(android.net.Uri uri) {
+    try (InputStream in = getContentResolver().openInputStream(uri)) {
+      int o = new android.media.ExifInterface(in).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1);
+      return o == 6 ? 90 : o == 3 ? 180 : o == 8 ? 270 : 0;
+    } catch (Exception e) {
+      return 0;
+    }
+  }
+
   private volatile Update pending;
 
   private File updateFile() {
@@ -99,7 +338,9 @@ public class MainActivity extends Activity {
   }
 
   private long stored() {
-    return model.length() + file(Images.STANDARD).length() + file(Images.ADULT).length();
+    long n = file(Images.STANDARD).length() + file(Images.ADULT).length();
+    for (File f : models()) n += f.length();
+    return n;
   }
 
   private static final int SIGNERS = android.content.pm.PackageManager.GET_SIGNATURES
@@ -175,9 +416,15 @@ public class MainActivity extends Activity {
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
     prefs = getSharedPreferences("dan", MODE_PRIVATE);
-    model = new File(getNoBackupFilesDir(), "model.gguf");
-    for (File f : new File[] {model, file(Images.STANDARD), file(Images.ADULT)})
+    model = new File(prefs.getString("model", legacy().getPath()));
+    if (!model.isFile()) {
+      java.util.List<File> all = models();
+      model = all.isEmpty() ? legacy() : all.get(0);
+    }
+    for (File f : new File[] {legacy(), file(Images.STANDARD), file(Images.ADULT)})
       new File(f.getPath() + ".part").delete();
+    File[] parts = modelDir().listFiles((d, n) -> n.endsWith(".part"));
+    if (parts != null) for (File f : parts) f.delete();
 
     web = new WebView(this);
     web.setBackgroundColor(Color.BLACK);
@@ -343,7 +590,7 @@ public class MainActivity extends Activity {
           case "init":
             reply(id, new JSONObject().put("state", prefs.getString("state", ""))
                 .put("token", readToken()).put("model", model.isFile()).put("images", imageState())
-                .put("version", self().versionName), null);
+                .put("version", self().versionName).put("models", modelState()).put("persona", personaState()), null);
             break;
           case "storage":
             reply(id, new JSONObject().put("bytes", stored()), null);
@@ -385,32 +632,109 @@ public class MainActivity extends Activity {
               return new JSONObject().put("status", r.status).put("body", r.body);
             });
             break;
-          case "download":
-            net.beginDownload();
-            keepAwake(true);
-            run(downloads, id, () -> {
+          case "download": {
+            String url = m.getString("url");
+            if (!Net.modelLink(url)) {
+              reply(id, null, "Use an https:// link to a .gguf file.");
+              break;
+            }
+            startModel(id, url, "", Hub.localName(java.net.URI.create(url).getPath()));
+            break;
+          }
+          case "hf":
+            run(io, id, () -> lookup(m.getString("repo")));
+            break;
+          case "hfGet": {
+            Repo r = repo;
+            int i = m.getInt("i");
+            if (r == null || !r.id.equals(m.getString("repo")) || i < 0 || i >= r.files.size()) {
+              reply(id, null, "Look up the repository again with /hf.");
+              break;
+            }
+            Hub.Entry e = r.files.get(i);
+            String name = Hub.localName(e.path);
+            File have = new File(modelDir(), name);
+            String why = have.isFile() ? "" : Hub.misfit(e.size, ram(), free());
+            if (!why.isEmpty()) {
+              reply(id, null, "Can't use that file: " + why + ".");
+              break;
+            }
+            startModel(id, Hub.url(r.id, r.rev, e.path), e.sha256, name);
+            break;
+          }
+          case "models":
+            reply(id, modelState(), null);
+            break;
+          case "useModel":
+            run(engine, id, () -> {
+              File f = findModel(m.getString("model"));
+              loadModel(f);
+              use(f);
+              return modelState();
+            });
+            break;
+          case "deleteModel":
+            run(engine, id, () -> {
+              File f = findModel(m.getString("model"));
+              dropModel(f);
+              return modelState();
+            });
+            break;
+          case "format":
+            run(engine, id, () -> {
+              String f = m.getString("format");
+              if (!f.matches("auto|chatml|llama3|llama2|mistral|gemma|gemma4|phi3|zephyr|alpaca|vicuna"))
+                throw new Exception("Unknown format.");
+              prefs.edit().putString("format:" + model.getName(), f).apply();
+              if (engineUsed) Engine.unload();
+              return modelState();
+            });
+            break;
+          case "persona":
+            run(engine, id, () -> {
+              String n = clip(m.optString("name"), 60), d = clip(m.optString("desc"), 1200),
+                  l = clip(m.optString("look"), 200);
+              Engine.init();
+              check(Engine.setPersona(utf8(n), utf8(d), utf8(l)));
+              SharedPreferences.Editor ed = prefs.edit().putString("rp.name", n).putString("rp.desc", d)
+                  .putString("rp.look", l);
+              if (m.optBoolean("fresh")) {
+                avatar().delete();
+                ed.remove("rp.seed");
+              }
+              ed.apply();
+              return personaState();
+            });
+            break;
+          case "personaState":
+            reply(id, personaState(), null);
+            break;
+          case "avatarPick": {
+            final int ask = id;
+            runOnUiThread(() -> {
               try {
-                net.download(m.getString("url"), model, (done, total) -> {
-                  try {
-                    event("progress", new JSONObject().put("done", done).put("total", total));
-                  } catch (Exception ignored) {
-                  }
-                });
-                return null;
-              } finally {
-                keepAwake(false);
+                picking = ask;
+                startActivityForResult(new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT)
+                    .setType("image/*").addCategory(android.content.Intent.CATEGORY_OPENABLE), 7);
+              } catch (Exception e) {
+                picking = 0;
+                reply(ask, null, "No gallery app is available.");
               }
             });
+            break;
+          }
+          case "avatarRemove":
+            avatar().delete();
+            prefs.edit().remove("rp.seed").apply();
+            reply(id, personaState(), null);
             break;
           case "cancelDownload":
             net.cancelDownload();
             reply(id, null, null);
             break;
           case "load":
-            Engine.init();
-            engineUsed = true;
             run(engine, id, () -> {
-              check(Engine.load(utf8(model.getPath())));
+              loadModel(model);
               return null;
             });
             break;
@@ -420,6 +744,9 @@ public class MainActivity extends Activity {
               JSONArray t = m.getJSONArray("turns");
               byte[][] turns = new byte[t.length()][];
               for (int i = 0; i < turns.length; i++) turns[i] = utf8(t.getString(i));
+              boolean rp = m.optBoolean("rp");
+              check(Engine.setPersona(utf8(rp ? persona("name") : ""), utf8(rp ? persona("desc") : ""),
+                  utf8(rp ? persona("look") : "")));
               check(Engine.chat(turns, new Engine.Sink() {
                 @Override
                 public void piece(byte[] piece) {
@@ -438,9 +765,8 @@ public class MainActivity extends Activity {
             break;
           case "removeModel":
             run(engine, id, () -> {
-              if (engineUsed) Engine.unload();
-              model.delete();
-              return null;
+              dropModel(model);
+              return modelState();
             });
             break;
           case "imageAdult":
@@ -475,7 +801,23 @@ public class MainActivity extends Activity {
             boolean a = adult();
             Images.Model im = Images.pick(a);
             String prompt = m.getString("prompt");
-            String why = Images.refuse(prompt, a);
+            boolean ch = m.optBoolean("character"), face = ch && m.optBoolean("avatar");
+            if (ch) {
+              if (persona("look").isEmpty()) {
+                reply(id, null, "Describe the character's appearance first with /persona look.");
+                break;
+              }
+              prompt = Images.character(persona("look"), prompt, a);
+              if (a) {
+                Engine.init();
+                if (Engine.minorLike(utf8(persona("name") + " . " + persona("desc") + " . " + prompt))) {
+                  reply(id, null, "Adult mode is only for fictional adults. That character is not allowed.");
+                  break;
+                }
+              }
+            }
+            final String text = prompt;
+            String why = Images.refuse(text, a);
             if (!why.isEmpty()) {
               reply(id, null, why);
               break;
@@ -493,7 +835,12 @@ public class MainActivity extends Activity {
               try {
                 int[] px = new int[Images.SIZE * Images.SIZE];
                 long seed = new java.util.Random().nextInt(Integer.MAX_VALUE);
-                check(ImageEngine.draw(utf8(file(im).getPath()), utf8(Images.prepare(prompt, a)), utf8(im.negative),
+                if (ch) {
+                  // One seed per character keeps their pictures alike.
+                  seed = prefs.getLong("rp.seed", seed);
+                  prefs.edit().putLong("rp.seed", seed).apply();
+                }
+                check(ImageEngine.draw(utf8(file(im).getPath()), utf8(Images.prepare(text, a)), utf8(im.negative),
                     Images.SIZE, im.steps, im.cfg, utf8(im.sampler), seed, px, new ImageEngine.Sink() {
                       @Override
                       public void progress(String stage, int done, int total) {
@@ -509,6 +856,10 @@ public class MainActivity extends Activity {
                 b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out);
                 b.recycle();
                 java.nio.file.Files.write(picture(a).toPath(), out.toByteArray());
+                if (face) {
+                  java.nio.file.Files.write(avatar().toPath(), out.toByteArray());
+                  prefs.edit().putBoolean("rp.adultPic", a).apply();
+                }
                 return new JSONObject().put("image", dataUrl(out.toByteArray()));
               } finally {
                 drawing = false;
