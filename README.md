@@ -312,7 +312,7 @@ The Media tab finds every image, video and sound DAN has made, with counts and s
 
 DAN detects the dataset's structure on its own: JSON or JSON Lines (instruction, prompt and chat formats), CSV or TSV, labeled question and answer text, plain text, documents, or a folder of these. From HTML pages it takes only the body text, leaving out scripts, menus, headers, footers and sidebars. It saves a formatted copy and leaves the original untouched. `/custom data chef <link>` downloads one file from a Hugging Face dataset (up to 100 MB, not Parquet); add a number after the link to use only that many examples.
 
-`/custom train chef` (or `/custom train chef long`, which reads up to four times as much text and takes about four times as long) fine-tunes a copy of the base model on that data and saves the result as a new model, `chef-custom.gguf`. The base model is not changed. Training uses the llama.cpp engine already built into DAN, so no extra engine is downloaded. It adjusts the model's last layers on a sample of the dataset (fewer layers, with a weaker effect, when free memory is short), which works best for teaching a style or format; a handful of examples will not reliably teach every fact. `/custom use chef` switches to the trained model, and Esc stops training.
+`/custom train chef` (or `/custom train chef long`, which reads up to four times as much text and takes about four times as long) fine-tunes the base model on that data and saves the result as a new model, `chef-custom.gguf`. The base model is not changed. Training uses the llama.cpp engine already built into DAN, so no extra engine is downloaded. It uses LoRA: the model stays as it is, quantized, while small add-on weights for its last layers learn from a sample of the dataset, which are then merged into the saved model. This needs much less memory than training the weights themselves (fewer layers, with a weaker effect, when free memory is still short). It works best for teaching a style or format; a handful of examples will not reliably teach every fact. `/custom use chef` switches to the trained model. `/custom stop` ends training early and keeps what was learned, and Esc discards the run.
 
 Training runs on the GPU when DAN was built with GPU acceleration and the GPU has enough free memory: NVIDIA GPUs through CUDA, or AMD, Intel and NVIDIA GPUs through Vulkan. Otherwise, or if GPU training fails, it runs on the CPU.
 
@@ -373,7 +373,7 @@ Colors can be names (`orange`), hex codes (`#FF8800`) or RGB values (`255,136,0`
 
 ## Settings
 
-- `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default), temperature, threads, tools and reasoning.
+- `~/.config/matrixchat/config`: model, prompt format, context size, reply length (`max_tokens`, 320 by default; a reply that reaches it may run up to twice as long to finish its sentence), temperature, threads, tools and reasoning.
 - `~/.config/matrixchat/user-profile.txt`: details about you, up to 800 characters. Profiles refuse text that looks like a password or key.
 - `~/.config/matrixchat/profile.txt`: the short profile of the AI's name, abilities and main commands, up to 800 characters.
 - `~/.config/matrixchat/personality.txt`: the personality prompt.

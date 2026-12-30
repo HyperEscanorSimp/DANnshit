@@ -10,6 +10,7 @@
 #include "ggml-backend.h"
 #include "ggml-opt.h"
 #include "gguf.h"
+#include "llama-adapter.h"  // internal: gives access to the LoRA tensors being trained
 #include "llama.h"
 
 #include <algorithm>
@@ -114,17 +115,79 @@ string piece(const llama_vocab *v, llama_token t) {
 }
 
 struct State {
-  int first = 0;
-  std::map<string, const ggml_tensor *> params;
-  float lr = 2e-5f;
+  float lr = 1e-3f;
 };
 int done_steps = 0, total_steps = 1;
+// Set once training runs: saves and exits if the user asked to stop early.
+std::function<void(ggml_opt_result_t)> after_step;
 
-bool filter(const ggml_tensor *t, void *ud) {
-  auto *s = (State *)ud;
-  if (!trainable(t->name, s->first)) return false;
-  s->params[t->name] = t;
+// The base weights stay frozen; only the LoRA tensors, marked as parameters separately, are trained.
+bool filter(const ggml_tensor *, void *) { return false; }
+
+const int kRank = 8;
+
+// The weight matrices that get a LoRA pair.
+bool adapted(const char *name, int dims, int first) {
+  size_t n = std::strlen(name);
+  return trainable(name, first) && dims == 2 && n > 7 && std::strcmp(name + n - 7, ".weight") == 0;
+}
+
+// The engine cannot send gradients back through half precision weights, so a copy of those in the training path uses F32.
+bool widened(const char *name, ggml_type t, int first) {
+  if (t != GGML_TYPE_F16 && t != GGML_TYPE_BF16) return false;
+  return trainable(name, first) || !std::strcmp(name, "output.weight") || !std::strcmp(name, "token_embd.weight");
+}
+
+bool floats(Gguf &src, int64_t i, std::vector<char> &b, std::vector<float> &f) {
+  if (!src.read(i, b)) return false;
+  ggml_type t = gguf_get_tensor_type(src.g, i);
+  const int64_t *ne = gguf_get_tensor_ne(src.g, i);
+  f.resize(ne[0] * ne[1] * ne[2] * ne[3]);
+  if (t == GGML_TYPE_F32) {
+    std::memcpy(f.data(), b.data(), f.size() * 4);
+    return true;
+  }
+  auto to = ggml_get_type_traits(t)->to_float;
+  if (!to) return false;
+  to(b.data(), f.data(), (int64_t)f.size());
   return true;
+}
+
+// Writes a new LoRA adapter for the trained layers. B starts at zero, so training starts from the base model.
+bool write_adapter(Gguf &src, const string &out, int first) {
+  std::vector<std::pair<string, std::pair<int64_t, int64_t>>> targets;
+  size_t bytes = 0;
+  for (int64_t i = 0; i < gguf_get_n_tensors(src.g); i++) {
+    const char *name = gguf_get_tensor_name(src.g, i);
+    const int64_t *ne = gguf_get_tensor_ne(src.g, i);
+    if (!adapted(name, ggml_n_dims(ggml_get_tensor(src.ctx, name)), first)) continue;
+    targets.push_back({name, {ne[0], ne[1]}});
+    bytes += (size_t)(ne[0] + ne[1]) * kRank * 4;
+  }
+  if (targets.empty()) return false;
+  ggml_context *ctx = ggml_init({bytes + targets.size() * 2 * (ggml_tensor_overhead() + 64), nullptr, false});
+  gguf_context *g = gguf_init_empty();
+  gguf_set_val_str(g, "general.type", "adapter");
+  gguf_set_val_str(g, "general.architecture", src.arch().c_str());
+  gguf_set_val_str(g, "adapter.type", "lora");
+  gguf_set_val_f32(g, "adapter.lora.alpha", (float)kRank);
+  std::mt19937 rng(42);
+  for (auto &t : targets) {
+    ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t.second.first, kRank);
+    ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kRank, t.second.second);
+    ggml_set_name(a, (t.first + ".lora_a").c_str());
+    ggml_set_name(b, (t.first + ".lora_b").c_str());
+    float limit = 1.0f / std::sqrt((float)t.second.first);
+    std::uniform_real_distribution<float> start(-limit, limit);
+    for (int64_t i = 0; i < ggml_nelements(a); i++) ((float *)a->data)[i] = start(rng);
+    std::memset(b->data, 0, ggml_nbytes(b));
+    gguf_add_tensor(g, a);
+    gguf_add_tensor(g, b);
+  }
+  bool ok = gguf_write_to_file(g, out.c_str(), false);
+  gguf_free(g);
+  ggml_free(ctx);
+  return ok;
 }
 
 ggml_opt_optimizer_params opt_params(void *ud) {
@@ -134,9 +197,10 @@ ggml_opt_optimizer_params opt_params(void *ud) {
   return p;
 }
 
-void on_step(bool, ggml_opt_context_t, ggml_opt_dataset_t, ggml_opt_result_t, int64_t, int64_t, int64_t) {
+void on_step(bool, ggml_opt_context_t, ggml_opt_dataset_t, ggml_opt_result_t r, int64_t, int64_t, int64_t) {
   std::printf("STEP %d %d\n", ++done_steps, total_steps);
   std::fflush(stdout);
+  if (after_step) after_step(r);
 }
 
 int fail(const string &why) {
@@ -152,16 +216,28 @@ ggml_backend_dev_t gpu_dev() {
 
 }  // namespace
 
+// The model as it is, the LoRA pairs with their gradients and optimizer states, the activations kept for the
+// backward pass through each trained layer, the output scores, and room for everything else.
 static long long memory_for(Gguf &g, int layers) {
   int first = first_trained(g.layers(), layers);
-  long long total = 0;
+  long long total = 300000000LL;
   for (int64_t i = 0; i < gguf_get_n_tensors(g.g); i++) {
-    if (trainable(gguf_get_tensor_name(g.g, i), first)) {
-      const int64_t *ne = gguf_get_tensor_ne(g.g, i);
-      total += ne[0] * ne[1] * ne[2] * ne[3] * 4 * 4;  // weights, gradients and two optimizer states
-    } else total += (long long)gguf_get_tensor_size(g.g, i);
+    const char *name = gguf_get_tensor_name(g.g, i);
+    const int64_t *ne = gguf_get_tensor_ne(g.g, i);
+    ggml_type t = gguf_get_tensor_type(g.g, i);
+    total += widened(name, t, first) ? ne[0] * ne[1] * 4 : (long long)gguf_get_tensor_size(g.g, i);
+    if (adapted(name, ggml_n_dims(ggml_get_tensor(g.ctx, name)), first)) total += (ne[0] + ne[1]) * kRank * 4 * 4;
   }
-  return total + 1500000000LL;
+  auto number = [&](const char *key) -> long long {
+    int64_t k = gguf_find_key(g.g, (g.arch() + key).c_str());
+    return k < 0 ? 0 : (long long)gguf_get_val_u32(g.g, k);
+  };
+  int64_t words = gguf_find_key(g.g, "tokenizer.ggml.tokens");
+  long long vocab = words < 0 ? 0 : (long long)gguf_get_arr_n(g.g, words);
+  long long embd = number(".embedding_length"), ff = number(".feed_forward_length"), heads = number(".attention.head_count");
+  const long long n = 256;
+  long long per_layer = n * (4 * ff + 12 * embd) * 4 * 2 + heads * n * n * 4 * 4;
+  return total + per_layer * (g.layers() - first) + n * vocab * 4 * 4;
 }
 
 long long train_memory(const string &base, int layers) {
@@ -203,36 +279,37 @@ int train_main(int argc, char **argv) {
   Gguf src(base);
   if (!src.ok()) return fail("Could not read the base model.");
   State st;
-  st.first = first_trained(src.layers(), layers);
-  string work = out + ".work";
+  const int first = first_trained(src.layers(), layers);
   std::printf("PHASE preparing\n"), std::fflush(stdout);
-  bool ok = rewrite(src, work,
-      [&](const char *n, ggml_type t) { return trainable(n, st.first) ? GGML_TYPE_F32 : t; },
+  // Quantized models are used as they are. Half precision ones need a copy with some tensors in F32.
+  bool copy = false;
+  for (int64_t i = 0; i < gguf_get_n_tensors(src.g); i++)
+    copy |= widened(gguf_get_tensor_name(src.g, i), gguf_get_tensor_type(src.g, i), first);
+  string work = copy ? out + ".work" : base;
+  auto discard_work = [&] {
+    if (copy) std::remove(work.c_str());
+  };
+  bool ok = !copy || rewrite(src, work,
+      [&](const char *n, ggml_type t) { return widened(n, t, first) ? GGML_TYPE_F32 : t; },
       [&](int64_t i, std::vector<char> &b) {
-        if (!src.read(i, b)) return false;
-        ggml_type t = gguf_get_tensor_type(src.g, i);
-        if (t == GGML_TYPE_F32 || !trainable(gguf_get_tensor_name(src.g, i), st.first)) return true;
-        const int64_t *ne = gguf_get_tensor_ne(src.g, i);
-        int64_t count = ne[0] * ne[1] * ne[2] * ne[3];
-        auto to = ggml_get_type_traits(t)->to_float;
-        if (!to) return false;
-        std::vector<char> f(count * 4);
-        to(b.data(), (float *)f.data(), count);
-        b.swap(f);
+        if (!widened(gguf_get_tensor_name(src.g, i), gguf_get_tensor_type(src.g, i), first)) return src.read(i, b);
+        std::vector<float> f;
+        if (!floats(src, i, b, f)) return false;
+        b.assign((char *)f.data(), (char *)(f.data() + f.size()));
         return true;
       });
-  if (!ok) return std::remove(work.c_str()), fail("Could not prepare a training copy of the base model.");
+  if (!ok) return discard_work(), fail("Could not prepare a training copy of the base model.");
 
   llama_model_params mp = llama_model_default_params();
   mp.load_mode = LLAMA_LOAD_MODE_NONE;
   mp.use_extra_bufts = false;
   ggml_backend_dev_t devs[2] = {gpu ? gpu_dev() : nullptr, nullptr};
-  if (gpu && !devs[0]) return std::remove(work.c_str()), fail("No GPU is available.");
+  if (gpu && !devs[0]) return discard_work(), fail("No GPU is available.");
   mp.devices = devs;
   mp.n_gpu_layers = gpu ? 999 : 0;
   llama_model *model = llama_model_load_from_file(work.c_str(), mp);
-  std::remove(work.c_str());
-  if (!model) return fail("Could not load the training copy.");
+  discard_work();
+  if (!model) return fail("Could not load the base model for training.");
 
   const int N = 256;
   llama_context_params cp = llama_context_default_params();
@@ -323,16 +400,71 @@ int train_main(int argc, char **argv) {
     std::memcpy(y + i * N, toks.data() + i * N + 1, N * sizeof(llama_token));
   }
 
-  llama_opt_params op{0, filter, &st, opt_params, &st, GGML_OPT_OPTIMIZER_TYPE_ADAMW};
+  string start = out + ".lora";
+  if (!write_adapter(src, start, first)) return std::remove(start.c_str()), fail("This model has no layers that can be trained.");
+  llama_adapter_lora *lora = llama_adapter_lora_init(model, start.c_str());
+  std::remove(start.c_str());
+  float scale = 1.0f;
+  if (!lora || llama_set_adapters_lora(ctx, &lora, 1, &scale) != 0) return fail("Could not set up LoRA training.");
+  for (auto &it : lora->ab_map) {
+    ggml_set_param(it.second.a);
+    ggml_set_param(it.second.b);
+  }
+  llama_opt_params op{0, filter, nullptr, opt_params, &st, GGML_OPT_OPTIMIZER_TYPE_ADAMW};
   llama_opt_init(ctx, model, op);
-  if (st.params.empty()) return fail("This model has no layers that can be trained.");
 
   int epochs = nd <= 8 ? 8 : nd <= 20 ? 4 : 2;
   total_steps = (int)nd * epochs;
   ggml_opt_result_t r = ggml_opt_result_init(), e = ggml_opt_result_init();
   double before = 0, after = 0;
-  for (int ep = 0; ep < epochs; ep++) {
-    st.lr = 6e-5f * (1.0f - 0.8f * ep / epochs);
+  // Adds the trained LoRA weights into the base weights, so the result is an ordinary model file.
+  auto save = [&]() -> int {
+    std::printf("PHASE saving\n"), std::fflush(stdout);
+    auto out_type = [&](const char *n, ggml_type t) {
+      if (!lora->ab_map.count(n) || t == GGML_TYPE_F32 || t == GGML_TYPE_F16) return t;
+      return ggml_get_tensor(src.ctx, n)->ne[0] % 32 ? GGML_TYPE_F32 : GGML_TYPE_Q8_0;
+    };
+    string tmp = out + ".part";
+    bool saved = rewrite(src, tmp, out_type, [&](int64_t i, std::vector<char> &b) {
+      const char *n = gguf_get_tensor_name(src.g, i);
+      auto it = lora->ab_map.find(n);
+      if (it == lora->ab_map.end()) return src.read(i, b);
+      std::vector<float> w;
+      if (!floats(src, i, b, w)) return false;
+      const ggml_tensor *a = it->second.a, *bt = it->second.b;
+      std::vector<float> fa(ggml_nelements(a)), fb(ggml_nelements(bt));
+      ggml_backend_tensor_get(a, fa.data(), 0, fa.size() * 4);
+      ggml_backend_tensor_get(bt, fb.data(), 0, fb.size() * 4);
+      const int64_t in = a->ne[0], rows = bt->ne[1];
+      for (int64_t o = 0; o < rows; o++)
+        for (int k = 0; k < kRank; k++)
+          for (int64_t j = 0; j < in; j++) w[o * in + j] += fb[o * kRank + k] * fa[k * in + j];
+      ggml_type t = out_type(n, gguf_get_tensor_type(src.g, i));
+      if (t == GGML_TYPE_F32) {
+        b.assign((char *)w.data(), (char *)(w.data() + w.size()));
+        return true;
+      }
+      b.resize(ggml_row_size(t, in) * rows);
+      ggml_quantize_chunk(t, w.data(), b.data(), 0, rows, in, nullptr);
+      return true;
+    });
+    if (!saved || std::rename(tmp.c_str(), out.c_str()) != 0) return std::remove(tmp.c_str()), fail("Could not save the trained model.");
+    std::printf("DONE %.3f %.3f %zu %zu\n", before, after, used, samples.size());
+    std::fflush(stdout);
+    _exit(0);
+  };
+  int ep = 0;
+  const string stop = out + ".stop";
+  after_step = [&](ggml_opt_result_t so_far) {
+    if (!file_exists(stop)) return;
+    ggml_opt_result_loss(so_far, &after, nullptr);
+    if (ep == 0) before = after;
+    if (!std::isfinite(after)) _exit(fail("Training became unstable on this dataset."));
+    std::printf("EARLY %d %d\n", done_steps, total_steps);
+    _exit(save());
+  };
+  for (; ep < epochs; ep++) {
+    st.lr = 1e-3f * (1.0f - 0.8f * ep / epochs);
     llama_opt_epoch(ctx, ds, r, e, nd, on_step, nullptr);
     double loss = 0;
     ggml_opt_result_loss(r, &loss, nullptr);
@@ -341,37 +473,7 @@ int train_main(int argc, char **argv) {
     if (ep == 0) before = loss;
     after = loss;
   }
-  std::printf("PHASE saving\n"), std::fflush(stdout);
-
-  auto out_type = [&](const char *n, ggml_type t) {
-    auto it = st.params.find(n);
-    if (it == st.params.end()) return t;
-    const ggml_tensor *p = it->second;
-    if (ggml_n_dims(p) < 2 || p->ne[0] % 32) return GGML_TYPE_F32;
-    return GGML_TYPE_Q8_0;
-  };
-  string tmp = out + ".part";
-  ok = rewrite(src, tmp, out_type, [&](int64_t i, std::vector<char> &b) {
-    const char *n = gguf_get_tensor_name(src.g, i);
-    auto it = st.params.find(n);
-    if (it == st.params.end()) return src.read(i, b);
-    const ggml_tensor *p = it->second;
-    std::vector<float> f(ggml_nelements(p));
-    ggml_backend_tensor_get(p, f.data(), 0, f.size() * 4);
-    ggml_type t = out_type(n, gguf_get_tensor_type(src.g, i));
-    if (t == GGML_TYPE_F32) {
-      b.assign((char *)f.data(), (char *)(f.data() + f.size()));
-      return true;
-    }
-    int64_t rows = ggml_nrows(p);
-    b.resize(ggml_row_size(t, p->ne[0]) * rows);
-    ggml_quantize_chunk(t, f.data(), b.data(), 0, rows, p->ne[0], nullptr);
-    return true;
-  });
-  if (!ok || std::rename(tmp.c_str(), out.c_str()) != 0) return std::remove(tmp.c_str()), fail("Could not save the trained model.");
-  std::printf("DONE %.3f %.3f %zu %zu\n", before, after, used, samples.size());
-  std::fflush(stdout);
-  _exit(0);
+  return save();
 }
 
 string train_model(const string &base, const string &data, const string &out, const string &system, bool gpu, int threads, std::atomic<int> *pid,
@@ -380,8 +482,9 @@ string train_model(const string &base, const string &data, const string &out, co
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return "Could not find the DAN program.";
   string self(exe, n);
+  std::remove((out + ".stop").c_str());  // left over from an earlier run
   auto run = [&](bool on_gpu) -> string {
-    string log, pending, why;
+    string log, pending, why, early;
     bool finished = false;
     std::chrono::steady_clock::time_point first;
     progress.phase = 0, progress.step = 0, progress.steps = 0;
@@ -402,6 +505,8 @@ string train_model(const string &base, const string &data, const string &out, co
               if (a == 1) first = now;
               else progress.sample_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - first).count() / (a - 1);
               progress.phase = 1, progress.step = a, progress.steps = b;
+            } else if (std::sscanf(l.c_str(), "EARLY %d %d", &a, &b) == 2) {
+              early = " Stopped early after " + std::to_string(a) + " of " + std::to_string(b) + " steps.";
             } else if (l == "PHASE saving") {
               progress.phase = 2;
             } else if (l.rfind("FAIL ", 0) == 0) {
@@ -410,13 +515,15 @@ string train_model(const string &base, const string &data, const string &out, co
               char buf[200];
               std::snprintf(buf, sizeof buf, "Trained on %zu of %zu examples on the %s. Loss went from %.2f to %.2f.", used, all,
                             on_gpu ? "GPU" : "CPU", l0, l1);
-              result = buf;
+              result = buf + early;
               finished = true;
             }
           }
         });
     std::remove((out + ".work").c_str());
     std::remove((out + ".part").c_str());
+    std::remove((out + ".lora").c_str());
+    std::remove((out + ".stop").c_str());
     if (rc == 0 && finished && file_exists(out)) return "";
     return why.empty() ? "Training stopped unexpectedly. The computer may have run out of memory." : why;
   };

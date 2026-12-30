@@ -866,6 +866,8 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     limit = std::min(reply_budget, n_ctx / 2);
     write_limit = std::max(write_limit, limit);
   }
+  // A chat reply over its limit gets extra room to finish its sentence instead of stopping mid-word.
+  int overrun = reply_budget > 0 ? 0 : std::max(0, std::min(limit * 2, n_ctx / 2) - limit);
   if (!warming_) truncated_ = false;
   int budget = n_ctx - std::max(limit, std::min(write_limit, n_ctx / 4));
 
@@ -1195,7 +1197,9 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     cached_.resize(cached_.size() - (tried - kept));
     return llama_memory_seq_rm(mem, 0, (llama_pos)cached_.size(), -1);
   };
-  for (; i < limit && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
+  bool finished = false;  // the model or a stop word ended the reply
+  bool calling = false;   // an action is being written, which must not be ended at a full stop
+  for (; i < limit + overrun && !cancel_ && (int)cached_.size() < n_ctx - 1; i++) {
     double now = now_s();
     if (i > 0 && (i % 8 == 0 || now - eta_at > 1)) {
       if (now > g0) gen_rate_ = i / (now - g0);
@@ -1207,7 +1211,10 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (at < (int)pass.size() && pass[at] == tok) at++;
       else if (!settle(true)) return fail();
     }
-    if (llama_vocab_is_eog(vocab, tok)) break;
+    if (llama_vocab_is_eog(vocab, tok)) {
+      finished = true;
+      break;
+    }
     std::string piece = piece_of(vocab, tok, false);
     if (piece.empty()) {
       // Some models mark tool-call and reasoning tags as control tokens.
@@ -1234,13 +1241,26 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (to != std::string::npos || tc != std::string::npos)
         thinking = tc == std::string::npos || (to != std::string::npos && to > tc);
       if (tools && !thinking && (tail.find("</tool_call>") != std::string::npos ||
-                    tail.find("<|tool_call_end|>") != std::string::npos))
+                    tail.find("<|tool_call_end|>") != std::string::npos)) {
+        finished = true;
         break;
+      }
+      if (tools && tail.find("tool_call") != std::string::npos) calling = true;
+      // Over the limit: wrap up at the end of this sentence or line.
+      if (overrun && i >= limit && !thinking && !calling) {
+        size_t last = piece.find_last_not_of(" \"')*_");
+        if (piece.find('\n') != std::string::npos ||
+            (last != std::string::npos && std::string(".!?").find(piece[last]) != std::string::npos))
+          break;
+      }
     }
-    if (stop.stopped()) break;
+    if (stop.stopped()) {
+      finished = true;
+      break;
+    }
     if (!pass.empty()) continue;  // already decoded as a guess
     if (guess_max_ > 0 && single_ > 0 && i > 0) {
-      guess.next(cached_, tok, std::min(limit - i - 1, n_ctx - 2 - (int)cached_.size()), pass);
+      guess.next(cached_, tok, std::min(limit + overrun - i - 1, n_ctx - 2 - (int)cached_.size()), pass);
       if (!pass.empty()) {
         pass.insert(pass.begin(), tok);
         double t0 = now_s();
@@ -1259,7 +1279,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   }
   std::string rest = stop.rest();
   if (!rest.empty()) emit(LlmEvent::Piece, rest);
-  truncated_ = !cancel_ && (i >= limit || (int)cached_.size() >= n_ctx - 1);
+  truncated_ = !cancel_ && !finished && (i >= limit || (int)cached_.size() >= n_ctx - 1);
   if (i > 0 && !cancel_) typical_ = typical_ > 0 ? typical_ * 0.6 + i * 0.4 : i;
   roll_ = Snap();
   state_ = LlmState::Ready;

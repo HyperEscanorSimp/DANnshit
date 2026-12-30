@@ -4117,6 +4117,7 @@ struct App {
     std::string what = gen_kind;
     int step = gen.step, steps = gen.steps, phase = gen.phase;
     long long ms = gen.sample_ms;
+    bool training = what.rfind("training ", 0) == 0;
     if (phase == 1 && steps > 0) {
       what += " step " + std::to_string(std::min(step + 1, steps)) + "/" + std::to_string(steps);
       if (ms > 0) {
@@ -4129,7 +4130,7 @@ struct App {
     }
     int l = std::max(1, (int)left);
     std::string eta = l >= 60 ? std::to_string(l / 60) + "m " + std::to_string(l % 60) + "s" : std::to_string(l) + "s";
-    return what + "...  ETA " + eta + "  (Esc to stop)";
+    return what + "...  ETA " + eta + (training ? "  (/custom stop saves, Esc discards)" : "  (Esc to stop)");
   }
 
   std::string media_model(const std::string &kind, const std::vector<std::string> &list) {
@@ -5440,11 +5441,14 @@ struct App {
                [this, c, gpu, longer, layers] { start_training(c, gpu, longer, layers); });
   }
 
+  std::string training_out;  // the model being written while a custom AI trains
+
   void start_training(CustomAI c, bool gpu, bool longer, int layers) {
     std::string out = real_path(models_dir(store.data_dir)) + "/" + c.name + "-custom.gguf";
     std::string data = customs.path(c.name) + "/dataset.jsonl";
     int threads = store.cfg.threads;
     std::string sys = store.personality + "\nKeep replies short unless the user asks for detail.";
+    training_out = out;
     gen_begin("training " + c.name, longer ? "eta_train_long" : "eta_train", (gpu ? 60.0f : 240.0f) * (longer ? 4 : 1));
     run_job("training " + c.name + "...", [=] {
       std::string res;
@@ -5469,6 +5473,11 @@ struct App {
     std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
     size_t sp2 = rest.find(' ');
     std::string name = rest.substr(0, sp2), more = sp2 == std::string::npos ? "" : trim(rest.substr(sp2 + 1));
+    if (sub == "stop") {
+      if (!working || job_status.rfind("training ", 0) != 0) return notice("Nothing is training.");
+      if (!std::ofstream(training_out + ".stop").good()) return notice("Could not ask training to stop.");
+      return notice("Stopping after this step. What it has learned so far will be saved.");
+    }
     if (sub.empty() || sub == "list") {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
@@ -10907,6 +10916,14 @@ struct App {
         input.clear();
         cursor = 0;
         return stop_flow();
+      }
+      if (lower(line) == "/custom stop") {
+        input.clear();
+        cursor = 0;
+        to_stash = true;
+        command(line);
+        to_stash = false;
+        return;
       }
       if (web_set || c == "/remote" || c == "/profile" || (c == "/split" && (lower(line) == "/split" || lower(line) == "/split cancel" || lower(line) == "/split stop")) || c == "/peer" || c == "/peers" || (chat_cmd && !busy() && !priority && urgent.empty())) {
         input.clear();

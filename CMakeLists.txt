@@ -150,7 +150,7 @@ endif()
 if(NOT MATRIXCHAT_GPU STREQUAL "off")
   set_source_files_properties(src/gpu.cpp PROPERTIES COMPILE_DEFINITIONS "MATRIXCHAT_GPU=\"${MATRIXCHAT_GPU}\"")
 endif()
-target_include_directories(matrixchat PRIVATE "${CMAKE_BINARY_DIR}")
+target_include_directories(matrixchat PRIVATE "${CMAKE_BINARY_DIR}" "${LLAMA_DIR}/src")
 target_link_options(matrixchat PRIVATE -Wl,--gc-sections -s)
 # GCC can generate main.cpp's code at link time on every core. See cmake/compile.sh.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32)
