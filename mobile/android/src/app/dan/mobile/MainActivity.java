@@ -92,6 +92,85 @@ public class MainActivity extends Activity {
     }
   }
 
+  private volatile Update pending;
+
+  private File updateFile() {
+    return new File(getCacheDir(), "update.apk");
+  }
+
+  private long stored() {
+    return model.length() + file(Images.STANDARD).length() + file(Images.ADULT).length();
+  }
+
+  private static final int SIGNERS = android.content.pm.PackageManager.GET_SIGNATURES
+      | (Build.VERSION.SDK_INT >= 28 ? android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES : 0);
+
+  private static java.util.Set<String> signers(android.content.pm.PackageInfo p) throws Exception {
+    android.content.pm.Signature[] sigs = p.signatures;
+    if (Build.VERSION.SDK_INT >= 28 && p.signingInfo != null) sigs = p.signingInfo.getApkContentsSigners();
+    java.util.Set<String> out = new java.util.HashSet<>();
+    if (sigs != null)
+      for (android.content.pm.Signature g : sigs)
+        out.add(Base64.encodeToString(
+            java.security.MessageDigest.getInstance("SHA-256").digest(g.toByteArray()), Base64.NO_WRAP));
+    return out;
+  }
+
+  private static long code(android.content.pm.PackageInfo p) {
+    return Build.VERSION.SDK_INT >= 28 ? p.getLongVersionCode() : p.versionCode;
+  }
+
+  private android.content.pm.PackageInfo self() throws Exception {
+    return getPackageManager().getPackageInfo(getPackageName(), SIGNERS);
+  }
+
+  private boolean open(android.content.Intent i) {
+    try {
+      startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+      return true;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /** Downloads and verifies the update, then hands the verified file to the user through Downloads. */
+  private synchronized String getUpdate() throws Exception {
+    Update u = pending;
+    if (u == null) throw new Exception("Check for updates first.");
+    File apk = updateFile();
+    try {
+      u.fetch(apk);
+      android.content.pm.PackageInfo mine = self();
+      android.content.pm.PackageInfo next = getPackageManager().getPackageArchiveInfo(apk.getPath(), SIGNERS);
+      if (next == null) throw new Exception("That download is not a valid app.");
+      check(Update.refuse(getPackageName(), code(mine), signers(mine), next.packageName, code(next), signers(next)));
+      if (Build.VERSION.SDK_INT < 29) {
+        // Android itself still refuses an update signed with another key.
+        if (!open(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(Update.APK))))
+          throw new Exception("No browser is available to get the update.");
+        return "Verified. Open the download from your browser to install it.";
+      }
+      String name = "DAN-" + u.name + ".apk";
+      android.content.ContentValues v = new android.content.ContentValues();
+      v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+      v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive");
+      v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download");
+      android.net.Uri uri = getContentResolver()
+          .insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+      if (uri == null) throw new Exception("Could not save the update to Downloads.");
+      try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+        java.nio.file.Files.copy(apk.toPath(), out);
+      } catch (Exception e) {
+        getContentResolver().delete(uri, null, null);
+        throw new Exception("Could not save the update to Downloads.");
+      }
+      open(new android.content.Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));
+      return "Verified and saved as " + name + " in Downloads. Open it there to install. Your data and models stay.";
+    } finally {
+      apk.delete();
+    }
+  }
+
   @Override
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
@@ -152,10 +231,12 @@ public class MainActivity extends Activity {
     }
   }
 
-  // Going back keeps a download or reply running.
+  // Back closes the menu. Otherwise it leaves the app, keeping a download or reply running.
   @Override
   public void onBackPressed() {
-    moveTaskToBack(true);
+    web.evaluateJavascript("!!(window.danBack&&danBack())", r -> {
+      if (!"true".equals(r) && !isDestroyed()) moveTaskToBack(true);
+    });
   }
 
   @Override
@@ -227,6 +308,12 @@ public class MainActivity extends Activity {
   }
 
   private int awake;
+  private boolean stayAwake;
+
+  private synchronized void stayAwake(boolean on) {
+    if (on != stayAwake) keepAwake(on);
+    stayAwake = on;
+  }
 
   private synchronized void keepAwake(boolean hold) {
     awake = Math.max(0, awake + (hold ? 1 : -1));
@@ -255,7 +342,33 @@ public class MainActivity extends Activity {
         switch (m.getString("op")) {
           case "init":
             reply(id, new JSONObject().put("state", prefs.getString("state", ""))
-                .put("token", readToken()).put("model", model.isFile()).put("images", imageState()), null);
+                .put("token", readToken()).put("model", model.isFile()).put("images", imageState())
+                .put("version", self().versionName), null);
+            break;
+          case "storage":
+            reply(id, new JSONObject().put("bytes", stored()), null);
+            break;
+          case "awake":
+            stayAwake(m.getBoolean("on"));
+            reply(id, null, null);
+            break;
+          case "copy": {
+            String text = m.getString("text");
+            runOnUiThread(() -> ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                .setPrimaryClip(android.content.ClipData.newPlainText("DAN chat", text)));
+            reply(id, null, null);
+            break;
+          }
+          case "updateCheck":
+            run(io, id, () -> {
+              Update u = Update.check();
+              boolean newer = u.code > code(self());
+              pending = newer ? u : null;
+              return new JSONObject().put("newer", newer).put("version", u.name);
+            });
+            break;
+          case "updateGet":
+            run(io, id, () -> new JSONObject().put("message", getUpdate()));
             break;
           case "save":
             prefs.edit().putString("state", m.getString("state")).apply();

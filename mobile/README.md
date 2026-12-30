@@ -6,11 +6,15 @@ A small phone app for DAN. It works on its own and is separate from the desktop 
 - **Desktop** optionally chats with DAN running on your computer through its existing [remote access](../README.md#remote-access). Messages, replies and action confirmations are the same ones the remote web page shows.
 - **Images** (Android only) draws pictures on the phone from a text description.
 
+## Pause menu
+
+The pause button at the top right opens the settings menu. **Resume** or the Android back button closes it. The menu holds the chat, image and sign-out options, plus settings for reply length, remembering chat history, text size and color. On Android it can also copy the chat, keep the screen on and check for updates.
+
 ## Images on Android
 
 Open **Images**, tap **Download image model**, type a description and tap **Draw**. **Stop** cancels, and **Save to gallery** keeps a copy in `Pictures/DAN`. The default model is SDXS 512 (about 680 MB), the same one-step model the desktop app offers, run by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). Image generation needs Android 9 or newer and a phone processor from about 2018 or later.
 
-Adult mode is off by default. To turn it on, open **Images**, tap **...**, choose **Adult mode...**, confirm that you are 21 or older and tap **Turn on adult mode**. DAN then downloads DreamShaper 8 LCM (about 1.6 GB). **Turn off adult mode** in the same menu returns to SDXS. Both models are text-to-image only. In adult mode DAN accepts only a fixed list of words, shown under **Allowed words**, so prompts cannot name real people or describe minors. **Remove image models** deletes the downloads and turns adult mode off.
+Adult mode is off by default. To turn it on, open the pause menu, choose **Adult mode...**, confirm that you are 21 or older and tap **Turn on adult mode**. DAN then downloads DreamShaper 8 LCM (about 1.6 GB). **Turn off adult mode** in the same menu returns to SDXS. Both models are text-to-image only. In adult mode DAN accepts only a fixed list of words, shown under **Allowed words**, so prompts cannot name real people or describe minors. **Remove image models** deletes the downloads and turns adult mode off.
 
 ## Connecting to your desktop
 
@@ -31,6 +35,10 @@ You need an Android 8 or newer phone with a 64-bit ARM processor.
 3. Open DAN, tap **Download model (230 MB)**, and start chatting when it finishes.
 
 The APK is published as its own release, tagged `android-1.1`, so the cleanup of desktop releases leaves it alone.
+
+To update from version 1.3 on, open the pause menu and tap **Check for updates**. DAN downloads the new APK and checks its checksum, package name, version and signing key. It then saves the file to Downloads for you to open. Updates install over the existing app and keep its data and models.
+
+To publish an update, raise `versionCode` and `versionName` in `android/AndroidManifest.xml`, build with the same key, and upload `DAN.apk` and then `update.txt` from `mobile/build` to that release.
 
 ### Build it yourself
 
@@ -84,6 +92,10 @@ java -cp mobile/build/nettest app.dan.mobile.NetTest http://127.0.0.1:8765 YOUR_
 A=mobile/android/src/app/dan/mobile
 javac -d mobile/build/nettest $A/Net.java $A/Images.java $A/ImageEngine.java mobile/tests/ImageTest.java
 java -cp mobile/build/nettest app.dan.mobile.ImageTest
+
+# Update checks.
+javac -d mobile/build/nettest $A/Net.java $A/Update.java mobile/tests/UpdateTest.java
+java -cp mobile/build/nettest app.dan.mobile.UpdateTest
 
 # The iOS networking and engine code, with a Swift toolchain on Linux:
 H=mobile/build/host

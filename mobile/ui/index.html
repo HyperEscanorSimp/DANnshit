@@ -4,46 +4,60 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>DAN</title>
 <style>
+:root{--a:#33ff66;--b:#b8ffc9;--h:#b6ff7a;--c:#1f9a45;--d:#1f7a3c;--e:#0f3d1c;--f:#031208}
+:root[data-theme=amber]{--a:#ffb000;--b:#ffe2a3;--h:#ffd36b;--c:#a87400;--d:#7a5600;--e:#3d2b00;--f:#120c00}
+:root[data-theme=ice]{--a:#5cc8ff;--b:#c4ebff;--h:#a8e4ff;--c:#3a86ad;--d:#2d6a8a;--e:#12303f;--f:#040e14}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%}
-body{margin:0;background:#000;color:#33ff66;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:5px;padding:8px 8px;border-bottom:1px solid #0f3d1c}
+body{margin:0;background:#000;color:var(--a);font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:5px;padding:8px 8px;border-bottom:1px solid var(--e)}
 header button{padding:8px 8px;font-size:13px}
-h1{font-size:16px;margin:0 auto 0 2px;font-weight:normal;color:#b6ff7a}
-button{background:#000;color:#33ff66;border:1px solid #33ff66;border-radius:10px;padding:8px 12px;font:inherit;font-size:14px;cursor:pointer}
-button.on,button.y{background:#33ff66;color:#000}
+h1{font-size:16px;margin:0 auto 0 2px;font-weight:normal;color:var(--h)}
+button{background:#000;color:var(--a);border:1px solid var(--a);border-radius:10px;padding:8px 12px;font:inherit;font-size:14px;cursor:pointer}
+button.on,button.y{background:var(--a);color:#000}
 button:disabled{opacity:.4}
-input{width:100%;min-width:0;background:#000;color:#33ff66;border:1px solid #33ff66;border-radius:12px;padding:10px 12px;font:inherit;outline:none}
-input::placeholder{color:#1f7a3c}
-#menu{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px;border-bottom:1px solid #0f3d1c}
+input{width:100%;min-width:0;background:#000;color:var(--a);border:1px solid var(--a);border-radius:12px;padding:10px 12px;font:inherit;outline:none}
+input::placeholder{color:var(--d)}
+header #more{width:40px;height:37px;display:flex;align-items:center;justify-content:center;gap:5px;padding:0;flex:none}
+#more i{width:5px;height:16px;background:var(--a);border-radius:1px}
+#pause{position:fixed;top:0;left:0;right:0;bottom:0;z-index:5;background:rgba(0,0,0,.97);overflow-y:auto}
+#sheet{width:min(420px,100%);margin:0 auto;padding:16px 18px 20px;display:flex;flex-direction:column;gap:8px}
+#sheet h2{margin:0 0 6px;text-align:center;font-weight:normal;font-size:22px;letter-spacing:6px;color:var(--h)}
+#sheet h3{margin:6px 0 0;font-weight:normal;font-size:12px;letter-spacing:2px;text-transform:uppercase;color:var(--c)}
+#menu{display:flex;flex-direction:column;gap:6px}
+#menu button{display:flex;justify-content:space-between;align-items:center;gap:10px;text-align:left;padding:9px 12px;background:var(--f)}
+#menu button span{color:var(--h);white-space:nowrap}
+#resume{padding:12px;font-size:16px;letter-spacing:2px}
+#mnote,#about{margin:0;font-size:13px;text-align:center;color:var(--b)}
+#mnote:empty{display:none}#about{margin-top:4px;color:var(--c)}
+#optin p{margin:0;color:var(--b);font-size:14px}
 #log{flex:1;overflow-y:auto;padding:14px;-webkit-overflow-scrolling:touch}
 .m{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;-webkit-user-select:text;user-select:text}
-.u{color:#b8ffc9}.u:before{content:"> "}
+.u{color:var(--b)}.u:before{content:"> "}
 .t{color:#4fd6a0}.t:before{content:"$ "}
 .n{color:#d8e86a}.n:before{content:"# "}
-#status{padding:4px 14px;color:#1f9a45;font-size:13px;min-height:26px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#status{padding:4px 14px;color:var(--c);font-size:13px;min-height:26px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #send{display:flex;gap:8px;padding:0 10px 10px}
 #send input{flex:1}
-#confirm{margin:6px 10px;padding:12px;border:1px solid #33ff66;background:#031208}
+#confirm{margin:6px 10px;padding:12px;border:1px solid var(--a);background:var(--f)}
 #confirm pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 10px;font:inherit;max-height:35vh;overflow:auto}
 #confirm button{margin-right:8px}
 .panel{margin:auto;width:min(420px,100%);padding:16px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
-.panel p{margin:0;color:#b8ffc9;font-size:14px}
+.panel p{margin:0;color:var(--b);font-size:14px}
 .err{color:#d8e86a!important}
-progress{width:100%;accent-color:#33ff66}
+progress{width:100%;accent-color:var(--a)}
 #pics{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px;width:min(540px,100%);align-self:center}
-#pics p{margin:0;color:#b8ffc9;font-size:14px}
+#pics p{margin:0;color:var(--b);font-size:14px}
 #pic{width:100%;border-radius:10px;display:block}
 #draw{display:flex;gap:8px;padding:8px 10px 10px}
 #draw input{flex:1}
 #optin{border:1px solid #d8e86a;padding:12px;display:flex;flex-direction:column;gap:8px}
-#optin label{font-size:14px;color:#b8ffc9}
+#optin label{font-size:14px;color:var(--b)}
 #optin input{width:auto;margin-right:6px}
-details{font-size:13px;color:#b8ffc9}
+details{font-size:13px;color:var(--b)}
 [hidden]{display:none!important}
 </style></head><body>
-<header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mImage" hidden>Images</button><button id="mRemote">Desktop</button><button id="more" aria-label="More">...</button></header>
-<div id="menu" hidden></div>
+<header><h1>DAN</h1><button id="mPhone">Phone</button><button id="mImage" hidden>Images</button><button id="mRemote">Desktop</button><button id="more" aria-label="Pause menu and settings" title="Menu"><i></i><i></i></button></header>
 
 <form id="login" class="panel" hidden>
 <p>Optional: connect to DAN on your computer. Turn on Tailscale on both devices, then type /remote tailscale in the desktop app.</p>
@@ -68,9 +82,6 @@ details{font-size:13px;color:#b8ffc9}
 <button class="y" id="idl"></button>
 <progress id="ibar" max="1" value="0" hidden></progress>
 <button id="icancel" hidden>Cancel download</button>
-<div id="optin" hidden><p>Adult mode downloads DreamShaper 8 LCM (1.6 GB). It draws fictional adults from text only. Prompts about minors or real people are blocked, and only a fixed list of words is accepted.</p>
-<label><input type="checkbox" id="iagree">I am 21 or older and want adult content.</label>
-<button id="iyes" disabled>Turn on adult mode</button><button id="ino">Cancel</button></div>
 <p class="err" id="ierr"></p>
 <img id="pic" alt="Generated image" hidden>
 <button id="isave" hidden>Save to gallery</button>
@@ -85,6 +96,17 @@ details{font-size:13px;color:#b8ffc9}
 <div id="status" hidden></div>
 <form id="send" hidden><input id="msg" maxlength="8000" autocomplete="off" enterkeyhint="send" placeholder="Ask anything..." aria-label="Message">
 <button class="y" id="sbtn">Send</button></form>
+
+<div id="pause" role="dialog" aria-modal="true" aria-labelledby="ptitle" hidden><div id="sheet">
+<h2 id="ptitle">PAUSED</h2>
+<button class="y" id="resume">Resume</button>
+<p class="err" id="mnote" role="status"></p>
+<div id="optin" hidden><p>Adult mode downloads DreamShaper 8 LCM (1.6 GB). It draws fictional adults from text only. Prompts about minors or real people are blocked, and only a fixed list of words is accepted.</p>
+<label><input type="checkbox" id="iagree">I am 21 or older and want adult content.</label>
+<button id="iyes" disabled>Turn on adult mode</button><button id="ino">Cancel</button></div>
+<div id="menu"></div>
+<p id="about"></p>
+</div></div>
 
 <script>
 const $=i=>document.getElementById(i);
@@ -105,7 +127,7 @@ if(e.type=='shown'){hidden=false;tick()}};
 
 let S={mode:'phone',addr:'',hist:[]},tok='',hist=[],raw='',busy=false,halted=false,loaded=false,hasModel=false,dl=false;
 let remote=[],rstatus='',cid=0,timer=0,note='',last='',hidden=false,gen=0;
-const save=()=>call('save',{state:JSON.stringify(Object.assign(S,{hist}))}).catch(()=>{});
+const save=()=>call('save',{state:JSON.stringify(Object.assign(S,{hist:S.forget?[]:hist}))}).catch(()=>{});
 
 function clean(t){t=t.replace(/<think>[\s\S]*?(<\/think>|$)/g,'');const i=t.indexOf('</think>');if(i>=0)t=t.slice(i+8);return t.trim()}
 
@@ -130,7 +152,7 @@ function flash(t){note=t;render();setTimeout(()=>{if(note==t){note='';render()}}
 function view(){const R=S.mode=='remote',I=S.mode=='image',chat=I?false:R?!!tok:hasModel;
 $('mRemote').className=R?'on':'';$('mPhone').className=S.mode=='phone'?'on':'';$('mImage').className=I?'on':'';
 pics();
-$('login').hidden=!(R&&!tok);$('setup').hidden=!(S.mode=='phone'&&!hasModel);$('menu').hidden=true;
+$('login').hidden=!(R&&!tok);$('setup').hidden=!(S.mode=='phone'&&!hasModel);if(!$('pause').hidden)fillMenu();
 for(const i of['log','status','send'])$(i).hidden=!chat;$('confirm').hidden=true;last='';$('log').textContent='';
 if(chat)render()}
 
@@ -146,14 +168,60 @@ $('sbtn').textContent=!R&&busy?'Stop':'Send'}
 function mode(m){S.mode=m;note='';$('optin').hidden=true;save();view();if(m=='remote')tick();else{gen++;clearTimeout(timer)}}
 $('mImage').onclick=()=>mode('image');$('mRemote').onclick=()=>mode('remote');$('mPhone').onclick=$('alone').onclick=()=>mode('phone');
 
-$('more').onclick=()=>{const M=$('menu');if(!M.hidden){M.hidden=true;return}M.textContent='';
-const add=(t,f,sure)=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>{if(sure){sure=false;b.textContent='Tap again to remove';return}M.hidden=true;f()};M.appendChild(b)};
-if(S.mode=='image'){if(I.supported&&!idl&&!drawing){add(I.adult?'Turn off adult mode':'Adult mode...',()=>{if(I.adult)setAdult(false);else{$('iagree').checked=false;$('iyes').disabled=true;$('optin').hidden=false;$('pics').scrollTop=0}});
-if(I.stored)add('Remove image models',async()=>{I=await call('imageRemove');$('ierr').textContent='';pics()},true)}}
-else if(S.mode=='remote'){if(tok)add('Sign out',async()=>{try{await api('/api/logout',{})}catch(e){}drop('Signed out.')})}
-else if(hasModel){add('New chat',()=>{if(busy)return flash('Stop the reply first.');hist=[];save();render()});
-add('Remove model',async()=>{if(busy)return flash('Stop the reply first.');await call('removeModel');hasModel=loaded=false;view()},true)}
-if(!M.children.length)add('Close',()=>{});M.hidden=false};
+// Pause menu.
+const SIZES=[[14,'Small'],[16,'Medium'],[19,'Large'],[22,'Extra large']];
+const THEMES=[['green','Green'],['amber','Amber'],['ice','Ice']];
+const REPLIES=[['','Normal'],['short','Short',' (Answer in one or two sentences.)'],['long','Detailed',' (Give a detailed answer.)']];
+let ver='',upd=null,updBusy=false;
+const pick=(l,v)=>l.find(o=>o[0]==v)||l[0];
+function apply(){$('log').style.fontSize=(SIZES.find(o=>o[0]==S.size)||SIZES[1])[0]+'px';document.documentElement.dataset.theme=pick(THEMES,S.theme)[0]}
+function say(t){$('mnote').textContent=t||''}
+function closeMenu(){$('pause').hidden=true;$('optin').hidden=true;$('menu').hidden=false;say('')}
+window.danBack=()=>{if($('pause').hidden)return false;if(!$('optin').hidden){hideOptin();return true}closeMenu();return true};
+document.addEventListener('keydown',e=>{if(e.key=='Escape')danBack()});
+function hideOptin(){$('optin').hidden=true;$('menu').hidden=false}
+$('resume').onclick=closeMenu;
+$('more').onclick=()=>{if(document.activeElement)document.activeElement.blur();say('');hideOptin();fillMenu();$('pause').hidden=false;$('pause').scrollTop=0;
+$('about').textContent=ver?'DAN '+ver:'DAN';
+if(ver)call('storage',{}).then(r=>{$('about').textContent='DAN '+ver+(r.bytes?' · models use '+mb(r.bytes):'')}).catch(()=>{})};
+function fillMenu(){const M=$('menu');M.textContent='';
+const head=t=>{const h=document.createElement('h3');h.textContent=t;M.appendChild(h)};
+const add=(t,f,o)=>{o=o||{};const b=document.createElement('button');b.textContent=t;b.disabled=!!o.off;
+if(o.v){const v=document.createElement('span');v.textContent=o.v;b.appendChild(v)}
+b.onclick=async()=>{if(o.sure){o.sure=false;b.textContent='Tap again to remove';return}say('');
+try{await f()}catch(x){say(x||'Something went wrong.')}};M.appendChild(b)};
+const cycle=(t,l,k,d)=>{const i=Math.max(0,l.findIndex(o=>o[0]==(S[k]===undefined?d:S[k])));
+add(t,()=>{S[k]=l[(i+1)%l.length][0];apply();save();fillMenu()},{v:l[i][1]})};
+const chatText=S.mode=='remote'?(tok?remote.map(m=>(m.r=='u'?'> ':'')+m.t).join('\n\n'):''):S.mode=='phone'&&hasModel?hist.map((t,i)=>(i%2?'':'> ')+t).join('\n\n'):'';
+
+head('Chat');
+if(hasModel)add('New chat',()=>{if(busy)return say('Stop the reply first.');hist=[];save();closeMenu();mode('phone')});
+if(ver&&chatText)add('Copy chat',async()=>{await call('copy',{text:chatText});say('Chat copied.')});
+cycle('Reply length',REPLIES,'reply','');
+add('Remember chat',()=>{S.forget=!S.forget;save();fillMenu();if(S.forget)say('Chat history is cleared when DAN closes.')},{v:S.forget?'Off':'On'});
+if(hasModel)add('Remove chat model',async()=>{if(busy)return say('Stop the reply first.');if(drawing)return say('Wait for the image to finish.');
+await call('removeModel');hasModel=loaded=false;closeMenu();view()},{sure:true});
+
+if(I&&I.supported){head('Images');const off=idl||drawing;
+add(I.adult?'Turn off adult mode':'Adult mode...',async()=>{if(I.adult){await setAdult(false);fillMenu();say('Adult mode is off.')}
+else{$('iagree').checked=false;$('iyes').disabled=true;$('menu').hidden=true;$('optin').hidden=false;$('pause').scrollTop=0}},{v:I.adult?'On':'Off',off});
+if(I.stored)add('Remove image models',async()=>{I=await call('imageRemove');$('ierr').textContent='';closeMenu();pics()},{sure:true,off});
+if(off){const n=document.createElement('p');n.className='err';n.style.cssText='margin:0;font-size:13px';n.textContent='Available when the current image task ends.';M.appendChild(n)}}
+
+head('Display');
+cycle('Text size',SIZES,'size',16);
+cycle('Color',THEMES,'theme','green');
+if(ver)add('Keep screen on',async()=>{await call('awake',{on:!S.awake});S.awake=!S.awake;save();fillMenu()},{v:S.awake?'On':'Off'});
+
+if(tok||ver)head('App');
+if(tok)add('Sign out of desktop',async()=>{try{await api('/api/logout',{})}catch(e){}closeMenu();drop('Signed out.')});
+if(ver)add(upd?'Download update '+upd:'Check for updates',update,{off:updBusy})}
+
+async function update(){updBusy=true;fillMenu();
+try{if(upd){say('Downloading and checking the update...');const r=await call('updateGet');upd=null;say(r.message)}
+else{say('Checking for updates...');const r=await call('updateCheck');upd=r.newer?r.version:null;say(upd?'DAN '+upd+' is available.':'You have the latest version.')}}
+catch(x){upd=null;say(x||'Could not check for updates.')}
+updBusy=false;fillMenu()}
 
 $('login').onsubmit=async e=>{e.preventDefault();$('lerr').textContent='';const a=address($('addr').value),k=$('key').value;
 if(!a)return $('lerr').textContent='Enter the address DAN shows, like 100.64.0.1:8765.';if(!k)return $('lerr').textContent='Enter your access key.';
@@ -167,7 +235,7 @@ const t=$('msg').value.trim();if(!t)return;
 if(S.mode=='phone'&&drawing)return flash('Wait for the image to finish.');
 if(S.mode=='remote'){try{const j=await api('/api/send',{text:t});$('msg').value='';if(j.queued)flash('Queued.');tick()}catch(x){if(x)flash(x)}return}
 $('msg').value='';busy=true;halted=false;raw='';hist.push(t,'');render();
-try{if(!loaded){await call('load');loaded=true;render()}if(!halted)await call('chat',{turns:hist.slice(0,-1)})}
+try{if(!loaded){await call('load');loaded=true;render()}if(!halted){const turns=hist.slice(0,-1);turns[turns.length-1]+=pick(REPLIES,S.reply)[2]||'';await call('chat',{turns})}}
 catch(x){flash(x)}
 busy=false;if(!hist[hist.length-1])hist[hist.length-1]='(no reply)';if(hist.length>40)hist=hist.slice(-40);save();render()};
 
@@ -195,11 +263,11 @@ $('pic').hidden=$('isave').hidden=!I.image;if(I.image&&$('pic').getAttribute('sr
 $('iwords').hidden=!I.adult;$('iwordlist').textContent=I.words||'';$('dbtn').textContent=drawing?'Stop':'Draw'}
 async function getImageModel(){idl=true;$('ibar').value=0;$('ierr').textContent='Starting download...';pics();
 try{I=await call('imageDownload');$('ierr').textContent=''}catch(x){$('ierr').textContent=x}idl=false;pics()}
-async function setAdult(on){$('optin').hidden=true;$('ierr').textContent='';
-try{I=await call('imageAdult',{on});$('prompt').value='';pics();if(on&&!I.ready)getImageModel()}catch(x){$('ierr').textContent=x}}
+async function setAdult(on){hideOptin();$('ierr').textContent='';
+try{I=await call('imageAdult',{on});$('prompt').value='';pics();if(on){closeMenu();mode('image')}if(on&&!I.ready)getImageModel()}catch(x){say(x)}}
 $('idl').onclick=getImageModel;$('icancel').onclick=()=>call('imageCancel');
 $('iagree').onchange=()=>$('iyes').disabled=!$('iagree').checked;
-$('iyes').onclick=()=>{if($('iagree').checked)setAdult(true)};$('ino').onclick=()=>$('optin').hidden=true;
+$('iyes').onclick=()=>{if($('iagree').checked)setAdult(true)};$('ino').onclick=hideOptin;
 $('isave').onclick=async()=>{try{await call('imageSave');$('ierr').textContent='Saved to Pictures/DAN.'}catch(x){$('ierr').textContent=x}};
 $('draw').onsubmit=async e=>{e.preventDefault();
 if(drawing){dstop=true;$('ierr').textContent='Stopping...';return call('drawStop')}
@@ -211,5 +279,5 @@ catch(x){$('ierr').textContent=x}
 clearInterval(clock);drawing=false;pics()};
 
 (async()=>{const i=await call('init');I=i.images||null;$('mImage').hidden=!I;try{Object.assign(S,JSON.parse(i.state||'{}'))}catch(e){}
-if(S.mode=='image'&&!I)S.mode='phone';hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
+if(S.mode=='image'&&!I)S.mode='phone';ver=i.version||'';apply();if(ver&&S.awake)call('awake',{on:true}).catch(()=>{});hist=Array.isArray(S.hist)?S.hist:[];if(hist.length%2)hist.pop();tok=S.addr?(i.token||''):'';hasModel=!!i.model;$('addr').value=S.addr;view();tick()})();
 </script></body></html>

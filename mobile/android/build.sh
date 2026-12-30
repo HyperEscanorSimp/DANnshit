@@ -120,6 +120,11 @@ fi
 "$BT/apksigner" sign --ks "$KEY" --ks-pass env:DAN_KEYSTORE_PASS --out "$APK" "$PKG/aligned.apk"
 rm -f "$APK.idsig"
 
+# The in-app updater reads this file from beside the published APK.
+CODE=$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' "$HERE/AndroidManifest.xml")
+NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$HERE/AndroidManifest.xml")
+echo "$CODE $NAME $(sha256sum "$APK" | cut -d' ' -f1)" > "$(dirname "$APK")/update.txt"
+
 echo "Built $APK"
 if [ "$INSTALL" = 1 ]; then
   "$SDK/platform-tools/adb" install -r "$APK"
