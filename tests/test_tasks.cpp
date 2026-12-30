@@ -947,15 +947,6 @@ static void test_persona() {
   CHECK(take_scene_tag(t).empty() && t == "See [1] and [note: x]");
   t = "[Picture: short visual description of what the picture shows]";
   CHECK(take_scene_tag(t).empty() && t.empty());
-  CHECK(scene_action("*sends you a photo of the snowy harbor* Pretty, right?") == "the snowy harbor");
-  CHECK(scene_action("Did you send a photo of the harbor?").empty());
-  CHECK(asks_for_scene("Can you send me a picture of your cat?") && asks_for_scene("send a selfie"));
-  CHECK(asks_for_scene("show me it") && asks_for_scene("can i see it?"));
-  CHECK(asked_scene("show me it", "*holds it out* Here, a picture of a cute kitten playing with yarn. *smiles*") == "a cute kitten playing with yarn");
-  CHECK(!asks_for_scene("I took a picture yesterday") && !asks_for_scene("stop sending pictures"));
-  CHECK(asked_scene("Send me a picture of a red barn?", "Here you go!") == "a red barn");
-  CHECK(asked_scene("Send me a picture of a red barn?", "Sorry, I can't.").empty());
-  CHECK(asked_scene("Send me a picture of your cat", "Sure").empty());
   std::string told = "We climb the last ridge and the whole valley opens below us, with a silver river winding past the old castle walls.";
   CHECK(fits_scene("a silver river below an old castle", "Look!", told));
   CHECK(!fits_scene("numbers on a whiteboard", "add 1 and 2", "That is 3.") && !fits_scene("coffee on a park bench", "Hi", told));

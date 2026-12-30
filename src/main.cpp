@@ -4822,7 +4822,7 @@ struct App {
     std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
     const auto &ps = persona_presets();
     if (sub.empty() || sub == "show" || sub == "list") {
-      std::string o = p.empty() ? "This chat uses the default personality." : "Character: " + (p.name.empty() ? "(unnamed)" : p.name) + (p.desc.empty() ? "" : "\n" + p.desc);
+      std::string o = p.empty() ? "This chat uses the default personality." : "Character: " + (p.name.empty() ? "(unnamed)" : p.name) + (p.desc.empty() ? "" : "\n" + p.desc) + (p.traits.empty() ? "" : "\nTraits: " + p.traits);
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
@@ -4896,7 +4896,7 @@ struct App {
   int scene_fails = 0;
   int scene_held = 0;  // the drawing process held still during a reply
   bool scene_cpu = true;
-  bool scene_turn = false, scene_asked = false, scene_open = false;
+  bool scene_turn = false, scene_open = false;
   std::vector<std::pair<std::string, Image>> scene_cache;
 
   bool legacy_format() const { return !format_used.empty() && format_used != "model"; }
@@ -4904,25 +4904,8 @@ struct App {
 
   // Decides whether this reply may bring a picture.
   void offer_scene(std::string &ask) {
-    scene_asked = asks_for_scene(ask);
     scene_open = false;
-    if (!scenes_on()) return;
-    if (installed_for("image").empty()) {
-      if (scene_asked && scene_told != store.chat) {
-        scene_told = store.chat;
-        notice("Characters can send pictures once image generation is installed. /draw download adds it.");
-      }
-      return;
-    }
-    if (scene_chat) {
-      if (scene_asked) notice("Another picture is still being drawn. Ask again when it is done.");
-      return;
-    }
-    if (scene_asked) {
-      scene_open = true;
-      ask += "\n\n(If you send a picture, end your reply with [Picture: short visual description].)";
-      return;
-    }
+    if (!scenes_on() || installed_for("image").empty() || scene_chat) return;
     if (scene_fails >= 2) return;
     // No picture for four turns after the last one.
     int turns = 0, first = 1;
@@ -4994,21 +4977,12 @@ struct App {
     std::string what;
     if (scene_open) {
       what = take_scene_tag(text);
-      if (!what.empty() && !scene_asked && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
-      if (what.empty()) what = scene_action(text);
+      if (!what.empty() && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
     }
-    if (what.empty() && !stopped && llm->state() == LlmState::Ready &&
-        (scene_asked || (scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos)))
-      return start_judge();
-    if (what.empty() && scene_asked) {
-      // "Show me it" can refer to something the character said a few turns ago.
-      std::string before = text;
-      int n = 0;
-      for (size_t i = msgs.size(); i-- > 0 && n < 4;)
-        if (msgs[i].role == Role::Assistant) before += "\n" + msgs[i].text, n++;
-      what = asked_scene(last_ask(chat_ctx), before);
+    if (what.empty()) {
+      if (!stopped && llm->state() == LlmState::Ready && scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos) start_judge();
+      return;
     }
-    if (what.empty()) return;
     start_scene(what);
   }
 
@@ -5021,7 +4995,6 @@ struct App {
       (seen++ < 4 ? recent : older) += msgs[i].text + "\n";
     }
     if (unsafe_scene(what, people, recent, older)) {
-      if (scene_asked) notice("DAN will not draw that picture.");
       return;
     }
     std::string engine = image_engine(store.data_dir), model = image_model(), cpu_engine = engine;
@@ -5033,7 +5006,6 @@ struct App {
     Specs sp = read_specs(store.data_dir);
     long long need = image_low_memory(engine) ? (384ll << 20) : bytes_of(model) + (512ll << 20);
     if (!gpu && sp.ram_total > 0 && sp.ram_free < need) {
-      if (scene_asked) notice("There is not enough free memory to draw a picture while chatting.");
       return;
     }
     std::error_code ec;
@@ -8399,8 +8371,7 @@ struct App {
           stay("Default", "/persona reset", p.empty() && avatar.rgb.empty());
           for (auto &x : persona_presets()) stay(x.label, std::string("/persona preset ") + x.id, p.preset == x.id);
           fill(p.name.empty() ? "Set name" : "Name: " + p.name, "/persona name " + p.name);
-          fill(p.desc.empty() || !p.preset.empty() ? "Custom description" : "Edit description", "/persona desc " + (p.preset.empty() ? p.desc : ""));
-          run("Edit description in a window", "/persona edit");
+          run("Edit character (description, traits, picture)", "/persona edit");
           run(avatar.rgb.empty() ? "Upload picture" : "Change picture", "/persona picture");
           if (drawer_can_draw && !p.empty()) run("Generate picture", "/persona generate");
           if (!avatar.rgb.empty()) stay("Remove picture", "/persona picture remove");
@@ -9005,7 +8976,7 @@ struct App {
     desc_edit_path = path, desc_edit_chat = store.chat;
     suggesting = quit_asked = ed_force = false;
     ed_top = ed_left = 0;
-    ed_note = "Editing the character's description. Blank lines start a new paragraph. Ctrl+S saves it to the character (up to 1200 characters).";
+    ed_note = "Describe her below. Blank lines start a new paragraph. Ctrl+S saves (up to 1200 characters).";
     show_editor(true);
   }
 
@@ -9123,7 +9094,26 @@ struct App {
     open_code(arg);
   }
 
-  int ed_y0() const { return bar_h() + u(40); }
+  bool char_window() const { return editing && !desc_edit_path.empty() && ed.path == desc_edit_path; }
+
+  static const std::vector<std::string> &trait_list() {
+    static const std::vector<std::string> v = {"shy", "cheerful", "playful", "caring", "curious", "calm", "bold", "sarcastic", "serious", "moody", "loyal", "flirty"};
+    return v;
+  }
+
+  // Rows of trait chips that fit the window width.
+  int trait_rows() const {
+    int x = u(14), rows = 1;
+    for (const auto &t : trait_list()) {
+      int w = (int)(t.size() + 2) * small.adv + u(16);
+      if (x + w > W - u(12)) x = u(14), rows++;
+      x += w + u(6);
+    }
+    return rows;
+  }
+
+  int char_h() const { return char_window() ? u(40) + trait_rows() * u(32) + u(34) : 0; }
+  int ed_y0() const { return bar_h() + u(40) + char_h(); }
   int ed_row() const { return small.height + u(4); }
   int ed_rows() const { return std::max(1, (view_h - ed_y0() - u(6)) / ed_row()); }
   int ed_x0() const { return u(14) + (int)(std::to_string(ed.lines()).size() + 2) * small.adv; }
@@ -9197,6 +9187,71 @@ struct App {
     }
   }
 
+  int ed_chip(const std::string &label, const std::string &cmd, int x, int y, bool on) {
+    Btn b;
+    b.label = label, b.cmd = cmd, b.h = u(26), b.w = glyphs(label) * small.adv + u(16), b.y = y, b.x = x;
+    bool hot = b.hit(hover_x, hover_y);
+    cv.round_rect(b.x, b.y, b.w, b.h, u(6), on || hot ? kGreen : kEdge);
+    if (!on) cv.round_rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, u(6) - 1, kBox);
+    cv.text(small, label, b.x + u(8), b.y + (b.h - small.height) / 2 + small.asc, on ? kBg : kGreen);
+    ed_btns.push_back(b);
+    return b.x + b.w + u(6);
+  }
+
+  // The part of the character window above the description: picture, name and personality traits.
+  void draw_character_header() {
+    Persona &p = who();
+    int y = bar_h() + u(40), side = u(30), x = u(14);
+    if (!avatar.rgb.empty()) {
+      int crop = std::min(avatar.w, avatar.h), ox = (avatar.w - crop) / 2, oy = (avatar.h - crop) / 2;
+      for (int j = 0; j < side; j++)
+        for (int i = 0; i < side; i++) {
+          int px = x + i, py = y + j;
+          if (px < 0 || px >= W || py < 0 || py >= H) continue;
+          const unsigned char *c = avatar.rgb.data() + ((size_t)(oy + j * crop / side) * avatar.w + ox + i * crop / side) * 3;
+          cv.px[py * W + px] = (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+        }
+    } else {
+      cv.round_rect(x, y, side, side, u(6), kEdge);
+      cv.text(small, "?", x + (side - small.adv) / 2, y + (side - small.height) / 2 + small.asc, kDim);
+    }
+    x += side + u(10);
+    int by = y + (side - u(26)) / 2;
+    x = ed_chip("Name: " + (p.name.empty() ? std::string("(none)") : p.name), "c:name", x, by, false);
+    x = ed_chip(avatar.rgb.empty() ? "Add picture" : "Change picture", "c:pic", x, by, false);
+    x = ed_chip("Draw picture", "c:gen", x, by, false);
+    if (!avatar.rgb.empty()) x = ed_chip("Remove picture", "c:rmpic", x, by, false);
+    y += side + u(10);
+    cv.text(small, "Personality traits (click to turn on or off), then describe her below:", u(14), y + small.asc, kDim, W - u(12));
+    y += small.height + u(8);
+    x = u(14);
+    for (const auto &t : trait_list()) {
+      int w = (int)(t.size() + 2) * small.adv + u(16);
+      if (x + w > W - u(12)) x = u(14), y += u(32);
+      x = ed_chip(t, "c:trait:" + t, x, y, has_trait(p, t));
+    }
+  }
+
+  static bool has_trait(const Persona &p, const std::string &t) {
+    std::string all = "," + p.traits + ",";
+    return all.find("," + t + ",") != std::string::npos;
+  }
+
+  void toggle_trait(const std::string &t) {
+    Persona &p = who();
+    std::string out;
+    bool had = false;
+    std::istringstream in(p.traits);
+    for (std::string x; std::getline(in, x, ',');) {
+      if (x == t) had = true;
+      else if (!x.empty()) out += (out.empty() ? "" : ",") + x;
+    }
+    if (!had) out += (out.empty() ? "" : ",") + t;
+    p.traits = out;
+    p.preset.clear();
+    keep_persona();
+  }
+
   void draw_editor() {
     cv.rect(0, bar_h(), W, view_h - bar_h(), kBg);
     ed_btns.clear();
@@ -9207,6 +9262,8 @@ struct App {
       ed_button("Accept", "accept", x, ty, true);
     } else if (coding) {
       ed_button("Stop", "stop", x, ty);
+    } else if (char_window()) {
+      ed_button("Save description", "save", x, ty, ed.modified());
     } else {
       if (!ed.path.empty()) {
         ed_button("Ask AI", "ask", x, ty, ed.selected());
@@ -9215,6 +9272,7 @@ struct App {
       ed_button("Open", "open", x, ty);
     }
     std::string title = ed.path.empty() ? "Code editor" : base_name(ed.path) + (ed.modified() ? " *" : "");
+    if (char_window()) title = "Character" + (who().name.empty() ? std::string() : ": " + who().name) + (ed.modified() ? " *" : "");
     int tb = ty + (u(26) - small.height) / 2 + small.asc;
     int tx = cv.text(small, title, u(14), tb, kGreen, x);
 #ifdef _WIN32
@@ -9222,6 +9280,7 @@ struct App {
 #else
     if (!ed_note.empty()) cv.text(small, "  " + ed_note, tx, tb, kNotice, x);
 #endif
+    if (char_window()) draw_character_header();
     cv.rect(0, ed_y0() - u(4), W, 1, kSep);
     int y0 = ed_y0(), rh = ed_row(), rows = ed_rows(), x0 = ed_x0(), width = ed_cols();
     if (ed.path.empty()) {
@@ -9276,6 +9335,22 @@ struct App {
   }
 
   void ed_action(const std::string &c) {
+    if (c.rfind("c:", 0) == 0) {
+      if (c == "c:name") {
+        edit_in_input("/persona name " + who().name);
+        ed_focus = false;
+        ed_note = "Type the name below and press Enter.";
+      } else if (c == "c:pic") {
+        command("/persona picture");
+      } else if (c == "c:gen") {
+        command("/persona generate");
+      } else if (c == "c:rmpic") {
+        command("/persona picture remove");
+      } else if (c.rfind("c:trait:", 0) == 0) {
+        toggle_trait(c.substr(8));
+      }
+      return;
+    }
     if (c == "close") show_editor(false);
     else if (c == "open") pick_code();
     else if (c == "save") save_code();
@@ -9341,7 +9416,7 @@ struct App {
           code_command(line.size() > 5 ? trim(line.substr(5)) : "");
           return true;
         }
-        if (!c.empty() && c != "/revert" && c != "/theme" && c != "/quit" && c != "/exit") show_editor(false);
+        if (!c.empty() && c != "/revert" && c != "/theme" && c != "/persona" && c != "/quit" && c != "/exit") show_editor(false);
       }
       if (!ctrl && (ks == XK_Up || ks == XK_Down || ks == XK_Page_Up || ks == XK_Page_Down)) return true;
       return false;

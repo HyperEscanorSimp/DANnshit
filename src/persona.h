@@ -5,6 +5,7 @@
 // The character a chat-only chat plays.
 struct Persona {
   std::string preset, name, desc;
+  std::string traits;  // comma-separated personality traits
   std::string look;  // cached description of the picture
   bool empty() const { return name.empty() && desc.empty(); }
 };

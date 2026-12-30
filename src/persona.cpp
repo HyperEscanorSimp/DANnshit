@@ -49,7 +49,7 @@ Persona load_persona(const string &data_dir, int chat) {
   common_json j = common_json::parse_no_throw(o.str());
   if (!j.is_object()) return p;
   auto get = [&](const char *k) { return j.contains(k) && j.at(k).is_string() ? j.at(k).get<string>() : string(); };
-  p.preset = get("preset"), p.name = get("name"), p.desc = get("desc"), p.look = get("look");
+  p.preset = get("preset"), p.name = get("name"), p.desc = get("desc"), p.look = get("look"), p.traits = get("traits");
   return p;
 }
 
@@ -57,7 +57,7 @@ void save_persona(const string &data_dir, int chat, const Persona &p) {
   std::error_code ec;
   std::filesystem::create_directories(data_dir + "/chats", ec);
   string f = persona_file(data_dir, chat);
-  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}}).dump_safe(1) << "\n";
+  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}}).dump_safe(1) << "\n";
   std::filesystem::rename(f + ".tmp", f, ec);
 }
 
@@ -70,6 +70,11 @@ string persona_prompt(const Persona &p) {
   string who = p.name.empty() ? "this character" : p.name;
   string s = p.name.empty() ? "You are playing a character in this conversation." : "You are " + p.name + ".";
   if (!p.desc.empty()) s += " " + p.desc;
+  if (!p.traits.empty()) {
+    string t = p.traits;
+    for (size_t i = 0; (i = t.find(',', i)) != string::npos; i += 2) t.replace(i, 1, ", ");
+    s += "\nYour personality traits: " + t + ".";
+  }
   if (!p.look.empty()) s += "\nYour appearance: " + p.look;
   s += "\nStay in character as " + who + " and speak in the first person.";
   if (!p.name.empty())

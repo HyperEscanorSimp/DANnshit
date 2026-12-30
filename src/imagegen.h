@@ -33,12 +33,6 @@ extern const char *const kScenePrompt;
 extern const char *const kSceneOffer;
 // Removes picture tags such as "[Picture: ...]" from `text` and returns the first description, or "".
 std::string take_scene_tag(std::string &text, bool streaming = false);
-// The subject of a roleplay action such as "*sends you a photo of the lake*", or "".
-std::string scene_action(const std::string &text);
-// Whether a message asks the character for a picture.
-bool asks_for_scene(const std::string &text);
-// The subject named in such a request, or "" when none is named or `reply` declines.
-std::string asked_scene(const std::string &text, const std::string &reply);
 // Whether an unasked picture fits: the reply describes enough and the picture shares something with the exchange.
 bool fits_scene(const std::string &scene, const std::string &ask, const std::string &reply);
 // Whether a picture must not be drawn because it could sexualize a minor.
