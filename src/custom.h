@@ -15,7 +15,10 @@ struct Dataset {
   std::string error;
 };
 
-// Reads a dataset file or folder and detects its structure. The original is only read.
+// Fixes common typos, capitals and stray spaces. Text that looks like code is returned unchanged.
+std::string autocorrect(const std::string &text);
+
+// Reads a dataset file or folder, detects its structure and autocorrects the examples. The original is only read.
 Dataset read_dataset(const std::string &path);
 // Detects the structure of dataset text. `ext` is a lowercase file extension hint.
 Dataset parse_dataset(const std::string &text, const std::string &ext = "");

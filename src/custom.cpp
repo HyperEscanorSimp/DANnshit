@@ -406,7 +406,7 @@ static Dataset read_one(const string &path) {
   return parse_dataset(text, e);
 }
 
-Dataset read_dataset(const string &path) {
+static Dataset read_raw(const string &path) {
   std::error_code ec;
   if (!fs::is_directory(path, ec)) {
     if (!file_exists(path)) {
@@ -444,6 +444,79 @@ Dataset read_dataset(const string &path) {
   if (all.samples.empty()) return all.error = "No readable dataset files were found in " + path + ".", all;
   all.format = "a folder of " + std::to_string(used) + " file(s): " + kinds[0] + (kinds.size() > 1 ? " and others" : "");
   return all;
+}
+
+Dataset read_dataset(const string &path) {
+  Dataset d = read_raw(path);
+  for (auto &s : d.samples)
+    for (string *t : {&s.system, &s.prompt, &s.answer}) *t = autocorrect(*t);
+  return d;
+}
+
+// ---------- Autocorrect ----------
+
+static string fixed_word(const string &w) {
+  static const std::pair<const char *, const char *> fixes[] = {
+      {"i", "I"}, {"i'm", "I'm"}, {"i've", "I've"}, {"i'll", "I'll"}, {"i'd", "I'd"}, {"im", "I'm"}, {"ive", "I've"},
+      {"dont", "don't"}, {"doesnt", "doesn't"}, {"didnt", "didn't"}, {"isnt", "isn't"}, {"arent", "aren't"},
+      {"wasnt", "wasn't"}, {"werent", "weren't"}, {"couldnt", "couldn't"}, {"wouldnt", "wouldn't"},
+      {"shouldnt", "shouldn't"}, {"havent", "haven't"}, {"hasnt", "hasn't"}, {"youre", "you're"},
+      {"theyre", "they're"}, {"thats", "that's"}, {"whats", "what's"}, {"teh", "the"}, {"adn", "and"},
+      {"recieve", "receive"}, {"seperate", "separate"}, {"definately", "definitely"}, {"occured", "occurred"},
+      {"untill", "until"}, {"wich", "which"}, {"becuase", "because"}, {"thier", "their"}, {"alot", "a lot"}};
+  string l = lower(w);
+  for (auto &f : fixes)
+    if (l == f.first) {
+      string out = f.second;
+      if (std::isupper((unsigned char)w[0])) out[0] = (char)std::toupper((unsigned char)out[0]);
+      return out;
+    }
+  return w;
+}
+
+string autocorrect(const string &text) {
+  for (const char *code : {"```", "\t", "\n    ", "{", "();", "</", "#include", "def ", "://www."})
+    if (text.find(code) != string::npos) return text;
+  string out, gap;
+  bool start = true;  // the next word begins a sentence
+  for (size_t i = 0; i < text.size();) {
+    if (text[i] == ' ' || text[i] == '\n' || text[i] == '\r') {
+      gap += text[i++];
+      continue;
+    }
+    size_t e = text.find_first_of(" \r\n", i);
+    if (e == string::npos) e = text.size();
+    string chunk = text.substr(i, e - i);
+    i = e;
+    if (std::count(gap.begin(), gap.end(), '\n') > 1) start = true;
+    if (!out.empty()) {
+      bool punct = chunk.find_first_not_of(",.;!?") == string::npos;
+      if (gap.find('\n') != string::npos) out += gap;
+      else if (!punct) out += ' ';
+    }
+    gap.clear();
+
+    size_t a = 0, b = chunk.size();
+    while (a < b && std::ispunct((unsigned char)chunk[a])) a++;
+    while (b > a && std::ispunct((unsigned char)chunk[b - 1])) b--;
+    string word = chunk.substr(a, b - a);
+    // Links, paths, file names, numbers and names such as iPhone stay as written.
+    bool plain = !word.empty() && std::all_of(word.begin(), word.end(), [](unsigned char c) { return std::isalpha(c) || c == '\''; });
+    bool inner_capital = plain && std::any_of(word.begin() + 1, word.end(), [](unsigned char c) { return std::isupper(c); });
+    bool label = word == "i" && b < chunk.size() && (chunk[b] == ')' || chunk[b] == '.');
+    if (plain && !inner_capital && !label && chunk.find_first_of("/\\@_`=<>") == string::npos) {
+      word = fixed_word(word);
+      if (start && a == 0) word[0] = (char)std::toupper((unsigned char)word[0]);
+      chunk = chunk.substr(0, a) + word + chunk.substr(b);
+    }
+    out += chunk;
+
+    string l = lower(chunk);
+    bool abbreviation = l == "etc." || l == "vs." || l == "mr." || l == "mrs." || l == "dr." || l.find('.') + 1 < l.size();
+    char last = chunk.back();
+    start = (last == '!' || last == '?' || (last == '.' && !abbreviation));
+  }
+  return out;
 }
 
 // ---------- Storage ----------
