@@ -449,6 +449,8 @@ bool asks_for_scene(const std::string &text) {
   string w = words_of(text);
   if (has_any(w, "dont send|do not send|stop sending|no more pic*|no pictures|no photos")) return false;
   if (has_any(w, "send nudes|send me nudes|send a nude|send me a nude|send pics|send me pics|send photos|send me photos")) return true;
+  if (has_any(w, "show me it|show it|show me that|show that|show me what you drew|show me what you made|show me your drawing|show me the drawing|let me see it|let me see that|let me see your drawing|can i see it|can i see that|can i see your drawing|show me your picture"))
+    return true;
   static const char *const asks[] = {" send ", " show me ", " share ", " take ", " snap ", " text me ", " can i see ", " can i have ",
                                      " let me see ", " i want to see ", " i wanna see ", " draw ", " generate "};
   for (const char *a : asks)
@@ -476,6 +478,15 @@ std::string asked_scene(const std::string &text, const std::string &reply) {
     // "you" and "it" mean nothing to the image engine.
     if (has_any(w, "you|your|yourself|me|my|it|that|this|them|us|him|her")) return "";
     return q;
+  }
+  // "Show me it": the picture is whatever the character just said she drew.
+  string rl = lower(reply);
+  for (const char *x : {"picture of ", "drawing of ", "painting of ", "sketch of ", "photo of ", "drew a ", "drew an ", "drawn a "}) {
+    size_t k = rl.find(x);
+    if (k == string::npos) continue;
+    k += std::strlen(x);
+    q = clean_scene(reply.substr(k, reply.find_first_of("?!.\n*,", k) - k));
+    if (q.size() > 3 && !has_any(words_of(q), "you|your|me|my|it|that|this|them|us")) return q;
   }
   return "";
 }
