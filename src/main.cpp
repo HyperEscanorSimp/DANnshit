@@ -3123,6 +3123,22 @@ struct App {
            ".\n/gpu auto uses the GPU when it is faster, /gpu on always uses it, /gpu off turns it off.");
   }
 
+  // /specs: what this computer has, and what DAN is using of it.
+  void specs_command() {
+    Specs s = read_specs(store.data_dir);
+    std::string cpu = cpu_model(), dev = gpu_device(), b = gpu_backend();
+    int64_t used = s.ram_total > s.ram_free ? s.ram_total - s.ram_free : 0;
+    std::string o = "This computer:\n";
+    o += "CPU: " + (cpu.empty() ? std::string() : cpu + ", ") + std::to_string(s.cpus) + " threads" + (s.avx2 ? " (AVX2)" : "") + "\n";
+    o += "RAM: " + human_size((double)s.ram_free) + " free of " + human_size((double)s.ram_total) + " (" + human_size((double)used) + " in use)\n";
+    o += "Disk: " + human_size((double)s.disk_free) + " free where DAN keeps its data\n";
+    o += "GPU: " + (dev.empty() ? std::string("none found") : dev) + (b.empty() ? "" : " (" + b + " support built in)") + "\n";
+    o += "Chat model: " + (model_path.empty() ? std::string("none loaded") : base_name(model_path) + "  " + file_size(model_path)) +
+         (model_path.empty() ? "" : std::string(", running on the ") + (llm->on_gpu() ? "GPU" : "CPU")) + "\n";
+    o += "Largest model that fits: " + human_size((double)model_budget(s));
+    notice(o);
+  }
+
   // ---------- Skills ----------
 
   Skills skills;
@@ -9631,6 +9647,7 @@ struct App {
           "/background run on|off  keep tasks running after the window is closed\n"
           "/notify on|off     desktop notifications when tasks finish\n"
           "/gpu auto|on|off   GPU acceleration (automatic by default)\n"
+          "/specs             show this computer's CPU, RAM, disk and GPU\n"
           "/draw <text>       draw an image (/draw download adds image generation)\n"
           "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
           "/sound <text>      make a sound effect (/sound download adds it)\n"
@@ -9820,6 +9837,8 @@ struct App {
       flow_command(arg);
     } else if (cmd == "/gpu") {
       gpu_command(arg);
+    } else if (cmd == "/specs") {
+      specs_command();
     } else if (cmd == "/notify") {
       notify_command(arg);
     } else if (cmd == "/files") {
@@ -10060,7 +10079,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/memory", "/model", "/music", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},

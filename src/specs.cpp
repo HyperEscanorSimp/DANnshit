@@ -35,6 +35,17 @@ Specs read_specs(const string &data_dir) {
   return s;
 }
 
+string cpu_model() {
+  std::ifstream c("/proc/cpuinfo");
+  for (string line; std::getline(c, line);)
+    if (line.rfind("model name", 0) == 0 && line.find(':') != string::npos) {
+      string n = line.substr(line.find(':') + 1);
+      size_t a = n.find_first_not_of(" \t");
+      return a == string::npos ? "" : n.substr(a);
+    }
+  return "";
+}
+
 string describe_specs(const Specs &s) {
   return human_size((double)s.ram_free) + " of " + human_size((double)s.ram_total) + " RAM free, " +
          std::to_string(s.cpus) + " CPU threads" + (s.avx2 ? " (AVX2)" : "") + ", " +

@@ -4,6 +4,7 @@ param(
   [switch]$Uninstall,
   [switch]$Purge,
   [switch]$SkipModel,
+  [switch]$ToolsOnly,
   [string]$ModelUrl = "",
   [string]$Gpu = "auto",
   [string]$LlamaTag = "v1.2.0",
@@ -110,10 +111,11 @@ function WriteText($file, $text) { [IO.File]::WriteAllText($file, $text, (New-Ob
 
 if ($Help) {
   Write-Host @"
-Usage: setup.cmd [-SkipModel] [-ModelUrl URL] [-Gpu auto|vulkan|off] [-Uninstall [-Purge]]
+Usage: setup.cmd [-SkipModel] [-ToolsOnly] [-ModelUrl URL] [-Gpu auto|vulkan|off] [-Uninstall [-Purge]]
 
   (no option)         Download build tools and the model, build and install DAN.
   -SkipModel          Do not download a model.
+  -ToolsOnly          Only download the build tools and llama.cpp (used by the release build).
   -ModelUrl URL       Download a different .gguf model.
   -Gpu auto|vulkan|off  GPU support (default auto: Vulkan when a GPU is found).
   -Uninstall          Remove DAN and its build tools. Keeps settings and models.
@@ -131,12 +133,13 @@ $data = Join-Path $env:LOCALAPPDATA 'matrixchat'
 $config = Join-Path $env:APPDATA 'matrixchat'
 $models = Join-Path $data 'models'
 $app = Join-Path $env:LOCALAPPDATA 'Programs\DAN'
-$exe = Join-Path $app 'matrixchat.exe'
+$exe = Join-Path $app 'DAN.exe'
+$legacyExe = Join-Path $app 'matrixchat.exe'
 $tools = Join-Path $app 'tools'
 $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'DAN.lnk'
 $desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DAN.lnk'
 
-Get-Process matrixchat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
+Get-Process matrixchat, DAN -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -or $_.Path -eq $legacyExe } | ForEach-Object {
   Fail "DAN is running. Close it and run setup again."
 }
 
@@ -194,6 +197,13 @@ if (-not (Test-Path vendor\llama.cpp\CMakeLists.txt)) {
   Run git.exe @('clone', '--depth', '1', '--branch', $LlamaTag, 'https://github.com/ggml-org/llama.cpp', 'vendor/llama.cpp')
 }
 
+if ($ToolsOnly) {
+  New-Item -ItemType Directory -Force $data | Out-Null
+  WriteText (Join-Path $data 'tools') (($dirs -join "`n") + "`n")
+  Write-Host "Build tools are ready."
+  exit 0
+}
+
 if (-not $SkipModel) {
   $custom = [bool]$ModelUrl
   if (-not $custom) { $ModelUrl = 'https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf' }
@@ -242,7 +252,8 @@ if ($gpuBuild -eq 'auto') {
 }
 
 function BuildDan($kind) {
-  & cmake.exe -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DMATRIXCHAT_GPU=$kind" -DGGML_CCACHE=OFF `
+  # --log-level=WARNING hides the thousands of "Performing Test ... - Success" lines.
+  & cmake.exe --log-level=WARNING -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DMATRIXCHAT_GPU=$kind" -DGGML_CCACHE=OFF `
     "-DCMAKE_C_COMPILER=$((Join-Path $cc 'clang.exe').Replace('\', '/'))" "-DCMAKE_CXX_COMPILER=$cxx" `
     "-DCMAKE_RC_COMPILER=$((Join-Path $cc 'windres.exe').Replace('\', '/'))" `
     "-DCMAKE_MAKE_PROGRAM=$((Join-Path $ninja 'ninja.exe').Replace('\', '/'))" | Out-Host
@@ -260,6 +271,7 @@ $built = Join-Path $repo 'build\matrixchat.exe'
 if (-not (Test-Path $built)) { Fail "Build did not produce build\matrixchat.exe." }
 
 Copy-Item -Force $built $exe
+foreach ($old in $legacyExe, "$legacyExe.previous", "$legacyExe.old") { if (Test-Path $old) { Remove-Item -Force $old } }
 foreach ($old in "$exe.previous", "$exe.old") { if (Test-Path $old) { Remove-Item -Force $old } }
 
 # Remember the tools and where this copy came from so /update can rebuild DAN.

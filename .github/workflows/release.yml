@@ -97,3 +97,68 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: release/prune.sh 5
+
+  # Windows builds are published separately so a slow or failed Windows build never delays the Linux release.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: ['off', vulkan]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The same pinned compiler and tools that setup.cmd installs for users.
+      - name: Download the build tools
+        shell: pwsh
+        run: ./setup.ps1 -ToolsOnly
+      - name: Build every CPU level
+        shell: pwsh
+        run: ./release/build-windows.ps1 -Gpu ${{ matrix.gpu }} -Out dist
+      - name: Check the builds
+        shell: pwsh
+        run: |
+          $out = & "dist/check-windows-${{ matrix.gpu }}-x64.exe" --version | Out-String
+          Write-Host $out
+          if ($out -notmatch 'matrixchat') { throw 'The baseline build did not start.' }
+          Remove-Item dist/check-*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-dist-${{ matrix.gpu }}
+          path: dist
+          compression-level: 0
+          retention-days: 1
+
+  publish-windows:
+    needs: [publish, windows]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: win-dist-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the Windows builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! ls dist/windows-*.wlist >/dev/null 2>&1; then
+            echo "No Windows builds were produced; Windows installs will build from source."
+            exit 0
+          fi
+          release/manifest.sh dist "$GITHUB_SHA" windows
+          # The manifest goes last, so a half-uploaded release is never offered.
+          gh release upload "dan-$GITHUB_SHA" dist/*.zip --clobber
+          gh release upload "dan-$GITHUB_SHA" dist/manifest-windows.txt --clobber

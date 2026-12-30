@@ -7,6 +7,9 @@
 #if defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+#include <cpuid.h>
+#endif
 
 using std::string;
 
@@ -87,12 +90,59 @@ string glibc_version() {
 #endif
 }
 
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+// Reads the same feature names Linux shows in /proc/cpuinfo, so the CPU levels in release/cpu-levels.txt apply to both.
+string cpu_flags() {
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  if (!__get_cpuid(1, &a, &b, &c, &d)) return "";
+  string f;
+  auto add = [&](bool on, const char *name) {
+    if (on) f += string(" ") + name;
+  };
+  add(c & (1u << 0), "pni");
+  add(c & (1u << 9), "ssse3");
+  add(c & (1u << 19), "sse4_1");
+  add(c & (1u << 20), "sse4_2");
+  add(c & (1u << 23), "popcnt");
+  // AVX also needs the operating system to save the wider registers (XCR0 bits 1 and 2; 5-7 for AVX-512).
+  unsigned long long xcr0 = 0;
+  if (c & (1u << 27)) {
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    xcr0 = ((unsigned long long)hi << 32) | lo;
+  }
+  bool avx = (c & (1u << 28)) && (xcr0 & 6) == 6;
+  bool zmm = avx && (xcr0 & 0xE0) == 0xE0;
+  if (!avx) return f;
+  add(true, "avx");
+  add(c & (1u << 29), "f16c");
+  add(c & (1u << 12), "fma");
+  unsigned max = __get_cpuid_max(0, nullptr);
+  if (max < 7 || !__get_cpuid_count(7, 0, &a, &b, &c, &d)) return f;
+  add(b & (1u << 5), "avx2");
+  add(b & (1u << 8), "bmi2");
+  add(zmm && (b & (1u << 16)), "avx512f");
+  add(zmm && (b & (1u << 17)), "avx512dq");
+  add(zmm && (b & (1u << 28)), "avx512cd");
+  add(zmm && (b & (1u << 30)), "avx512bw");
+  add(zmm && (b & (1u << 31)), "avx512vl");
+  add(zmm && (c & (1u << 1)), "avx512vbmi");
+  add(zmm && (c & (1u << 11)), "avx512_vnni");
+  unsigned a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+  if (__get_cpuid_count(7, 1, &a1, &b1, &c1, &d1)) {
+    add(a1 & (1u << 4), "avx_vnni");
+    add(zmm && (a1 & (1u << 5)), "avx512_bf16");
+  }
+  return f;
+}
+#else
 string cpu_flags() {
   std::ifstream f("/proc/cpuinfo");
   for (string l; std::getline(f, l);)
     if (l.rfind("flags", 0) == 0 && l.find(':') != string::npos) return l.substr(l.find(':') + 1);
   return "";
 }
+#endif
 
 bool parse_manifest(const string &text, Manifest &m) {
   m = Manifest();

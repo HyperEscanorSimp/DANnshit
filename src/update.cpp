@@ -482,8 +482,15 @@ bool Updater::await_release(const string &commit, const std::function<int()> &fe
   return false;
 }
 
+// Prebuilt updates exist for 64-bit Linux (gzip files) and 64-bit Windows (zip files).
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+#define DAN_PREBUILT 1
+#elif defined(__linux__) && defined(__x86_64__)
+#define DAN_PREBUILT 1
+#endif
+
 string Updater::fetch_prebuilt(const string &commit, const string &gpu, const string &file) {
-#if !defined(__linux__) || !defined(__x86_64__)
+#ifndef DAN_PREBUILT
   (void)commit, (void)gpu, (void)file;
   return "there are no prebuilt updates for this system.";
 #else
@@ -495,6 +502,12 @@ string Updater::fetch_prebuilt(const string &commit, const string &gpu, const st
     return "this repository publishes no prebuilt updates.";
   }
 
+#ifdef _WIN32
+  // The two platforms publish separate manifests so one cannot be mistaken for the other.
+  const string list = "manifest-windows.txt", ext = ".zip";
+#else
+  const string list = "manifest.txt", ext = ".gz";
+#endif
   const string dir = data_dir_ + "/prebuilt";
   std::error_code ec;
   fs::remove_all(dir, ec);
@@ -508,8 +521,8 @@ string Updater::fetch_prebuilt(const string &commit, const string &gpu, const st
                 std::to_string(secs), "--max-filesize", std::to_string(max), "-w", "%{http_code}\\n", "-o", dir + "/" + name, "--", url},
                out, secs + 10, true) == 0;
   };
-  auto manifest = [&] { return get("manifest.txt", 65536, 30, true) ? 0 : 1; };
-  if (!get("manifest.txt", 65536, 30)) {
+  auto manifest = [&] { return get(list, 65536, 30, true) ? 0 : 1; };
+  if (!get(list, 65536, 30)) {
     // Only a missing file can mean the release is still being built.
     out = trim(out);
     bool missing = out.size() >= 3 && out.compare(out.size() - 3, 3, "404") == 0;
@@ -517,22 +530,38 @@ string Updater::fetch_prebuilt(const string &commit, const string &gpu, const st
     if (!missing || !await_release(commit, manifest)) return "no prebuilt update is published for this version yet.";
   }
   Manifest m;
-  std::ifstream mf(dir + "/manifest.txt", std::ios::binary);
+  std::ifstream mf(dir + "/" + list, std::ios::binary);
   std::stringstream text;
   text << mf.rdbuf();
   if (!parse_manifest(text.str(), m)) return "the prebuilt update's manifest could not be read.";
   if (m.commit != commit) return "the prebuilt update is for another version.";
+#ifndef _WIN32
   if (!version_at_least(glibc_version(), m.glibc)) return "the prebuilt update needs glibc " + m.glibc + ".";
+#endif
   const Prebuilt *b = pick_prebuilt(m, gpu, cpu_flags());
   if (!b) return "no prebuilt update fits this computer.";
-  if (b->file.size() < 4 || b->file.compare(b->file.size() - 3, 3, ".gz") != 0) return "the prebuilt update has an unknown format.";
+  if (b->file.size() <= ext.size() || b->file.compare(b->file.size() - ext.size(), ext.size(), ext) != 0)
+    return "the prebuilt update has an unknown format.";
 
   stage("downloading update (" + b->level + ")...");
-  string packed = dir + "/" + b->file, unpacked = packed.substr(0, packed.size() - 3);
+  string packed = dir + "/" + b->file;
+#ifdef _WIN32
+  string unpacked = dir + "/matrixchat.exe";
+#else
+  string unpacked = packed.substr(0, packed.size() - ext.size());
+#endif
   if (!get(b->file, b->size, 300) && (cancel_ || !get(b->file, b->size, 300, true))) return "could not download the prebuilt update.";
   if ((int64_t)fs::file_size(packed, ec) != b->size || ec || file_sha256(packed, &cancel_) != b->sha256)
     return "the prebuilt update failed its SHA-256 check.";
+#ifdef _WIN32
+  // Windows 10 and later ship tar.exe, which reads zip files. Use that copy, not one found on PATH.
+  const char *root = std::getenv("SystemRoot");
+  string tar = string(root && *root ? root : "C:\\Windows") + "\\System32\\tar.exe";
+  if (run({tar, "-xf", packed, "-C", dir, "matrixchat.exe"}, out, 120, true) != 0 || !fs::exists(unpacked, ec))
+    return "could not unpack the prebuilt update.";
+#else
   if (run({"gzip", "-d", "-f", packed}, out, 60, true) != 0) return "could not unpack the prebuilt update.";
+#endif
   chmod(unpacked.c_str(), 0700);
   if (run({unpacked, "--version"}, out, 20, true) != 0 || out.find("matrixchat") == string::npos)
     return "the prebuilt update did not start on this computer.";
@@ -650,7 +679,11 @@ void Updater::do_update(const string &gpu) {
   stage("downloading update...");
   string ref = "refs/remotes/" + in_.remote + "/" + in_.upstream;
   if (git({"fetch", "--quiet", in_.remote, "+refs/heads/" + in_.upstream + ":" + ref}, out, 180) != 0)
+  {
+    if (out.find("Permission denied") != string::npos)
+      return fail("the source folder " + in_.repo + " is not writable by you (it was probably set up as Administrator). Make it writable or run setup.cmd again from a normal window. " + tail_of(out, 200));
     return fail("could not download " + (shown_branch(in_.upstream).empty() ? string("the update") : in_.upstream) + ". " + tail_of(out, 200));
+  }
   if (git({"rev-parse", ref}, target) != 0 || !is_sha(target)) return fail("could not read the downloaded version.");
   string b = shown_branch(in_.branch), current = b.empty() ? "DAN is up to date." : "DAN is up to date (" + b + ").";
   if (target == in_.commit) return finish(current, false);

@@ -1,9 +1,14 @@
 // Usage: ios_test http://127.0.0.1:port key model.gguf [model-url]
+// Integration test for the iOS Swift code (Net, Engine, ModelDownload) without a simulator.
+// Arguments: base URL of a running desktop DAN, its access key, a local GGUF model for the engine
+// check, and optionally a model URL to exercise the download path. Prints "ok"/"FAIL" per check
+// and exits non-zero if any failed. Part 1 needs no server; part 2 talks to the desktop API.
 import Foundation
 
 @main
 struct IOSTest {
   static var bad = 0
+  // Records and prints one check result.
   static func check(_ ok: Bool, _ what: String) {
     print((ok ? "ok   " : "FAIL ") + what)
     if !ok { bad += 1 }
@@ -11,6 +16,9 @@ struct IOSTest {
 
   static func main() async throws {
     let a = CommandLine.arguments
+    // Part 1: pure validation. Plain HTTP must work only on Tailscale (100.64.0.0/10, *.ts.net,
+    // bare machine names) and local loopback; everything else needs HTTPS. Odd forms (embedded
+    // credentials, a numeric host like 2130706433 that is 127.0.0.1 in disguise) must be refused.
     check(Net.allowed("http://100.64.0.1:8765"), "Tailscale address")
     check(Net.allowed("http://desk.tail1.ts.net:8765"), "MagicDNS address")
     check(Net.allowed("http://desk:8765"), "bare machine name")
@@ -24,6 +32,9 @@ struct IOSTest {
     check(Net.modelLink("https://huggingface.co/x/y/resolve/main/m.gguf") != nil, "model link")
     check(Net.modelLink("http://huggingface.co/m.gguf") == nil, "plain HTTP model link is refused")
 
+    // Part 2: the full desktop API flow against the live server: a wrong key is rejected, the
+    // real key logs in and yields a session token, state/send work with it, and after logout the
+    // same token is rejected (401). `call` maps transport errors to (0, "") so checks just fail.
     let base = a[1]
     func call(_ path: String, _ token: String = "", _ body: String = "") async -> (Int, String) {
       (try? await Net.request(base: base, path: path, token: token, body: body)) ?? (0, "")
@@ -42,6 +53,7 @@ struct IOSTest {
     r = await call("/api/state", token)
     check(r.0 == 401, "signed-out session is refused")
 
+    // Part 3: load the model, ask a simple question and require a non-empty streamed reply.
     let engine = Engine()
     try await engine.load(a[3])
     var reply = ""
@@ -50,6 +62,9 @@ struct IOSTest {
     check(!reply.isEmpty, "engine reply: " + reply)
     await engine.unload()
 
+    // Part 4 (only when a model URL is given): the first download cancels itself from its first
+    // progress callback and must fail with "Download cancelled." leaving no file behind; the second
+    // download runs to completion and must produce the model file. A temp directory isolates it.
     if a.count > 4 {
       let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

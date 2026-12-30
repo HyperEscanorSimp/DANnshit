@@ -129,6 +129,7 @@ BIN_DIR=$HOME/.local/bin
 BIN=$BIN_DIR/matrixchat
 APP_DIR=$HOME/.local/share/applications
 DESKTOP=$APP_DIR/matrixchat.desktop
+ICON=$HOME/.local/share/icons/hicolor/256x256/apps/matrixchat.png
 
 refresh_menu() {
   if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$APP_DIR" ]; then
@@ -137,7 +138,7 @@ refresh_menu() {
 }
 
 if [ "$MODE" = uninstall ]; then
-  rm -f "$BIN" "$BIN.previous" "$DESKTOP" "$DATA_DIR/install"
+  rm -f "$BIN" "$BIN.previous" "$DESKTOP" "$ICON" "$DATA_DIR/install"
   refresh_menu
   echo "Removed $BIN and $DESKTOP."
   if [ "$PURGE" -eq 1 ]; then
@@ -349,6 +350,12 @@ fi
 exec_path=$(printf '%s' "$BIN" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
 work_path=$(printf '%s' "$DATA_DIR" | sed -e 's/\\/\\\\/g')
 
+# The menu icon: green DAN over a still of the rain. Fall back to the stock icon if it cannot be installed.
+icon=utilities-terminal
+if [ -f "$REPO_DIR/assets/dan.png" ] && mkdir -p "$(dirname "$ICON")" && cp "$REPO_DIR/assets/dan.png" "$ICON" 2>/dev/null; then
+  icon=$ICON
+fi
+
 cat > "$DESKTOP" <<EOF
 [Desktop Entry]
 Type=Application
@@ -357,7 +364,7 @@ Name=DAN
 Comment=Local AI chat
 Exec="$exec_path"
 Path=$work_path
-Icon=utilities-terminal
+Icon=$icon
 Terminal=false
 Categories=Utility;
 StartupNotify=false

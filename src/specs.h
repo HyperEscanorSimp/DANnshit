@@ -14,6 +14,8 @@ struct Specs {
 
 Specs read_specs(const std::string &data_dir);
 std::string describe_specs(const Specs &s);
+// The processor's model name (Linux only), or "" when the system does not report one.
+std::string cpu_model();
 // The largest model file that fits these specs.
 int64_t model_budget(const Specs &s);
 // Picks the GGUF file that best fits `s`. Returns -1 with `why` if none fits.
