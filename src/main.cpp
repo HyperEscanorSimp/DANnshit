@@ -3943,6 +3943,58 @@ struct App {
     }, true);
   }
 
+  // A replaced image model stays on disk until /draw keep, so /draw revert can go back to it.
+  std::string image_old() { return store.cfg.get("image_replace_old"); }
+  void end_image_replace() {
+    store.cfg.extra.erase("image_replace_old");
+    store.save_config();
+  }
+  bool image_replace_waiting() { return !image_old().empty() && file_exists(image_old()) && image_old() != image_model(); }
+
+  void replace_image_model(const std::string &arg, const std::vector<std::string> &list) {
+    if (image_replace_waiting())
+      return notice("A replacement is waiting. Use /draw keep to delete " + base_name(image_old()) + " or /draw revert to go back to it.");
+    if (arg.empty()) return notice("Usage: /draw replace <number from /draw, https link or owner/repository>");
+    std::string old = image_model();
+    if (old.empty()) return notice("There is no image model to replace. Use /draw download instead.");
+    int i = index_arg(arg, list.size());
+    store.cfg.extra["image_replace_old"] = old;
+    store.save_config();
+    if (i >= 0) {
+      if (list[i] == old) return end_image_replace(), notice("That image model is already in use.");
+      store.cfg.extra["image"] = list[i];
+      store.save_config();
+      return notice("Now using " + base_name(list[i]) + ". /draw keep deletes " + base_name(old) + ", /draw revert goes back to it.");
+    }
+    ModelRequest r;
+    r.kind = "image", r.target = arg, r.add = r.typed = true;
+    notice("Replacing " + base_name(old) + ". It stays until you run /draw keep. If the new model does not work, /draw revert goes back.");
+    handle_model_request(r, true);
+  }
+
+  void keep_image_model() {
+    if (image_old().empty()) return notice("There is no replacement waiting.");
+    if (!image_replace_waiting()) {
+      end_image_replace();
+      return notice("The new image model is not in use, so the old one was kept.");
+    }
+    std::string old = image_old();
+    if (std::remove(old.c_str()) != 0) return notice("Could not delete " + old + ".");
+    end_image_replace();
+    notice("Deleted " + base_name(old) + ".");
+  }
+
+  void revert_image_model() {
+    std::string old = image_old();
+    if (old.empty()) return notice("There is no replacement to revert.");
+    end_image_replace();
+    if (!file_exists(old)) return notice("The old image model is gone, so there is nothing to go back to.");
+    std::string nw = image_model();
+    store.cfg.extra["image"] = old;
+    store.save_config();
+    notice("Using " + base_name(old) + " again." + (nw == old || nw.empty() ? "" : " " + base_name(nw) + " is still installed."));
+  }
+
   void draw_command(const std::string &arg) {
     std::string a = lower(arg);
     auto list = image_models(store.data_dir);
@@ -3969,6 +4021,9 @@ struct App {
       store.save_config();
       return notice("Using the image model " + base_name(store.cfg.extra["image"]) + ".");
     }
+    if (a == "keep") return keep_image_model();
+    if (a == "revert") return revert_image_model();
+    if (a == "replace" || a.rfind("replace ", 0) == 0) return replace_image_model(a == "replace" ? "" : trim(arg.substr(8)), list);
     if (a.rfind("get ", 0) == 0 && index_arg(trim(a.substr(4)), image_ladder().size()) >= 0)
       return offer_image_model(image_ladder()[index_arg(trim(a.substr(4)), image_ladder().size())], "");
     if (plain_mode()) return notice(kPlainOff);
@@ -8407,6 +8462,10 @@ struct App {
           }
         }
         head("Images");
+        if (image_replace_waiting()) {
+          run("Keep new image model, delete " + base_name(image_old()), "/draw keep");
+          run("Revert to " + base_name(image_old()), "/draw revert");
+        }
         for (size_t i = 0; i < drawer_images.size(); i++)
           run(base_name(drawer_images[i]), "/draw use " + num(i),
               drawer_images[i] == store.cfg.get("image", drawer_images[0]));
@@ -9826,7 +9885,7 @@ struct App {
           "/notify on|off     desktop notifications when tasks finish\n"
           "/gpu auto|on|off   GPU acceleration (automatic by default)\n"
           "/specs             show this computer's CPU, RAM, disk and GPU\n"
-          "/draw <text>       draw an image (/draw download adds image generation)\n"
+          "/draw <text>       draw an image (/draw download adds image generation, /draw replace swaps the model)\n"
           "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
           "/sound <text>      make a sound effect (/sound download adds it)\n"
           "/music <text>      make music (/music download adds it)\n"
