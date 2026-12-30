@@ -7193,6 +7193,9 @@ struct App {
           }
           if (format_used != "model")
             notice("Using the " + format_used + " prompt format. Change it with /template <name>.");
+          if (!replace_old().empty() && model_path == replace_new())
+            notice("Try " + base_name(model_path) + " out. /model keep deletes " + base_name(replace_old()) +
+                   ", or /model revert goes back to it.");
           prev_model.clear();
           gpu_loaded();
           warm_chat();
@@ -7201,6 +7204,10 @@ struct App {
           model_desc.clear();
           save_model = false;
           notice(e.text);
+          if (!replace_old().empty() && model_path == replace_new()) {
+            notice("The new model did not load. " + base_name(replace_old()) + " was not deleted.");
+            end_replace();
+          }
           model_path.clear();
           if (!prev_model.empty() && file_exists(prev_model)) {
             std::string back;
@@ -7288,8 +7295,10 @@ struct App {
         addon_downloaded(path, err);
       } else if (!vision_dl.empty()) {
         vision_downloaded(path, err);
-      } else if (path.empty()) notice(err);
-      else {
+      } else if (path.empty()) {
+        notice(err);
+        if (!replace_old().empty() && model_path != replace_new()) end_replace();
+      } else {
         notice("Downloaded " + base_name(path) + ".");
         switch_model(path);
       }
@@ -8325,6 +8334,10 @@ struct App {
         run("Help", "/help");
         break;
       case 2: {
+        if (!replace_old().empty() && file_exists(replace_old())) {
+          run("Keep new model, delete " + base_name(replace_old()), "/model keep");
+          run("Revert to " + base_name(replace_old()), "/model revert");
+        }
         for (size_t i = 0; i < drawer_models.size(); i++)
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         for (size_t i = 0; i < choices.size(); i++) run(num(i) + ". " + choices[i].label, "/upgrade pick " + num(i));
@@ -9308,10 +9321,72 @@ struct App {
       store.save_config();
     }
     notice("Deleted " + base_name(path) + ".");
+    if (path == replace_old()) end_replace();
     if (!current) return;
     auto list = list_models(store.data_dir);
     if (list.empty()) prompt_for_model();
     else switch_model(list[0]);
+  }
+
+  // A replacement keeps the old model file until you choose /model keep, so /model revert can go back to it.
+  std::string replace_old() { return store.cfg.get("replace_old"); }
+  std::string replace_new() { return store.cfg.get("replace_new"); }
+  void end_replace() {
+    store.cfg.extra.erase("replace_old");
+    store.cfg.extra.erase("replace_new");
+    store.save_config();
+  }
+
+  void replace_model(const std::string &arg, const std::vector<std::string> &list) {
+    if (!replace_old().empty() && file_exists(replace_old()))
+      return notice("A replacement is waiting. Use /model keep to delete " + base_name(replace_old()) + " or /model revert to go back to it.");
+    if (arg.empty()) return notice("Usage: /model replace <number from /model, path or https link to a .gguf>");
+    if (model_path.empty() || !file_exists(model_path)) return notice("There is no model in use to replace. Use /model <n> instead.");
+    if (llm->state() == LlmState::Loading) return notice("A model is still loading.");
+    std::string target = arg, old = model_path, dest;
+    int i = index_arg(arg, list.size());
+    if (i >= 0) target = list[i];
+    if (lower(target).rfind("https://", 0) == 0) {
+      std::string name = url_model_name(target);
+      if (name.empty()) return notice("Give an https:// link that ends in .gguf.");
+      dest = real_path(models_dir(store.data_dir) + "/" + name);
+    } else {
+      dest = real_path(expand_path(target));
+    }
+    if (dest == old) return notice("That is the model already in use.");
+    store.cfg.extra["replace_old"] = old;
+    store.cfg.extra["replace_new"] = dest;
+    store.save_config();
+    notice("Replacing " + base_name(old) + " with " + base_name(dest) + ". The old model stays until you run /model keep.");
+    if (lower(target).rfind("https://", 0) == 0) download_model(target);
+    else switch_model(dest);
+    if (llm->state() != LlmState::Loading && !dl.active() && model_path != dest) end_replace();
+  }
+
+  void revert_model() {
+    std::string old = replace_old();
+    if (old.empty()) return notice("There is no replacement to revert.");
+    if (!file_exists(old)) {
+      end_replace();
+      return notice("The old model is gone, so there is nothing to go back to.");
+    }
+    if (llm->state() == LlmState::Loading) return notice("A model is still loading.");
+    std::string nw = replace_new();
+    end_replace();
+    if (dl.active()) dl.cancel();
+    switch_model(old);
+    notice("Going back to " + base_name(old) + (nw.empty() || !file_exists(nw) ? "." : ". " + base_name(nw) + " is still on disk; /model delete removes it."));
+  }
+
+  void keep_model() {
+    std::string old = replace_old();
+    if (old.empty()) return notice("There is no replacement waiting.");
+    if (!file_exists(old)) {
+      end_replace();
+      return notice("The old model is already gone.");
+    }
+    if (old == model_path) return notice("The old model is the one in use. Use /model revert only after switching.");
+    ask_delete(old);
   }
 
   int repo_best = -1, repo_chat = -1;
@@ -9839,7 +9914,14 @@ struct App {
           o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + "  " + file_size(list[i]) +
                (list[i] == model_path ? "  (in use)" : "");
         notice(o + "\n/model <n> switches, /model choose picks a file, /model delete <n> removes one, "
+                   "/model replace <n|link> swaps the current one (then /model keep or /model revert), "
                    "/download gets another.");
+      } else if (a == "keep") {
+        keep_model();
+      } else if (a == "revert") {
+        revert_model();
+      } else if (a == "replace" || a.rfind("replace ", 0) == 0) {
+        replace_model(a == "replace" ? "" : trim(arg.substr(8)), list);
       } else if (a == "choose" || a == "open" || a == "browse") {
         choose_model();
       } else if (a == "delete" || a.rfind("delete ", 0) == 0) {
