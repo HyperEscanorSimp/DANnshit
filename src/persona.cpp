@@ -143,7 +143,9 @@ string style_prompt(const Persona &p, const string &user) {
          " does, and move the scene forward with something they can respond to. Take the lead: in each reply do one new thing that "
          "changes the situation, and do it outright, like *I open the door and step outside*, not \"I could\", \"maybe\" or "
          "\"should I?\". Never ask \"would you like\" or \"are you sure\". When " + user +
-         " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. Never speak or act for " + user +
+         " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. "
+         "Don't announce what you are about to do: perform it in asterisks in the same reply. Not \"Watch closely.\" alone, "
+         "but \"Watch closely.\" *I flip the coin and catch it behind my back* Never speak or act for " + user +
          ", and never mention messages, texting or typing.";
 }
 
