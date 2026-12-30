@@ -31,14 +31,13 @@ final class Images {
 
   static final int SIZE = 512;
 
-  static final Model STANDARD = new Model("SDXS 512", "concedo/sdxs-512-tinySDdistilled-GGUF",
-      "3144d898d61492f8382ffcabec055733fc5b2a0e/sdxs-512-tinySDdistilled_Q8_0.gguf",
-      "409ab23582ee074c6b9d5395784fc0741b0599fb9d138686c69087c71678eb6a", 682847200L, "image-sdxs.gguf",
-      1, 1f, "", "");
+  static final Model STANDARD = new Model("SD-Turbo 512", "samoudi/sd-turbo-gguf", "main/sd_turbo_q4_0.gguf",
+      "d069ef2b2d3d5c2465662d706c242a1016db56163c109bd7e3008a94cdd00359", 1847909248L, "image-sdturbo.gguf",
+      4, 1f, "", "");
 
   /** Deletes what the adult mode of versions 1.2 to 1.4 left behind. */
   static void dropLeftovers(File dir, boolean adultAvatar) {
-    for (String n : new String[] {"image-adult.gguf", "image-adult.gguf.part", "last-adult.jpg"}) new File(dir, n).delete();
+    for (String n : new String[] {"image-sdxs.gguf", "image-sdxs.gguf.part", "image-adult.gguf", "image-adult.gguf.part", "last-adult.jpg"}) new File(dir, n).delete();
     if (adultAvatar) new File(dir, "avatar.jpg").delete();
   }
 
