@@ -3629,7 +3629,9 @@ struct App {
   std::vector<std::pair<std::string, std::string>> addon_dl;
   std::function<void()> addon_done;
 
-  void fetch_files(std::vector<std::pair<std::string, std::string>> files, std::function<void()> done) {
+  std::function<void()> addon_fail;
+
+  void fetch_files(std::vector<std::pair<std::string, std::string>> files, std::function<void()> done, std::function<void()> failed = nullptr) {
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     addon_dl.clear();
     for (auto &f : files)
@@ -3640,6 +3642,7 @@ struct App {
       }
     if (addon_dl.empty()) return done();
     addon_done = std::move(done);
+    addon_fail = std::move(failed);
     dl.start(addon_dl[0].first, addon_dl[0].second);
     notice("Downloading " + base_name(addon_dl[0].second) + "...");
   }
@@ -3649,7 +3652,11 @@ struct App {
     if (path.empty()) {
       addon_dl.clear();
       addon_done = nullptr;
-      return notice(err);
+      notice(err);
+      auto failed = std::move(addon_fail);
+      addon_fail = nullptr;
+      if (failed) failed();
+      return;
     }
     if (!addon_dl.empty()) {
       dl.start(addon_dl[0].first, addon_dl[0].second);
@@ -3885,6 +3892,7 @@ struct App {
       std::vector<std::pair<std::string, std::string>> files;
       if (engine) files.push_back({kImageEngineUrl, zip});
       files.push_back({c.url, dir + "/" + mn});
+      remember_url(dir + "/" + mn, c.url);
       fetch_files(files, [this, dir, mn, zip, engine] {
         auto ready = [this, dir, mn] {
           store.cfg.extra["image"] = dir + "/" + mn;
@@ -3933,7 +3941,7 @@ struct App {
       }
       if (!image_err.empty()) {
         notice(image_err);
-        if (fail_image_replace()) notice("The new image model failed, so DAN went back to the old one.");
+        if (!image_old().empty() && image_model() == store.cfg.get("image_replace_new")) restore_old_image("The new image model failed.");
         return;
       }
       last_image = out;
@@ -3948,70 +3956,71 @@ struct App {
     }, true);
   }
 
-  // A replaced image model stays on disk until /draw keep, so /draw revert can go back to it.
+  // Replacing an image model works like replacing the chat model: the old file goes first, and comes back if the new one fails.
   std::string image_old() { return store.cfg.get("image_replace_old"); }
   void end_image_replace() {
-    store.cfg.extra.erase("image_replace_old");
+    for (const char *k : {"image_replace_old", "image_replace_old_url", "image_replace_new"}) store.cfg.extra.erase(k);
     store.save_config();
   }
-  bool image_replace_waiting() { return !image_old().empty() && file_exists(image_old()) && image_old() != image_model(); }
 
-  // The old image model is deleted once the new one has drawn a picture, and restored if drawing fails.
   void finish_image_replace() {
-    if (!image_replace_waiting()) return;
-    std::string old = image_old();
-    end_image_replace();
-    if (std::remove(old.c_str()) == 0) notice("The new image model works, so " + base_name(old) + " was deleted to free space.");
+    if (!image_old().empty() && image_model() == store.cfg.get("image_replace_new")) end_image_replace();
   }
 
-  bool fail_image_replace() {
-    if (!image_replace_waiting()) return false;
-    revert_image_model();
-    return true;
+  void restore_old_image(const std::string &why) {
+    std::string old = image_old(), url = store.cfg.get("image_replace_old_url"), nw = store.cfg.get("image_replace_new");
+    end_image_replace();
+    if (!nw.empty() && nw != old && file_exists(nw)) delete_for_replace(nw);
+    store.cfg.extra.erase("image");
+    store.save_config();
+    if (url.empty()) return notice(why + " " + base_name(old) + " cannot be downloaded again automatically. Add one with /draw download.");
+    notice(why + " Downloading " + base_name(old) + " again...");
+    fetch_files({{url, old}}, [this, old] {
+      store.cfg.extra["image"] = old;
+      store.save_config();
+      notice("Using " + base_name(old) + " again.");
+    });
   }
 
   void replace_image_model(const std::string &arg, const std::vector<std::string> &list) {
-    if (image_replace_waiting())
-      return notice("A replacement is waiting. Use /draw keep to delete " + base_name(image_old()) + " or /draw revert to go back to it.");
-    if (arg.empty()) return notice("Usage: /draw replace <number from /draw, https link or owner/repository>");
+    if (!image_old().empty()) return notice("A replacement is waiting for the new model to draw. Use /draw revert to go back to " + base_name(image_old()) + ".");
+    if (arg.empty()) return notice("Usage: /draw replace <number from /draw or https link to a .gguf>");
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     std::string old = image_model();
     if (old.empty()) return notice("There is no image model to replace. Use /draw download instead.");
     int i = index_arg(arg, list.size());
-    store.cfg.extra["image_replace_old"] = old;
-    store.save_config();
-    if (i >= 0) {
-      if (list[i] == old) return end_image_replace(), notice("That image model is already in use.");
-      store.cfg.extra["image"] = list[i];
+    bool link = lower(arg).rfind("https://", 0) == 0;
+    if (i < 0 && !link) return notice("Give a number from /draw or an https:// link to a .gguf file.");
+    if (i < 0 && url_model_name(arg).empty()) return notice("Give an https:// link that ends in .gguf.");
+    std::string dest = i >= 0 ? list[i] : store.data_dir + "/image/" + url_model_name(arg);
+    if (dest == old) return notice("That image model is already in use.");
+    if (i < 0) {
+      std::string bad = unfit_model("image", url_model_name(arg));
+      if (!bad.empty()) return notice(bad);
+    }
+    std::string url = known_url(old);
+    std::string body = "Delete " + base_name(old) + " (" + file_size(old) + ") first to free space, then " + (i >= 0 ? "use " : "download ") + base_name(dest) + "?\n\n" +
+                       (url.empty() ? "The old model cannot be downloaded again automatically, so it will be gone if the new one fails."
+                                    : "If the new model fails, DAN downloads " + base_name(old) + " again.");
+    ask_prompt("Replace the image model?", body, "[Y] Replace", [this, old, url, dest, arg, i] {
+      store.cfg.extra["image_replace_old"] = old;
+      store.cfg.extra["image_replace_old_url"] = url;
+      store.cfg.extra["image_replace_new"] = dest;
+      delete_for_replace(old);
+      store.cfg.extra.erase("image");
       store.save_config();
-      return notice("Now using " + base_name(list[i]) + ". " + base_name(old) + " is deleted after the first picture it draws. /draw revert goes back before that.");
-    }
-    ModelRequest r;
-    r.kind = "image", r.target = arg, r.add = r.typed = true;
-    notice("Replacing " + base_name(old) + ". It is deleted after the new model draws its first picture. If the new model fails, DAN goes back to the old one.");
-    handle_model_request(r, true);
-  }
-
-  void keep_image_model() {
-    if (image_old().empty()) return notice("There is no replacement waiting.");
-    if (!image_replace_waiting()) {
-      end_image_replace();
-      return notice("The new image model is not in use, so the old one was kept.");
-    }
-    std::string old = image_old();
-    if (std::remove(old.c_str()) != 0) return notice("Could not delete " + old + ".");
-    end_image_replace();
-    notice("Deleted " + base_name(old) + ".");
-  }
-
-  void revert_image_model() {
-    std::string old = image_old();
-    if (old.empty()) return notice("There is no replacement to revert.");
-    end_image_replace();
-    if (!file_exists(old)) return notice("The old image model is gone, so there is nothing to go back to.");
-    std::string nw = image_model();
-    store.cfg.extra["image"] = old;
-    store.save_config();
-    notice("Using " + base_name(old) + " again." + (nw == old || nw.empty() ? "" : " " + base_name(nw) + " is still installed."));
+      if (i >= 0) {
+        store.cfg.extra["image"] = dest;
+        store.save_config();
+        return notice("Now using " + base_name(dest) + ". Draw something to try it; /draw revert goes back before that.");
+      }
+      remember_url(dest, arg);
+      fetch_files({{arg, dest}}, [this, dest] {
+        store.cfg.extra["image"] = dest;
+        store.save_config();
+        notice("Now using " + base_name(dest) + ". Draw something to try it; /draw revert goes back before that.");
+      }, [this] { restore_old_image("The new image model did not download."); });
+    });
   }
 
   void draw_command(const std::string &arg) {
@@ -4040,8 +4049,7 @@ struct App {
       store.save_config();
       return notice("Using the image model " + base_name(store.cfg.extra["image"]) + ".");
     }
-    if (a == "keep") return keep_image_model();
-    if (a == "revert") return revert_image_model();
+    if (a == "revert") return image_old().empty() ? notice("There is no replacement to revert.") : restore_old_image("Going back.");
     if (a == "replace" || a.rfind("replace ", 0) == 0) return replace_image_model(a == "replace" ? "" : trim(arg.substr(8)), list);
     if (a.rfind("get ", 0) == 0 && index_arg(trim(a.substr(4)), image_ladder().size()) >= 0)
       return offer_image_model(image_ladder()[index_arg(trim(a.substr(4)), image_ladder().size())], "");
@@ -7268,8 +7276,8 @@ struct App {
           if (format_used != "model")
             notice("Using the " + format_used + " prompt format. Change it with /template <name>.");
           if (!replace_old().empty() && model_path == replace_new())
-            notice("Say something to try " + base_name(model_path) + ". Once it replies, " + base_name(replace_old()) +
-                   " is deleted to free space. Until then /model revert goes back to it.");
+            notice("Say something to try " + base_name(model_path) + ". Until it replies, /model revert goes back to " + base_name(replace_old()) +
+                   " (downloads it again).");
           prev_model.clear();
           gpu_loaded();
           warm_chat();
@@ -7279,8 +7287,8 @@ struct App {
           save_model = false;
           notice(e.text);
           if (!replace_old().empty() && model_path == replace_new()) {
-            notice("The new model did not load. " + base_name(replace_old()) + " was not deleted.");
-            end_replace();
+            restore_old_model("The new model did not load.");
+            break;
           }
           model_path.clear();
           if (!prev_model.empty() && file_exists(prev_model)) {
@@ -7372,7 +7380,7 @@ struct App {
         vision_downloaded(path, err);
       } else if (path.empty()) {
         notice(err);
-        if (!replace_old().empty() && model_path != replace_new()) end_replace();
+        if (!replace_old().empty() && model_path.empty()) restore_old_model("The new model did not download.");
       } else {
         notice("Downloaded " + base_name(path) + ".");
         switch_model(path);
@@ -8409,10 +8417,7 @@ struct App {
         run("Help", "/help");
         break;
       case 2: {
-        if (!replace_old().empty() && file_exists(replace_old())) {
-          run("Keep new model, delete " + base_name(replace_old()), "/model keep");
-          run("Revert to " + base_name(replace_old()), "/model revert");
-        }
+        if (!replace_old().empty()) run("Revert to " + base_name(replace_old()), "/model revert");
         for (size_t i = 0; i < drawer_models.size(); i++)
           run(base_name(drawer_models[i]), "/model " + drawer_models[i], drawer_models[i] == model_path);
         for (size_t i = 0; i < choices.size(); i++) run(num(i) + ". " + choices[i].label, "/upgrade pick " + num(i));
@@ -8482,10 +8487,7 @@ struct App {
           }
         }
         head("Images");
-        if (image_replace_waiting()) {
-          run("Keep new image model, delete " + base_name(image_old()), "/draw keep");
-          run("Revert to " + base_name(image_old()), "/draw revert");
-        }
+        if (!image_old().empty()) run("Revert to " + base_name(image_old()), "/draw revert");
         for (size_t i = 0; i < drawer_images.size(); i++)
           run(base_name(drawer_images[i]), "/draw use " + num(i),
               drawer_images[i] == store.cfg.get("image", drawer_images[0]));
@@ -9400,81 +9402,107 @@ struct App {
       store.save_config();
     }
     notice("Deleted " + base_name(path) + ".");
-    if (path == replace_old()) end_replace();
     if (!current) return;
     auto list = list_models(store.data_dir);
     if (list.empty()) prompt_for_model();
     else switch_model(list[0]);
   }
 
-  // A replacement keeps the old model file until you choose /model keep, so /model revert can go back to it.
+  // Replacing a model deletes the old file first, so only the difference in size has to fit on disk. DAN remembers where
+  // the old model came from so it can download it again if the new one fails.
   std::string replace_old() { return store.cfg.get("replace_old"); }
   std::string replace_new() { return store.cfg.get("replace_new"); }
   void end_replace() {
-    store.cfg.extra.erase("replace_old");
-    store.cfg.extra.erase("replace_new");
+    for (const char *k : {"replace_old", "replace_old_url", "replace_new"}) store.cfg.extra.erase(k);
     store.save_config();
   }
 
-  // The old model is deleted once the new one has answered, which frees disk space.
   void finish_replace() {
-    if (replace_old().empty() || model_path != replace_new()) return;
-    std::string old = replace_old();
-    end_replace();
-    if (old != model_path && file_exists(old) && std::remove(old.c_str()) == 0)
-      notice("The new model works, so " + base_name(old) + " was deleted to free space.");
+    if (!replace_old().empty() && model_path == replace_new()) end_replace();
+  }
+
+  void remember_url(const std::string &path, const std::string &url) {
+    std::ofstream(path + ".url", std::ios::trunc) << url << "\n";
+  }
+
+  std::string known_url(const std::string &path) {
+    std::ifstream f(path + ".url");
+    std::string u;
+    if (f && std::getline(f, u) && lower(u).rfind("https://", 0) == 0) return trim(u);
+    std::string n = base_name(path);
+    for (auto &c : kCatalog)
+      if (url_model_name(c.url) == n) return c.url;
+    for (auto &c : image_ladder())
+      if (url_model_name(c.url) == n) return c.url;
+    return "";
+  }
+
+  void delete_for_replace(const std::string &path) {
+    std::remove(path.c_str());
+    std::remove((path + ".url").c_str());
   }
 
   void replace_model(const std::string &arg, const std::vector<std::string> &list) {
-    if (!replace_old().empty() && file_exists(replace_old()))
-      return notice("A replacement is waiting. Use /model keep to delete " + base_name(replace_old()) + " or /model revert to go back to it.");
+    if (!replace_old().empty())
+      return notice("A replacement is waiting for the new model to reply. Use /model revert to go back to " + base_name(replace_old()) + ".");
     if (arg.empty()) return notice("Usage: /model replace <number from /model, path or https link to a .gguf>");
     if (model_path.empty() || !file_exists(model_path)) return notice("There is no model in use to replace. Use /model <n> instead.");
     if (llm->state() == LlmState::Loading) return notice("A model is still loading.");
+    if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     std::string target = arg, old = model_path, dest;
     int i = index_arg(arg, list.size());
     if (i >= 0) target = list[i];
-    if (lower(target).rfind("https://", 0) == 0) {
+    bool link = lower(target).rfind("https://", 0) == 0;
+    if (link) {
       std::string name = url_model_name(target);
       if (name.empty()) return notice("Give an https:// link that ends in .gguf.");
       dest = real_path(models_dir(store.data_dir) + "/" + name);
     } else {
       dest = real_path(expand_path(target));
+      if (!file_exists(dest)) return notice("No such file: " + dest);
+      if (!is_gguf(dest)) return notice(dest + " is not a GGUF model.");
     }
     if (dest == old) return notice("That is the model already in use.");
-    store.cfg.extra["replace_old"] = old;
-    store.cfg.extra["replace_new"] = dest;
-    store.save_config();
-    notice("Replacing " + base_name(old) + " with " + base_name(dest) + ". The old model is deleted once the new one replies. If it fails to load, DAN goes back to the old one.");
-    if (lower(target).rfind("https://", 0) == 0) download_model(target);
-    else switch_model(dest);
-    if (llm->state() != LlmState::Loading && !dl.active() && model_path != dest) end_replace();
+    std::string url = known_url(old);
+    std::string body = "Delete " + base_name(old) + " (" + file_size(old) + ") first to free space, then " + (link ? "download " : "load ") + base_name(dest) + "?\n\n" +
+                       (url.empty() ? "The old model cannot be downloaded again automatically, so it will be gone if the new one fails."
+                                    : "If the new model fails, DAN downloads " + base_name(old) + " again.");
+    ask_prompt("Replace the chat model?", body, "[Y] Replace", [this, old, url, dest, target, link] {
+      store.cfg.extra["replace_old"] = old;
+      store.cfg.extra["replace_old_url"] = url;
+      store.cfg.extra["replace_new"] = dest;
+      llm->unload_model();
+      model_path.clear();
+      model_desc.clear();
+      delete_for_replace(old);
+      if (!store.cfg.model.empty() && real_path(expand_path(store.cfg.model)) == old) store.cfg.model.clear();
+      store.save_config();
+      if (link) download_model(target);
+      else switch_model(dest);
+    });
+  }
+
+  // Puts the old model back after the new one failed, or when asked to with /model revert.
+  void restore_old_model(const std::string &why) {
+    std::string old = replace_old(), url = store.cfg.get("replace_old_url"), nw = replace_new();
+    end_replace();
+    if (llm->state() == LlmState::Ready || llm->state() == LlmState::Loading) llm->unload_model();
+    model_path.clear();
+    model_desc.clear();
+    if (!nw.empty() && nw != old && file_exists(nw)) delete_for_replace(nw);
+    if (url.empty()) {
+      notice(why + " " + base_name(old) + " cannot be downloaded again automatically. Choose a model with /model or /download.");
+      return prompt_for_model();
+    }
+    notice(why + " Downloading " + base_name(old) + " again...");
+    download_model(url);
   }
 
   void revert_model() {
-    std::string old = replace_old();
-    if (old.empty()) return notice("There is no replacement to revert.");
-    if (!file_exists(old)) {
-      end_replace();
-      return notice("The old model is gone, so there is nothing to go back to.");
-    }
+    if (replace_old().empty()) return notice("There is no replacement to revert.");
     if (llm->state() == LlmState::Loading) return notice("A model is still loading.");
-    std::string nw = replace_new();
-    end_replace();
     if (dl.active()) dl.cancel();
-    switch_model(old);
-    notice("Going back to " + base_name(old) + (nw.empty() || !file_exists(nw) ? "." : ". " + base_name(nw) + " is still on disk; /model delete removes it."));
-  }
-
-  void keep_model() {
-    std::string old = replace_old();
-    if (old.empty()) return notice("There is no replacement waiting.");
-    if (!file_exists(old)) {
-      end_replace();
-      return notice("The old model is already gone.");
-    }
-    if (old == model_path) return notice("The old model is the one in use. Use /model revert only after switching.");
-    ask_delete(old);
+    restore_old_model("Going back.");
   }
 
   int repo_best = -1, repo_chat = -1;
@@ -9554,6 +9582,7 @@ struct App {
     if (name.empty()) return notice("Give an https:// link that ends in .gguf.");
     std::string dest = models_dir(store.data_dir) + "/" + name;
     if (file_exists(dest)) return switch_model(dest);
+    remember_url(dest, url);
     dl.start(url, dest);
     notice("Downloading " + name + "...");
   }
@@ -10002,10 +10031,8 @@ struct App {
           o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + "  " + file_size(list[i]) +
                (list[i] == model_path ? "  (in use)" : "");
         notice(o + "\n/model <n> switches, /model choose picks a file, /model delete <n> removes one, "
-                   "/model replace <n|link> swaps the current one (then /model keep or /model revert), "
+                   "/model replace <n|link> swaps the current one, /model revert goes back, "
                    "/download gets another.");
-      } else if (a == "keep") {
-        keep_model();
       } else if (a == "revert") {
         revert_model();
       } else if (a == "replace" || a.rfind("replace ", 0) == 0) {
