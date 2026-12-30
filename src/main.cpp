@@ -4652,9 +4652,28 @@ struct App {
     if (file_exists(p) && load_image(p, img)) avatar = shrink(img, 160);
   }
 
+  // A chat with a named character is shown under the character's name instead of its first message.
+  std::map<int, std::string> persona_names;
+
+  std::string chat_label(const ChatInfo &c) {
+    if (c.plain) {
+      auto it = persona_names.find(c.id);
+      if (it == persona_names.end()) it = persona_names.emplace(c.id, load_persona(store.data_dir, c.id).name).first;
+      if (!it->second.empty()) return it->second;
+    }
+    return c.title;
+  }
+
+  std::string current_label() {
+    for (const ChatInfo &c : store.chats)
+      if (c.id == store.chat) return chat_label(c);
+    return store.current_title();
+  }
+
   bool has_persona() { return plain_mode() && (!who().empty() || !avatar.rgb.empty()); }
 
   void keep_persona() {
+    persona_names.clear();
     save_persona(store.data_dir, persona_chat, persona);
     dirty = true;
   }
@@ -4812,6 +4831,7 @@ struct App {
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
       drop_persona(store.data_dir, store.chat);
+      persona_names.clear();
       persona = Persona(), avatar = Image();
       dirty = true;
       return notice("This chat uses the default personality again.");
@@ -8109,7 +8129,7 @@ struct App {
     if (a.empty() || a == "list") {
       std::string o = "Chats:";
       for (size_t i = 0; i < list.size(); i++)
-        o += "\n" + std::to_string(i + 1) + ". " + (list[i].title.empty() ? "(untitled)" : list[i].title) +
+        o += "\n" + std::to_string(i + 1) + ". " + (chat_label(list[i]).empty() ? "(untitled)" : chat_label(list[i])) +
              (list[i].plain ? "  (chat only)" : "") + (list[i].id == store.chat ? "  (open)" : "");
       return notice(o + "\n/chat new starts one, /chat <n> opens one, /chat delete <n> deletes one, /chat only on|off|new sets chat-only mode.");
     }
@@ -8152,6 +8172,7 @@ struct App {
                    places.end());
       llm->drop_prompt();
       drop_persona(store.data_dir, id);
+      persona_names.clear();
       persona_chat = 0;
       if (here) show_chat();
       return notice("Chat deleted.");
@@ -8299,7 +8320,7 @@ struct App {
       case 0:
         for (size_t i = 0; i < store.chats.size(); i++) {
           const ChatInfo &c = store.chats[i];
-          run((c.plain ? "[chat] " : "") + (c.title.empty() ? std::string("(untitled)") : c.title), "/chat id:" + std::to_string(c.id), c.id == store.chat);
+          run((c.plain ? "[chat] " : "") + (chat_label(c).empty() ? std::string("(untitled)") : chat_label(c)), "/chat id:" + std::to_string(c.id), c.id == store.chat);
         }
         head("");
         run("New chat", "/chat new");
@@ -8783,7 +8804,7 @@ struct App {
       folder(nb.x, nb.w, th, r, hot ? kGreen : kEdge, kDrawer);
       cv.text(small, nb.label, nb.x + u(8), base, hot ? kGreen : kTab);
       btns.push_back(nb);
-      std::string t = store.current_title();
+      std::string t = current_label();
       int space = (nb.x - x - u(20)) / small.adv;
       if (space >= 6) {
         bool none = t.empty();
