@@ -312,6 +312,7 @@ public class MainActivity extends Activity {
     boolean fresh = !dest.isFile();
     if (fresh) net.download(url, dest, sha, (done, total) -> {
       try {
+        Keep.progress(this, done, total);
         event("progress", new JSONObject().put("done", done).put("total", total));
       } catch (Exception ignored) {
         // Progress is best-effort; a failure to report it must not abort the download.
@@ -341,6 +342,7 @@ public class MainActivity extends Activity {
    */
   private void startModel(int id, String url, String sha, String name) {
     net.beginDownload();
+    jobLabel = "Downloading " + name;
     keepAwake(true);
     run(downloads, id, () -> {
       try {
@@ -747,11 +749,21 @@ public class MainActivity extends Activity {
   // stayAwake is the page's own keep-screen-on request (the "awake" op); it holds at most one
   // count, tracked here so repeated identical requests are not counted twice.
   private int awake;
+  private String jobLabel = "Working in the background";
+
+  // Android 13+ shows the progress notification only with this permission; the work runs either way.
+  private void askNotifications() {
+    if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("notifAsked", false)
+        && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+      prefs.edit().putBoolean("notifAsked", true).apply();
+      runOnUiThread(() -> requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 7));
+    }
+  }
   private boolean stayAwake;
 
   /** Applies the page's keep-awake request once per change, so each on is matched by one off. */
   private synchronized void stayAwake(boolean on) {
-    if (on != stayAwake) keepAwake(on);
+    if (on != stayAwake) keepAwake(on, false);
     stayAwake = on;
   }
 
@@ -760,7 +772,21 @@ public class MainActivity extends Activity {
    * (for example a download and a reply) keep it on until the last one finishes, and the count
    * cannot go below zero. The window flag itself is changed on the UI thread.
    */
-  private synchronized void keepAwake(boolean hold) {
+  private void keepAwake(boolean hold) {
+    keepAwake(hold, true);
+  }
+
+  // A job (download or drawing) also runs a foreground service, so it survives the app going to the
+  // background. The page's own keep-screen-on request is not such a job.
+  private synchronized void keepAwake(boolean hold, boolean job) {
+    if (job) {
+      if (hold) {
+        askNotifications();
+        Keep.begin(this, jobLabel);
+      } else {
+        Keep.end(this);
+      }
+    }
     awake = Math.max(0, awake + (hold ? 1 : -1));
     boolean on = awake > 0;
     runOnUiThread(() -> {
@@ -1028,11 +1054,13 @@ public class MainActivity extends Activity {
           case "imageDownload": {
             Images.Model im = Images.STANDARD;
             imageNet.beginDownload();
+            jobLabel = "Downloading the image model";
             keepAwake(true);
             run(imageDownloads, id, () -> {
               try {
                 imageNet.download(im.url, file(im), im.sha256, (done, total) -> {
                   try {
+                    Keep.progress(this, done, total);
                     event("imageDownload", new JSONObject().put("done", done).put("total", total));
                   } catch (Exception ignored) {
                     // Progress is best-effort.
@@ -1083,6 +1111,7 @@ public class MainActivity extends Activity {
             // Cleared on this thread so an earlier stop cannot cancel this new picture.
             ImageEngine.resetStop();
             drawing = true;
+            jobLabel = "Drawing a picture";
             keepAwake(true);
             run(engine, id, () -> {
               try {

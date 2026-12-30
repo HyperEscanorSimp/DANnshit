@@ -26,6 +26,8 @@ Open the pause menu and tap **Start roleplay**, or type `/rp` or `/chat only new
 
 Open **Images**, tap **Download image model**, type a description and tap **Draw**. **Stop** cancels, and **Save to gallery** keeps a copy in `Pictures/DAN`. The default model is SDXS 512 (about 680 MB), the same one-step model the desktop app offers, run by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). Image generation needs Android 9 or newer and a phone processor from about 2018 or later.
 
+Downloads and drawing keep running when DAN is in the background or the screen is off. A notification shows the download progress; on Android 13 and newer DAN asks once to show it. Closing DAN from the recent apps list still cancels the work.
+
 Image generation is text-to-image only and refuses explicit prompts. **Remove image models** in the pause menu deletes the download.
 
 ## Connecting to your desktop
