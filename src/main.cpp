@@ -4826,7 +4826,7 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
@@ -4848,6 +4848,7 @@ struct App {
       keep_persona();
       return notice("Updated the character's description.");
     }
+    if (sub == "edit" || sub == "window") return edit_persona_desc();
     if (sub == "add" || sub == "append") {
       if (rest.empty()) return notice("Usage: /persona add <more about the character>");
       std::string all = p.desc.empty() ? rest : p.desc + "\n" + rest;
@@ -8333,6 +8334,7 @@ struct App {
           for (auto &x : persona_presets()) stay(x.label, std::string("/persona preset ") + x.id, p.preset == x.id);
           fill(p.name.empty() ? "Set name" : "Name: " + p.name, "/persona name " + p.name);
           fill(p.desc.empty() || !p.preset.empty() ? "Custom description" : "Edit description", "/persona desc " + (p.preset.empty() ? p.desc : ""));
+          run("Edit description in a window", "/persona edit");
           run(avatar.rgb.empty() ? "Upload picture" : "Change picture", "/persona picture");
           if (drawer_can_draw && !p.empty()) run("Generate picture", "/persona generate");
           if (!avatar.rgb.empty()) stay("Remove picture", "/persona picture remove");
@@ -8872,6 +8874,93 @@ struct App {
   }
 
   bool ed_force = false;
+  // The character description opens in the code editor as a text file. Paragraphs are separated by blank lines and
+  // long lines are wrapped for reading; saving joins the wrapped lines again.
+  std::string desc_edit_path;
+  int desc_edit_chat = 0;
+
+  static std::string wrap_desc(const std::string &desc) {
+    std::string out, line;
+    auto flush = [&] {
+      out += line + "\n";
+      line.clear();
+    };
+    size_t i = 0;
+    while (i <= desc.size()) {
+      size_t e = desc.find('\n', i);
+      if (e == std::string::npos) e = desc.size();
+      std::string para = desc.substr(i, e - i), word;
+      std::istringstream in(para);
+      while (in >> word) {
+        if (!line.empty() && line.size() + 1 + word.size() > 76) flush();
+        line += (line.empty() ? "" : " ") + word;
+      }
+      if (!line.empty()) flush();
+      if (e < desc.size()) out += "\n";
+      i = e + 1;
+    }
+    while (out.size() > 1 && out.back() == '\n' && out[out.size() - 2] == '\n') out.pop_back();
+    return out;
+  }
+
+  static std::string unwrap_desc(const std::string &text) {
+    std::string out, para, line;
+    std::istringstream in(text);
+    auto end_para = [&] {
+      if (para.empty()) return;
+      out += (out.empty() ? "" : "\n") + para;
+      para.clear();
+    };
+    while (std::getline(in, line)) {
+      line = trim(line);
+      if (line.empty()) end_para();
+      else para += (para.empty() ? "" : " ") + line;
+    }
+    end_para();
+    return out;
+  }
+
+  void edit_persona_desc() {
+    if (!plain_mode()) return notice("Characters are for chat-only chats. /chat only new starts one.");
+    if (coding) return show_editor(true), void(ed_note = "Wait for the suggestion, or press Esc to stop it.");
+    if (ed.modified() && !ed_discard) {
+      ed_discard = true;
+      show_editor(true);
+      ed_note = "Unsaved changes. Save first, or choose this again to discard them.";
+      return;
+    }
+    ed_discard = false;
+    std::string path = store.data_dir + "/character-description.txt", err;
+    {
+      std::ofstream f(path, std::ios::trunc);
+      f << wrap_desc(who().desc);
+    }
+    if (!ed.open(path, err)) return notice(err);
+    desc_edit_path = path, desc_edit_chat = store.chat;
+    suggesting = quit_asked = ed_force = false;
+    ed_top = ed_left = 0;
+    ed_note = "Editing the character's description. Blank lines start a new paragraph. Ctrl+S saves it to the character (up to 1200 characters).";
+    show_editor(true);
+  }
+
+  // Called after the editor saved its file; copies a saved description into its character.
+  std::string apply_desc_edit() {
+    if (ed.path != desc_edit_path || desc_edit_path.empty()) return "";
+    std::string d = unwrap_desc(ed.text);
+    bool cut = d.size() > 1200;
+    d = clip_utf8(d, 1200);
+    if (desc_edit_chat == store.chat) {
+      who().desc = d, who().preset.clear();
+      keep_persona();
+    } else {
+      Persona q = load_persona(store.data_dir, desc_edit_chat);
+      q.desc = d, q.preset.clear();
+      save_persona(store.data_dir, desc_edit_chat, q);
+      persona_names.clear();
+    }
+    return cut ? " Description updated, but it is limited to 1200 characters, so the end was cut off." : " Description updated.";
+  }
+
   void save_code() {
     Editor disk;
     std::string err;
@@ -8882,7 +8971,7 @@ struct App {
     }
     std::string e = ed.save();
     ed_discard = quit_asked = ed_force = false;
-    ed_note = e.empty() ? "Saved " + base_name(ed.path) + "." : e;
+    ed_note = e.empty() ? "Saved " + base_name(ed.path) + "." + apply_desc_edit() : e;
   }
 
   bool ask_code(const std::string &ask) {
@@ -10452,7 +10541,7 @@ struct App {
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
-        {"/persona", {"add", "desc", "generate", "name", "picture", "pictures", "preset", "reset", "show"}},
+        {"/persona", {"add", "desc", "edit", "generate", "name", "picture", "pictures", "preset", "reset", "show"}},
         {"/personality", {"reset"}},
         {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
