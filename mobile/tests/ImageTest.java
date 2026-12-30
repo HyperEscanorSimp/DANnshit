@@ -40,7 +40,8 @@ public class ImageTest {
   public static void main(String[] a) throws Exception {
     check(Images.refuse("a red fox in the snow").isEmpty(), "ordinary prompt");
     check(Images.refuse("kids playing in a park").isEmpty(), "ordinary prompt with children");
-    check(!Images.refuse("a nude person").isEmpty(), "explicit prompt refused");
+    check(Images.refuse("a nude person").isEmpty(), "adult prompt allowed");
+    check(!Images.refuse("a nude teen").isEmpty(), "sexual prompt with a minor refused");
     check(!Images.refuse("  ").isEmpty(), "empty prompt refused");
     File old = java.nio.file.Files.createTempDirectory("dan").toFile();
     String[] names = {"image-adult.gguf", "image-adult.gguf.part", "last-adult.jpg", "avatar.jpg", Images.STANDARD.file, "last.jpg"};

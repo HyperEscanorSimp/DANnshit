@@ -52,6 +52,13 @@ final class Images {
           + "tits breasts blowjob masturbating masturbation orgasm intercourse fetish bdsm bondage undressed "
           + "unclothed stripper lingerie lewd onlyfans upskirt");
 
+  private static final Set<String> ABUSE = words("loli lolita lolicon shota shotacon jailbait pedo pedophile cunny");
+
+  private static final Set<String> MINOR = words(
+      "child children kid kids minor minors underage preteen teen teens teenager teenage toddler infant baby babies "
+          + "schoolgirl schoolboy loli lolita shota lolicon shotacon jailbait pedo pedophile cunny little young "
+          + "girl boy student school");
+
   private static String[] split(String s) {
     String n = Normalizer.normalize(s, Normalizer.Form.NFKD).replaceAll("\\p{M}", "").toLowerCase(Locale.ROOT);
     n = n.replaceAll("[^a-z0-9]+", " ").trim();
@@ -69,7 +76,11 @@ final class Images {
     if (prompt.length() > 400) return "Keep the description under 400 characters.";
     String[] w = split(prompt);
     String[] plain = split(prompt.replace('0', 'o').replace('3', 'e').replace('@', 'a').replace('$', 's'));
-    if (any(w, EXPLICIT) || any(plain, EXPLICIT)) return "This model does not draw adult content.";
+    boolean sexual = any(w, EXPLICIT) || any(plain, EXPLICIT);
+    boolean minor = any(w, MINOR) || any(plain, MINOR);
+    // Adult content is allowed; anything pairing sexual content with a minor or youthful subject is not.
+    if (sexual && minor) return "This model does not draw sexual content involving minors.";
+    if (any(w, ABUSE) || any(plain, ABUSE)) return "This model does not draw sexual content involving minors.";
     return "";
   }
 
