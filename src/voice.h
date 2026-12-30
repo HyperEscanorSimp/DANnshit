@@ -17,6 +17,11 @@ bool voice_speaks(const std::string &model);
 // Records from the microphone into a WAV file until stopped, silence follows speech, or a minute passes.
 // Returns "" or an error.
 std::string record_audio(const std::string &out, const std::atomic<bool> &stop);
+// Where to end the next piece of a long recording that starts at sample `from`. Pieces are about equal
+// and at most a minute long, and each cut falls in a quiet moment.
+size_t audio_cut(const float *pcm, size_t n, size_t from, int rate);
+// Adds the transcript of the next piece to `text`.
+void join_transcript(std::string &text, const std::string &piece);
 // Text cleaned up for speaking.
 std::string speakable(const std::string &text);
 

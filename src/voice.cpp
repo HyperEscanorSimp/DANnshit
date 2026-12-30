@@ -137,6 +137,35 @@ std::string record_audio(const std::string &out, const std::atomic<bool> &stop) 
   return "";
 }
 
+size_t audio_cut(const float *pcm, size_t n, size_t from, int rate) {
+  size_t most = (size_t)rate * 60, left = n - from;
+  if (left <= most) return n;
+  size_t pieces = (left + most - 1) / most;
+  size_t aim = from + left / pieces, reach = std::min((size_t)rate * 8, from + most - aim);
+  size_t win = std::max<size_t>(1, rate / 4), step = std::max<size_t>(1, rate / 20);
+  size_t best = aim;
+  double quiet = -1;
+  for (size_t at = aim - reach; at + win <= aim + reach; at += step) {
+    double e = 0;
+    for (size_t i = at; i < at + win; i++) e += (double)pcm[i] * pcm[i];
+    if (quiet < 0 || e < quiet) quiet = e, best = at + win / 2;
+  }
+  return best;
+}
+
+void join_transcript(std::string &text, const std::string &piece) {
+  if (piece.empty()) return;
+  // Chinese and Japanese put no space between sentences.
+  auto wide = [](const std::string &s, size_t i) {
+    unsigned char c = s[i];
+    return c == 0xE3 || (c >= 0xE4 && c <= 0xE9) || (c == 0xEF && i + 1 < s.size() && (unsigned char)s[i + 1] >= 0xBC);
+  };
+  size_t last = text.size();
+  while (last > 0 && ((unsigned char)text[last - 1] & 0xC0) == 0x80) last--;
+  if (last > 0 && !(wide(text, last - 1) && wide(piece, 0))) text += ' ';
+  text += piece;
+}
+
 std::string speakable(const std::string &text) {
   std::string o;
   for (size_t i = 0; i < text.size(); i++) {

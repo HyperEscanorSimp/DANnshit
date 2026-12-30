@@ -1529,6 +1529,26 @@ int main() {
   test_specs();
   test_vision(dir);
   {
+    {
+      std::vector<float> pcm(1000 * 100, 0.5f);
+      CHECK(audio_cut(pcm.data(), 60000, 0, 1000) == 60000);
+      for (int i = 53000; i < 53500; i++) pcm[i] = 0;
+      size_t cut = audio_cut(pcm.data(), pcm.size(), 0, 1000);
+      CHECK(cut > 53000 && cut < 53500 && audio_cut(pcm.data(), pcm.size(), cut, 1000) == pcm.size());
+      std::vector<float> hour(100 * 3600, 0.1f);
+      for (size_t at = 0; at < hour.size();) {
+        size_t next = audio_cut(hour.data(), hour.size(), at, 100);
+        CHECK(next > at && next - at <= 6000);
+        if (next <= at) break;
+        at = next;
+      }
+      std::string joined;
+      join_transcript(joined, "One."), join_transcript(joined, ""), join_transcript(joined, "Two.");
+      CHECK(joined == "One. Two.");
+      joined = "你好";
+      join_transcript(joined, "世界");
+      CHECK(joined == "你好世界");
+    }
     CHECK(!speech_ready(1.0, 0.2, 10) && speech_ready(2.0, 1.0, 10));
     CHECK(!speech_ready(4.0, 6.4, 16) && speech_ready(10.0, 16.0, 16));
     CHECK(speech_length("Call 5551234") > speech_length("Call someone"));

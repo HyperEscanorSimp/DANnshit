@@ -711,12 +711,38 @@ bool VisionEngine::listen(const std::string &model, const std::string &mmproj, c
   if (v.tmpl.find("<additional_tools>") != std::string::npos || v.tmpl.find("List of tools: [") != std::string::npos)
     system = "Perform ASR.", prompt.clear();
   else if (v.tmpl.find("<asr_text>") != std::string::npos) prompt.clear();
-  std::string answer;
-  if (!run(w.bitmap, prompt, false, 400, answer, error, system)) return false;
-  size_t a = answer.find("<asr_text>");
-  if (a != std::string::npos) answer = answer.substr(a + 10);
-  text = trim(answer);
-  return true;
+  auto hear = [&](mtmd_bitmap *b, std::string &out) {
+    std::string answer;
+    if (!run(b, prompt, false, 400, answer, error, system)) return false;
+    size_t a = answer.find("<asr_text>");
+    if (a != std::string::npos) answer.erase(0, a + 10);
+    out = trim(answer);
+    return true;
+  };
+  const float *pcm = (const float *)mtmd_bitmap_get_data(w.bitmap);
+  size_t n = mtmd_bitmap_get_n_bytes(w.bitmap) / sizeof(float);
+  int rate = mtmd_get_audio_sample_rate(v.mctx);
+  if (!pcm || rate <= 0 || audio_cut(pcm, n, 0, rate) == n) return hear(w.bitmap, text);
+  // One pass holds only so much audio and text, so a long recording is transcribed piece by piece.
+  std::string all;
+  bool ok = true;
+  for (size_t from = 0; from < n && ok;) {
+    size_t to = audio_cut(pcm, n, from, rate);
+    if (cancel) {
+      error = "Stopped.", ok = false;
+      break;
+    }
+    // Digital silence holds no speech, and models tend to invent some there.
+    bool sound = false;
+    for (size_t i = from; i < to && !sound; i++) sound = pcm[i] > 0.001f || pcm[i] < -0.001f;
+    std::string part;
+    if (sound) ok = hear(mtmd_bitmap_init_from_audio(to - from, pcm + from), part);
+    join_transcript(all, part);
+    from = to;
+  }
+  mtmd_bitmap_free(w.bitmap);
+  if (ok) text = std::move(all);
+  return ok;
 }
 
 bool VisionEngine::speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
