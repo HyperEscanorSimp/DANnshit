@@ -17,7 +17,7 @@ std::vector<std::string> image_models(const std::string &data_dir);
 bool image_low_memory(const std::string &engine);
 
 std::string generate_image(const std::string &engine, const std::string &model, const std::string &prompt,
-                           const std::string &out, int threads, std::atomic<int> *pid);
+                           const std::string &out, int threads, std::atomic<int> *pid, int size = 512);
 // The subject of a chat message that asks for an image, or "".
 std::string image_request(const std::string &text);
 
@@ -37,6 +37,8 @@ extern const char *const kSceneOffer;
 std::string take_scene_tag(std::string &text, bool streaming = false);
 // Whether an unasked picture fits: the reply describes enough and the picture shares something with the exchange.
 bool fits_scene(const std::string &scene, const std::string &ask, const std::string &reply);
+// Whether a description of someone says they are a child.
+bool describes_minor(const std::string &who);
 // Whether a picture must not be drawn because it could sexualize a minor.
 // `who` describes the people in the chat, `recent` is the latest exchange and `older` the chat before it.
 bool unsafe_scene(const std::string &scene, const std::string &who, const std::string &recent, const std::string &older = "");

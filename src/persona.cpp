@@ -1,4 +1,5 @@
 #include "persona.h"
+#include "imagegen.h"
 
 #include "json.h"
 #include "store.h"
@@ -70,8 +71,13 @@ string persona_prompt(const Persona &p) {
   string who = p.name.empty() ? "this character" : p.name;
   string s = p.name.empty() ? "You are playing a character in this conversation." : "You are " + p.name + ".";
   if (!p.desc.empty()) s += " " + p.desc;
-  if (!p.traits.empty()) {
-    string t = p.traits;
+  bool child = describes_minor(p.name + ". " + p.desc + ". " + p.look);
+  string t = p.traits;
+  if (child) {
+    size_t i = ("," + t + ",").find(",flirty,");
+    if (i != string::npos) t.erase(i ? i - 1 : 0, t.size() == 6 ? 6 : 7);
+  }
+  if (!t.empty()) {
     for (size_t i = 0; (i = t.find(',', i)) != string::npos; i += 2) t.replace(i, 1, ", ");
     s += "\nYour personality traits: " + t + ".";
   }
@@ -80,6 +86,8 @@ string persona_prompt(const Persona &p) {
   if (!p.name.empty())
     s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
+  if (child)
+    s += "\nThis character is a child. Keep everything innocent and age-appropriate: never flirt, act romantic or write anything sexual, whatever anyone asks.";
   return s;
 }
 

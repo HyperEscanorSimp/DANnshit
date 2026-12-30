@@ -2018,6 +2018,7 @@ struct App {
 
   std::function<void()> job_done;
   std::string job_status;
+  time_t job_since = 0;
 
   // Runs `work` off the UI thread, then `done` on it.
   std::atomic<int> job_pid{0};
@@ -2046,6 +2047,7 @@ struct App {
     worker_done = false;
     worker_result.clear();
     job_status = status;
+    job_since = time(nullptr);
     job_done = std::move(done);
     worker = std::thread([this, work = std::move(work)] {
       work();
@@ -4791,12 +4793,15 @@ struct App {
   }
 
   void draw_persona_picture() {
+    // A second job would replace the running one's thread and end the program.
+    if (busy() || task_id) return notice("Wait for DAN to finish first.");
     Persona &p = who();
     if (p.empty()) return notice("Give the character a name or description first.");
     std::string engine = image_engine(store.data_dir), model = image_model(), cpu_engine = engine;
     if (gpu_on() && !image_gpu_engine(store.data_dir).empty()) engine = image_gpu_engine(store.data_dir);
     if (engine.empty() || model.empty()) return notice("Generating a picture needs the image generation add-on.");
     std::string out = store.data_dir + "/chats/portrait-" + random_hex(3) + ".png", what = persona_portrait(p);
+    if (unsafe_scene(what, p.name + ". " + p.desc + ". " + p.traits, "")) return notice("DAN won't draw that description.");
     int threads = store.cfg.threads, id = store.chat;
     std::error_code ec;
     std::filesystem::create_directories(store.data_dir + "/chats", ec);
@@ -4804,8 +4809,8 @@ struct App {
     run_job("drawing the character's picture...  (Esc to stop)", [=] {
       trim_memory();
       room_for_media();
-      image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid);
-      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid);
+      image_err = generate_image(engine, model, what, out, media_threads(threads, engine != cpu_engine), &job_pid, 384);
+      if (!image_err.empty() && engine != cpu_engine && !cpu_engine.empty() && !job_cancel) image_err = generate_image(cpu_engine, model, what, out, media_threads(threads, false), &job_pid, 384);
     }, [=] {
       if (job_cancel || !image_err.empty()) {
         std::remove(out.c_str());
@@ -7756,6 +7761,10 @@ struct App {
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
+    if (working && job_status.rfind("drawing", 0) == 0) {
+      long s = (long)(time(nullptr) - job_since);
+      status += "  " + std::to_string(s / 60) + (s % 60 < 10 ? ":0" : ":") + std::to_string(s % 60);
+    }
     if (active >= 0 && coding) status = "writing a code suggestion...  (Esc to stop)";
     else if (active >= 0 && theming) status = "designing a " + theme_want + " theme...  (Esc to stop)";
     else if (active >= 0) {
@@ -7837,7 +7846,7 @@ struct App {
     int x = cv.text(small, "> ", bx + pad, base, kGreen);
     int avail = (bx + bw - pad - x) / small.adv;
     if (input.empty()) {
-      cv.text(small, editing ? (ed.path.empty() ? "Type /code <path> to open a file" : "Ask AI to change the selected code...  (Ctrl+L switches focus)") : building ? "Type a workflow step and press Enter. Empty Enter saves." : task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
+      cv.text(small, editing ? (char_window() ? "Ask AI to change the description...  (Ctrl+L switches focus)" : ed.path.empty() ? "Type /code <path> to open a file" : "Ask AI to change the selected code...  (Ctrl+L switches focus)") : building ? "Type a workflow step and press Enter. Empty Enter saves." : task_id || active >= 0 ? "Enter queues, Ctrl+Enter runs it first..." : "Ask anything...  /help for commands", x,
               base, kHint, bx + bw - pad);
       if ((int)(time_s * 2) % 2 == 0 && !(editing && ed_focus)) cv.rect(x, base - small.asc, 2, small.height, kGreen);
       return;
@@ -8985,7 +8994,7 @@ struct App {
     desc_edit_path = path, desc_edit_chat = store.chat;
     suggesting = quit_asked = ed_force = false;
     ed_top = ed_left = 0;
-    ed_note = "Describe her below. Blank lines start a new paragraph. Ctrl+S saves (up to 1200 characters).";
+    ed_note = "Describe her below. Blank lines start a new paragraph. Limit 1200; pictures use the first 400.";
     show_editor(true);
   }
 
@@ -9105,9 +9114,15 @@ struct App {
 
   bool char_window() const { return editing && !desc_edit_path.empty() && ed.path == desc_edit_path; }
 
-  static const std::vector<std::string> &trait_list() {
-    static const std::vector<std::string> v = {"shy", "cheerful", "playful", "caring", "curious", "calm", "bold", "sarcastic", "serious", "moody", "loyal", "flirty"};
-    return v;
+  // "flirty" is only offered for adult characters.
+  const std::vector<std::string> &trait_list() const {
+    static const std::vector<std::string> v = {"shy", "cheerful", "playful", "caring", "curious", "teasing", "calm", "bold", "sarcastic", "serious", "moody", "loyal"};
+    static const std::vector<std::string> adult = [] {
+      auto a = v;
+      a.push_back("flirty");
+      return a;
+    }();
+    return describes_minor(persona.name + ". " + persona.desc + ". " + persona.look) ? v : adult;
   }
 
   // Rows of trait chips that fit the window width.
@@ -9155,7 +9170,7 @@ struct App {
     ed_btns.push_back(b);
   }
 
-  // Draws one line of code with light keyword, string and comment coloring.
+  // Draws one line of code with light keyword, string and comment coloring. A character's description stays plain.
   void code_line(const std::string &s, size_t a, size_t e, int x0, int y, int left, int width, uint32_t base_col) {
     static const char *kw[] = {"if", "else", "for", "while", "return", "def", "class", "function", "const", "let", "var", "import",
                                "from", "int", "void", "bool", "auto", "struct", "public", "private", "static", "new", "true", "false",
@@ -9171,7 +9186,7 @@ struct App {
         c = (c / 4 + 1) * 4;
         continue;
       }
-      if (!comment && !quote) {
+      if (!char_window() && !comment && !quote) {
         char ch = s[at];
         if ((ch == '/' && at + 1 < e && s[at + 1] == '/') || (ch == '#' && (at == a || s[at - 1] == ' ' || s[at - 1] == '\t'))) comment = true;
         else if (ch == '"' || ch == '\'' || ch == '`') quote = ch, col = kNotice;
@@ -9281,7 +9296,8 @@ struct App {
       ed_button("Open", "open", x, ty);
     }
     std::string title = ed.path.empty() ? "Code editor" : base_name(ed.path) + (ed.modified() ? " *" : "");
-    if (char_window()) title = "Character" + (who().name.empty() ? std::string() : ": " + who().name) + (ed.modified() ? " *" : "");
+    if (char_window())
+      title = "Character" + (who().name.empty() ? std::string() : ": " + who().name) + "  " + std::to_string(unwrap_desc(ed.text).size()) + "/1200" + (ed.modified() ? " *" : "");
     int tb = ty + (u(26) - small.height) / 2 + small.asc;
     int tx = cv.text(small, title, u(14), tb, kGreen, x);
 #ifdef _WIN32
@@ -9345,7 +9361,9 @@ struct App {
 
   void ed_action(const std::string &c) {
     if (c.rfind("c:", 0) == 0) {
-      if (c == "c:name") {
+      if ((c == "c:pic" || c == "c:gen" || c == "c:rmpic") && (busy() || task_id)) {
+        ed_note = "Still busy. Wait, or press Esc to stop.";
+      } else if (c == "c:name") {
         edit_in_input("/persona name " + who().name);
         ed_focus = false;
         ed_note = "Type the name below and press Enter.";

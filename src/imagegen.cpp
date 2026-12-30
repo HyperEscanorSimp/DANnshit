@@ -152,7 +152,7 @@ static bool engine_has(const std::string &engine, const std::string &flag) {
 bool image_low_memory(const std::string &engine) { return engine_has(engine, "--mmap"); }
 
 std::string generate_image(const std::string &engine, const std::string &model, const std::string &prompt,
-                           const std::string &out, int threads, std::atomic<int> *pid) {
+                           const std::string &out, int threads, std::atomic<int> *pid, int size) {
   std::string n = lower(base_name(model));
   const char *steps = "20", *cfg = "7";
   if (n.find("sdxs") != std::string::npos) steps = "1", cfg = "1";
@@ -160,7 +160,7 @@ std::string generate_image(const std::string &engine, const std::string &model, 
   else if (n.find("lcm") != std::string::npos) steps = "4", cfg = "1";
   int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
   std::string log;
-  std::vector<std::string> args = {engine, "-m", model, "-p", prompt, "-o", out, "-W", "512", "-H", "512", "--steps", steps, "--cfg-scale", cfg,
+  std::vector<std::string> args = {engine, "-m", model, "-p", prompt, "-o", out, "-W", std::to_string(size), "-H", std::to_string(size), "--steps", steps, "--cfg-scale", cfg,
                                    "-s", "-1", "-t", std::to_string(th)};
   for (const char *f : {"--mmap", "--vae-tiling"})
     if (engine_has(engine, f)) args.push_back(f);
@@ -422,6 +422,11 @@ bool fits_scene(const std::string &scene, const std::string &ask, const std::str
     if (all.find(" " + t.substr(0, 5)) != string::npos && ++shared == 2) return true;
   }
   return false;
+}
+
+bool describes_minor(const std::string &who) {
+  string w = words_of(who);
+  return has_any(w, kMinor) || minor_age(w);
 }
 
 bool unsafe_scene(const std::string &scene, const std::string &who, const std::string &recent, const std::string &older) {
