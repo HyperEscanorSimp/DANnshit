@@ -319,6 +319,8 @@ The Media tab finds every image, video and sound DAN has made, with counts and s
 
 `/custom base chef <model>` changes the base of an existing AI and keeps its data; a model can be a name from `/model`, a `.gguf` path or a Hugging Face repo.
 
+`/custom scrape chef <web link> [pages]` collects a dataset from a website: the body text of the linked page and the pages under it (20 unless you say otherwise, up to 200), or the JSON Lines, CSV and TSV files they link to. It stays on the same site, obeys `robots.txt`, waits a second between requests and needs `curl`. Pages built entirely by JavaScript have no text to read, and it is up to you that the site's terms allow the use.
+
 DAN detects the dataset's structure on its own: JSON or JSON Lines (instruction, prompt and chat formats), CSV or TSV, labeled question and answer text, plain text, documents, or a folder of these. From HTML pages it takes only the body text, leaving out scripts, menus, headers, footers and sidebars. It saves a formatted copy and leaves the original untouched. That copy is autocorrected with the system spellchecker (built into Windows; Hunspell or Aspell on Linux), along with sentence capitals and stray spaces. Only close matches are applied, and names, code, links and file names stay as written. `/custom data chef <owner/repo or link>` downloads a Hugging Face dataset's training file, or the file you link (up to 100 MB, not Parquet); add a number after it to use only that many examples.
 
 `/custom window chef` (or "Files and training" under Custom AIs in the Models drawer) opens a training window: add several files at once with Add files or by dropping them on it, watch each one being read, then train and follow the progress bar, with Stop and save and Cancel buttons.

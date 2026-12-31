@@ -1,0 +1,250 @@
+#include "scrape.h"
+
+#include "models.h"
+#include "web.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <thread>
+
+using std::string;
+namespace fs = std::filesystem;
+
+namespace {
+
+const size_t kPageBytes = 4000000, kDataBytes = 100u << 20;
+
+string lower(string s) {
+  for (char &c : s) c = (char)std::tolower((unsigned char)c);
+  return s;
+}
+
+string trim(const string &s) {
+  size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+  return a == string::npos ? "" : s.substr(a, b - a + 1);
+}
+
+// "https://host" of an https URL.
+string origin(const string &url) { return url.substr(0, url.find_first_of("/?", 8)); }
+
+string path_of(const string &url) {
+  string p = url.substr(origin(url).size());
+  return p.empty() || p[0] != '/' ? "/" + p : p;
+}
+
+// The file extension, without the query.
+string ext_of(const string &url) {
+  string p = path_of(url);
+  p = p.substr(0, p.find('?'));
+  size_t dot = p.find_last_of('.'), slash = p.find_last_of('/');
+  return dot == string::npos || dot < slash ? "" : lower(p.substr(dot + 1));
+}
+
+bool data_ext(const string &e) { return e == "jsonl" || e == "ndjson" || e == "csv" || e == "tsv" || e == "json"; }
+
+std::vector<string> page_links(const string &base, const string &html) {
+  std::vector<string> out;
+  string low = lower(html);
+  for (size_t at = low.find("<a"); at != string::npos; at = low.find("<a", at + 2)) {
+    if (at + 2 >= low.size() || !std::isspace((unsigned char)low[at + 2])) continue;
+    size_t end = low.find('>', at), h = low.find("href", at);
+    if (end == string::npos || h == string::npos || h > end) continue;
+    size_t v = low.find_first_not_of(" \t\r\n", h + 4);
+    if (v == string::npos || low[v] != '=') continue;
+    v = low.find_first_not_of(" \t\r\n", v + 1);
+    if (v == string::npos) continue;
+    char quote = html[v] == '"' || html[v] == '\'' ? html[v] : 0;
+    size_t e = quote ? html.find(quote, ++v) : html.find_first_of(" \t\r\n>", v);
+    if (e == string::npos) continue;
+    string link = resolve_link(base, html.substr(v, e - v));
+    if (!link.empty()) out.push_back(link);
+  }
+  return out;
+}
+
+// "*" matches anything and a final "$" the end; otherwise the pattern is a prefix.
+bool path_matches(const char *pattern, const char *path) {
+  if (!*pattern) return true;
+  if (*pattern == '$' && !pattern[1]) return !*path;
+  if (*pattern == '*') {
+    for (;; path++) {
+      if (path_matches(pattern + 1, path)) return true;
+      if (!*path) return false;
+    }
+  }
+  return *path == *pattern && path_matches(pattern + 1, path + 1);
+}
+
+}  // namespace
+
+string resolve_link(const string &base, string href) {
+  href = trim(href);
+  for (size_t a; (a = href.find("&amp;")) != string::npos;) href.erase(a + 1, 4);
+  href = href.substr(0, href.find('#'));
+  if (href.empty()) return "";
+  string l = lower(href);
+  size_t colon = l.find(':'), stop = l.find_first_of("/?");
+  if (l.rfind("http://", 0) == 0) href = "https://" + href.substr(7);
+  else if (l.rfind("https://", 0) == 0) href = "https://" + href.substr(8);
+  else if (colon != string::npos && (stop == string::npos || colon < stop)) return "";  // mailto:, javascript: and the like
+  else if (href.rfind("//", 0) == 0) href = "https:" + href;
+  else if (href[0] == '/') href = origin(base) + href;
+  else {
+    string dir = path_of(base);
+    dir = dir.substr(0, dir.find('?'));
+    if (href[0] != '?') dir = dir.substr(0, dir.find_last_of('/') + 1);
+    href = origin(base) + dir + href;
+  }
+  // Fold "." and ".." in the path.
+  string path = path_of(href), query;
+  size_t q = path.find('?');
+  if (q != string::npos) query = path.substr(q), path.resize(q);
+  std::vector<string> parts;
+  bool folder = false;
+  for (size_t at = 1; at <= path.size();) {
+    size_t end = std::min(path.find('/', at), path.size());
+    string part = path.substr(at, end - at);
+    folder = end < path.size() || part == "." || part == ".." || part.empty();
+    if (part == "..") {
+      if (!parts.empty()) parts.pop_back();
+    } else if (!part.empty() && part != ".") parts.push_back(part);
+    at = end + 1;
+  }
+  path = "";
+  for (auto &p : parts) path += "/" + p;
+  if (folder || path.empty()) path += "/";
+  href = origin(href) + path + query;
+  return safe_url(href) ? href : "";
+}
+
+bool robots_allows(const string &robots, const string &path) {
+  // Rules for this scraper replace those for everyone.
+  std::vector<std::pair<string, bool>> mine, all;
+  bool to_mine = false, to_all = false, naming = false, named = false;
+  std::istringstream in(robots);
+  for (string line; std::getline(in, line);) {
+    line = line.substr(0, line.find('#'));
+    size_t colon = line.find(':');
+    if (colon == string::npos) continue;
+    string key = lower(trim(line.substr(0, colon))), value = trim(line.substr(colon + 1));
+    if (key == "user-agent") {
+      if (!naming) to_mine = to_all = false;
+      naming = true;
+      if (value == "*") to_all = true;
+      else if (lower(value).find("danscraper") != string::npos) to_mine = named = true;
+    } else {
+      naming = false;
+      bool allow = key == "allow";
+      if ((!allow && key != "disallow") || value.empty()) continue;
+      if (to_mine) mine.push_back({value, allow});
+      if (to_all) all.push_back({value, allow});
+    }
+  }
+  size_t best = 0;
+  bool ok = true;
+  for (auto &r : named ? mine : all)
+    if ((r.first.size() > best || (r.first.size() == best && r.second)) && path_matches(r.first.c_str(), path.c_str()))
+      best = r.first.size(), ok = r.second;
+  return ok;
+}
+
+WebFetch curl_fetch(std::atomic<int> *pid) {
+  return [pid](const string &url, size_t limit, WebPage &page) {
+    string curl = find_program("curl"), out;
+    if (curl.empty()) return false;
+    if (capture({curl, "-q", "-fsSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
+                 "--max-time", limit > kPageBytes ? "300" : "20", "--max-filesize", std::to_string(limit), "-A",
+                 "DANScraper/1.0", "-w", "\nDANPAGE %{url_effective} %{content_type}", "--", url},
+                out, pid))
+      return false;
+    size_t mark = out.rfind("\nDANPAGE ");
+    if (mark == string::npos) return false;
+    std::istringstream info(out.substr(mark + 9));
+    info >> page.url;
+    std::getline(info, page.type);
+    out.resize(mark);
+    page.body = std::move(out);
+    return page.body.size() <= limit;
+  };
+}
+
+Scrape scrape_site(const string &url, int max_pages, const string &dir, const WebFetch &fetch, const std::atomic<bool> *cancel,
+                   int delay_ms) {
+  Scrape s;
+  string start = resolve_link(url, url);
+  if (start.empty() || lower(url).rfind("http", 0) != 0) return s.error = "Give a full web address, such as https://example.com/articles/.", s;
+  auto stopped = [&] { return cancel && *cancel; };
+  WebPage robots;
+  if (!fetch(origin(start) + "/robots.txt", kPageBytes, robots)) robots.body.clear();
+
+  string root = origin(start), section = path_of(start);
+  section = section.substr(0, section.find('?'));
+  section = section.substr(0, section.find_last_of('/') + 1);
+  std::deque<string> pages = {start}, data;
+  std::set<string> seen = {start};
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  std::vector<string> saved_pages;
+  auto save = [&](const string &name, const string &body) {
+    std::ofstream f(dir + "/" + name, std::ios::binary);
+    f << body;
+    return f.good();
+  };
+  bool first = true, blocked = false;
+  // Data files go ahead of further pages, and share the limit with them.
+  for (int tries = 0; !stopped() && s.pages + s.data_files < max_pages && tries < max_pages * 2 && (!pages.empty() || !data.empty()); ) {
+    bool is_data = !data.empty();
+    auto &queue = is_data ? data : pages;
+    string next = queue.front();
+    queue.pop_front();
+    if (!robots_allows(robots.body, path_of(next))) {
+      blocked = true;
+      continue;
+    }
+    if (!first)
+      for (int waited = 0; waited < delay_ms && !stopped(); waited += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    first = false;
+    tries++;
+    WebPage page;
+    if (stopped() || !fetch(next, is_data ? kDataBytes : kPageBytes, page) || origin(page.url) != root) continue;
+    string number = std::to_string(s.pages + s.data_files + 1), type = lower(page.type);
+    if (is_data) {
+      // A missing file is often answered with a web page.
+      if (type.find("text/html") == string::npos && save("data-" + number + "." + ext_of(next), page.body)) s.data_files++;
+      continue;
+    }
+    if (type.find("text/html") == string::npos) continue;
+    string name = "page-" + number + ".html";
+    if (!save(name, page.body)) continue;
+    saved_pages.push_back(name), s.pages++;
+    for (auto &link : page_links(page.url, page.body)) {
+      if (origin(link) != root || !seen.insert(link).second) continue;
+      string e = ext_of(link);
+      if (data_ext(e)) data.push_back(link);
+      else if (path_of(link).rfind(section, 0) == 0 && (e.empty() || e == "html" || e == "htm" || e == "php" || e == "aspx"))
+        pages.push_back(link);
+    }
+  }
+  // A link straight to a data file.
+  if (!s.pages && !s.data_files && data_ext(ext_of(start)) && !stopped() && robots_allows(robots.body, path_of(start))) {
+    WebPage page;
+    if (fetch(start, kDataBytes, page) && lower(page.type).find("text/html") == string::npos &&
+        save("data-1." + ext_of(start), page.body))
+      s.data_files = 1;
+  }
+  if (s.data_files)
+    for (auto &name : saved_pages) fs::remove(dir + "/" + name, ec);
+  if (!s.pages && !s.data_files) {
+    fs::remove(dir, ec);
+    s.error = stopped() ? "Stopped scraping."
+              : blocked ? "The site's robots.txt does not allow that page to be collected."
+                        : "Could not read that page. Check the link (it must work over https).";
+  }
+  return s;
+}

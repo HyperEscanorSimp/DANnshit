@@ -32,6 +32,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include "screen.h"
+#include "scrape.h"
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <ft2build.h>
@@ -5654,6 +5655,27 @@ struct App {
     });
   }
 
+  // "<link> [pages]": collects pages or data files from a website and adds them.
+  void scrape_dataset(const CustomAI &c, const std::string &given) {
+    size_t sp = given.find(' ');
+    std::string url = given.substr(0, sp), pages = sp == std::string::npos ? "" : trim(given.substr(sp + 1));
+    if (pages.size() > 3 || pages.find_first_not_of("0123456789") != std::string::npos || (lower(url).rfind("https://", 0) != 0 && lower(url).rfind("http://", 0) != 0))
+      return notice("Usage: /custom scrape " + c.name + " <web link> [pages, 20 if left out]");
+    int most = pages.empty() ? 20 : std::clamp(std::atoi(pages.c_str()), 1, 200);
+    std::string dir = store.data_dir + "/datasets/web-" + random_hex(3), name = c.name;
+    auto found = std::make_shared<Scrape>();
+    run_job("scraping up to " + std::to_string(most) + " pages...",
+            [this, found, url, most, dir] { *found = scrape_site(url, most, dir, curl_fetch(&job_pid), &job_cancel); },
+            [this, found, name, dir] {
+              if (!found->error.empty()) return notice(found->error);
+              notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " page(s).") +
+                     " Check the site's terms allow this use.");
+              CustomAI now;
+              if (customs.get(name, now)) add_dataset(now, dir);
+            },
+            true);
+  }
+
   // "<link> [rows]": downloads a Hugging Face dataset file and adds it, or just its first rows.
   void add_dataset_link(const CustomAI &c, const std::string &given) {
     size_t sp = given.find(' ');
@@ -5770,7 +5792,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom train <name> [long], /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [pages], /custom train <name> [long], /custom use <name>, /custom delete <name>");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5797,6 +5819,11 @@ struct App {
       return create_custom(custom_new, rest);
     }
     CustomAI c;
+    if (sub == "scrape") {
+      if (lower(name).rfind("http", 0) == 0) more = rest, name = ".";
+      if (find_custom(name, c)) scrape_dataset(c, more);
+      return;
+    }
     if (sub == "data" || sub == "dataset") {
       // A repo or link given without an AI name (names never contain "/").
       if (name.find('/') != std::string::npos) more = rest, name = ".";
@@ -5811,7 +5838,8 @@ struct App {
       }
       if (lower(more).rfind("https://", 0) == 0) {
         if (!find_custom(name, c)) return;
-        return add_dataset_link(c, more);
+        if (lower(more).rfind("https://huggingface.co/", 0) == 0) return add_dataset_link(c, more);
+        return scrape_dataset(c, more.find(' ') == std::string::npos ? more + " 1" : more);
       }
 #ifdef _WIN32
       if (!name.empty() && dan_user_path(name)[0] == '/') name = dan_user_path(name);
@@ -11023,6 +11051,7 @@ struct App {
           "/ainame [name]  name the AI in this chat\n"
           "/model [n|path]    list models or switch to one\n"
           "/custom new <name> create and fine-tune your own AI from a dataset\n"
+          "/custom scrape <name> <web link> [pages]  collect a dataset from a website\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
           "/model delete [n]  delete a model file\n"
           "/download [n|url]  download and load a model\n"
@@ -11563,7 +11592,7 @@ struct App {
         {"/music", {"download", "play"}},
         {"/media", {"delete", "list", "open"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
-        {"/custom", {"clear", "data", "delete", "info", "list", "new", "stop", "train", "use", "window"}},
+        {"/custom", {"base", "clear", "data", "delete", "info", "list", "new", "scrape", "stop", "train", "use", "window"}},
         {"/video", {"download", "length", "open", "size"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},

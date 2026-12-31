@@ -21,6 +21,7 @@
 #include "imagegen.h"
 #include "mediagen.h"
 #include "custom.h"
+#include "scrape.h"
 #include "persona.h"
 #include "brave.h"
 #include "editor.h"
@@ -984,6 +985,25 @@ static void test_persona() {
   talk.resize(8);
   talk[1].second = talk[3].second = talk[5].second = 2000;
   CHECK(character_window(talk, 0) == 4);
+  CHECK(resolve_link("https://a.test/docs/x.html", "../b/y?q=1&amp;r=2#top") == "https://a.test/b/y?q=1&r=2");
+  CHECK(resolve_link("https://a.test/docs/", "mailto:a@b.test").empty());
+  CHECK(!robots_allows("User-agent: *\nDisallow: /private\nAllow: /private/ok", "/private/x"));
+  CHECK(robots_allows("User-agent: *\nDisallow: /private\nAllow: /private/ok", "/private/ok/1"));
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-scrape-" + random_hex(4))).string();
+    WebFetch site = [](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/docs/")
+        page.body = "<a href=\"two\">2</a> <a href='/elsewhere'>no</a> <a href=\"https://b.test/docs/\">no</a> <a href=\"secret\">no</a>";
+      else if (url == "https://a.test/docs/two") page.body = "<p>Second</p>";
+      else if (url == "https://a.test/robots.txt") page.body = "User-agent: *\nDisallow: /docs/secret";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/docs/", 10, dir, site, nullptr, 0);
+    CHECK(got.error.empty() && got.pages == 2 && got.data_files == 0);
+    std::filesystem::remove_all(dir);
+  }
   std::string r = "Luna: \xE2\x80\x9CLuna,\xE2\x80\x9D *Luna softly says* \"Take it.\" *Luna's eyes shine*";
   strip_speakers(r, "Luna", "Nick");
   CHECK(r == "*I softly say* \"Take it.\" *My eyes shine*");
