@@ -1004,6 +1004,28 @@ static void test_persona() {
     CHECK(got.error.empty() && got.pages == 2 && got.data_files == 0);
     std::filesystem::remove_all(dir);
   }
+  // EPUB links: typed ones are downloaded, a page's own obey robots.txt, and its text is not kept.
+  {
+    std::map<std::string, std::pair<std::string, std::string>> site = {
+        {"https://a.com/robots.txt", {"text/plain", "User-agent: *\nDisallow: /private"}},
+        {"https://a.com/private/x.epub", {"application/epub+zip", std::string("PK\x03\x04x", 5)}},
+        {"https://a.com/books", {"text/html", "<a href='/one.epub.images'>1</a><a href='/private/y.epub'>2</a><a href='/about'>3</a>"}},
+        {"https://a.com/one.epub.images", {"application/epub+zip", std::string("PK\x03\x04y", 5)}}};
+    int fetched_about = 0;
+    WebFetch fake = [&](const std::string &url, size_t, WebPage &page) {
+      fetched_about += url == "https://a.com/about" || url == "https://a.com/private/y.epub";
+      auto it = site.find(url);
+      if (it == site.end()) return false;
+      page.url = url, page.type = it->second.first, page.body = it->second.second;
+      return true;
+    };
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-epub-" + random_hex(4))).string();
+    Scrape got = scrape_epubs({"https://a.com/private/x.epub", "https://a.com/books"}, 10, dir, fake, nullptr, 0);
+    CHECK(got.error.empty() && got.data_files == 2 && fetched_about == 0);
+    CHECK(std::filesystem::file_size(dir + "/book-2.epub") == 5);
+    std::filesystem::remove_all(dir);
+  }
+
   std::string r = "Luna: \xE2\x80\x9CLuna,\xE2\x80\x9D *Luna softly says* \"Take it.\" *Luna's eyes shine*";
   strip_speakers(r, "Luna", "Nick");
   CHECK(r == "*I softly say* \"Take it.\" *My eyes shine*");

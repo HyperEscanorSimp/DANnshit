@@ -465,7 +465,7 @@ static std::string tidy(const std::string &s) {
   return trim(o);
 }
 
-std::string read_document(const std::string &path, std::string &error) {
+std::string read_document(const std::string &path, std::string &error, size_t epub_limit) {
   std::ifstream f(path, std::ios::binary);
   if (!f) {
     error = "Could not open " + path + ".";
@@ -504,7 +504,7 @@ std::string read_document(const std::string &path, std::string &error) {
     for (auto z : want) {
       std::string x = zip_read(data, *z);
       text += (e == "epub" ? html_text(x) : xml_text(x)) + "\n";
-      if (text.size() > 200000) break;
+      if (text.size() > (e == "epub" ? epub_limit : 200000)) break;
     }
     if (trim(text).empty()) {
       error = "DAN can read .docx, .odt, .pptx, .xlsx and .epub files, but found no text in this one.";

@@ -5668,11 +5668,36 @@ struct App {
     std::string dir = store.data_dir + "/datasets/web-" + random_hex(3), name = c.name;
     auto found = std::make_shared<Scrape>();
     run_job("scraping up to " + std::to_string(most) + " pages...",
-            [this, found, url, most, dir] { *found = scrape_site(url, most, dir, curl_fetch(&job_pid), &job_cancel); },
+            [this, found, url, most, dir] { *found = scrape_site(url, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel); },
             [this, found, name, dir] {
               if (!found->error.empty()) return notice(found->error);
               notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " page(s).") +
                      " Check the site's terms allow this use.");
+              CustomAI now;
+              if (customs.get(name, now)) add_dataset(now, dir);
+            },
+            true);
+  }
+
+  // "<link>... [books]": downloads EPUB books from download links, or the ones a page links to, and adds them.
+  void download_epubs(const CustomAI &c, const std::string &given) {
+    std::vector<std::string> urls;
+    int most = 20;
+    bool bad = false;
+    std::istringstream in(given);
+    for (std::string word; in >> word;) {
+      if (lower(word).rfind("https://", 0) == 0 || lower(word).rfind("http://", 0) == 0) urls.push_back(word);
+      else if (word.size() <= 3 && word.find_first_not_of("0123456789") == std::string::npos) most = std::clamp(std::atoi(word.c_str()), 1, 100);
+      else bad = true;
+    }
+    if (bad || urls.empty()) return notice("Usage: /custom epub " + c.name + " <download or page link>... [most books, 20 if left out]");
+    std::string dir = store.data_dir + "/datasets/epub-" + random_hex(3), name = c.name;
+    auto found = std::make_shared<Scrape>();
+    run_job("downloading EPUB books...",
+            [this, found, urls, most, dir] { *found = scrape_epubs(urls, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel); },
+            [this, found, name, dir] {
+              if (!found->error.empty()) return notice(found->error);
+              notice("Downloaded " + std::to_string(found->data_files) + " book(s) to " + dir);
               CustomAI now;
               if (customs.get(name, now)) add_dataset(now, dir);
             },
@@ -5795,7 +5820,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [pages], /custom train <name> [long], /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [pages], /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5829,6 +5854,11 @@ struct App {
       if (find_custom(name, c)) scrape_dataset(c, more);
       return;
     }
+    if (sub == "epub") {
+      if (lower(name).rfind("http", 0) == 0) more = rest, name = ".";
+      if (find_custom(name, c)) download_epubs(c, more);
+      return;
+    }
     if (sub == "data" || sub == "dataset") {
       // A repo or link given without an AI name (names never contain "/").
       if (name.find('/') != std::string::npos) more = rest, name = ".";
@@ -5852,7 +5882,7 @@ struct App {
       if (!name.empty() && (name[0] == '/' || name[0] == '~' || name.rfind("./", 0) == 0)) more = rest, name = ".";
       if (!find_custom(name, c)) return;
       if (more.empty())
-        return pick_file("Choose a dataset", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html",
+        return pick_file("Choose a dataset", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html *.epub",
                          "/custom data " + c.name + " ", [this, c](const std::string &p) { add_dataset(c, p); });
       return add_dataset(c, more);
     }
@@ -10296,7 +10326,7 @@ struct App {
     if (cmd == "add") {
       if (find_program("zenity").empty()) return void(tw_msg = "Drag files onto this window to add them.");
       std::string name = c.name;
-      return pick_file("Choose training files", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html",
+      return pick_file("Choose training files", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html *.epub",
                        "/custom data " + name + " ", [this](const std::string &p) { tw_add(p); }, true);
     }
     if (busy() || task_id || reading) return void(tw_msg = "Wait for DAN to finish the current work.");
@@ -11059,6 +11089,7 @@ struct App {
           "/model [n|path]    list models or switch to one\n"
           "/custom new <name> create and fine-tune your own AI from a dataset\n"
           "/custom scrape <name> <web link> [pages]  collect a dataset from a website\n"
+          "/custom epub <name> <link>... [books]  download EPUB books as training data\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
           "/model delete [n]  delete a model file\n"
           "/download [n|url]  download and load a model\n"
@@ -11599,7 +11630,7 @@ struct App {
         {"/music", {"download", "play"}},
         {"/media", {"delete", "list", "open"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
-        {"/custom", {"base", "clear", "data", "delete", "info", "list", "new", "scrape", "stop", "train", "use", "window"}},
+        {"/custom", {"base", "clear", "data", "delete", "epub", "info", "list", "new", "scrape", "stop", "train", "use", "window"}},
         {"/video", {"download", "length", "open", "size"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},

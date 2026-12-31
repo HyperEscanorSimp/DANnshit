@@ -4,7 +4,7 @@
 enum class UploadKind { None, Image, Document };
 UploadKind upload_kind(const std::string &path);
 // Reads the text of a document. Returns "" with `error` if it cannot.
-std::string read_document(const std::string &path, std::string &error);
+std::string read_document(const std::string &path, std::string &error, size_t epub_limit = 200000);
 // The file named in a chat message that asks to upload one, or "".
 std::string upload_request(const std::string &text);
 // Opens a file chooser for an image or document.

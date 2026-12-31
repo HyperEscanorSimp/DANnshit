@@ -404,7 +404,8 @@ static Dataset read_one(const string &path) {
       if (text.empty()) return d.error = "No readable body text was found in " + base_name(path) + ".", d;
     }
   } else {
-    text = read_document(path, err);
+    // Training reads whole books; attaching one to a chat only needs the start.
+    text = read_document(path, err, 4u << 20);
     if (text.empty()) return d.error = err, d;
   }
   return parse_dataset(text, e);
@@ -430,7 +431,7 @@ static Dataset read_raw(const string &path) {
     }
     if (it.depth() > 3) it.disable_recursion_pending();
     string e = ext_of(n);
-    for (const char *ok : {"txt", "md", "json", "jsonl", "ndjson", "csv", "tsv", "pdf", "docx", "odt", "html", "htm"})
+    for (const char *ok : {"txt", "md", "json", "jsonl", "ndjson", "csv", "tsv", "pdf", "docx", "odt", "html", "htm", "epub"})
       if (e == ok && it->is_regular_file(ec)) files.push_back(it->path().string());
     if (files.size() >= 500) break;
   }

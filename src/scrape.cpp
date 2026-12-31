@@ -9,6 +9,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -18,7 +19,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-const size_t kPageBytes = 4000000, kDataBytes = 100u << 20;
+const size_t kPageBytes = 4000000, kDataBytes = 100u << 20, kBookBytes = 50u << 20;
 
 string lower(string s) {
   for (char &c : s) c = (char)std::tolower((unsigned char)c);
@@ -154,24 +155,87 @@ bool robots_allows(const string &robots, const string &path) {
   return ok;
 }
 
-WebFetch curl_fetch(std::atomic<int> *pid) {
-  return [pid](const string &url, size_t limit, WebPage &page) {
+WebFetch curl_fetch(std::atomic<int> *pid, const string &part) {
+  return [pid, part](const string &url, size_t limit, WebPage &page) {
     string curl = find_program("curl"), out;
     if (curl.empty()) return false;
-    if (capture({curl, "-q", "-fsSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
-                 "--max-time", limit > kPageBytes ? "300" : "20", "--max-filesize", std::to_string(limit), "-A",
-                 "DANScraper/1.0", "-w", "\nDANPAGE %{url_effective} %{content_type}", "--", url},
-                out, pid))
-      return false;
+    // To a file, because captured output is cut off at a few megabytes.
+    int rc = capture({curl, "-q", "-fsSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
+                      "--max-time", limit > kPageBytes ? "300" : "20", "--max-filesize", std::to_string(limit), "-A",
+                      "DANScraper/1.0", "--create-dirs", "-o", part, "-w", "\nDANPAGE %{url_effective} %{content_type}", "--", url},
+                     out, pid);
     size_t mark = out.rfind("\nDANPAGE ");
-    if (mark == string::npos) return false;
-    std::istringstream info(out.substr(mark + 9));
-    info >> page.url;
-    std::getline(info, page.type);
-    out.resize(mark);
-    page.body = std::move(out);
-    return page.body.size() <= limit;
+    std::error_code ec;
+    bool ok = !rc && mark != string::npos && fs::file_size(part, ec) <= limit && !ec;
+    if (ok) {
+      std::istringstream info(out.substr(mark + 9));
+      info >> page.url;
+      std::getline(info, page.type);
+      std::ifstream f(part, std::ios::binary);
+      std::ostringstream body;
+      body << f.rdbuf();
+      page.body = body.str();
+    }
+    fs::remove(part, ec);
+    return ok;
   };
+}
+
+Scrape scrape_epubs(const std::vector<string> &urls, int max_files, const string &dir, const WebFetch &fetch,
+                    const std::atomic<bool> *cancel, int delay_ms) {
+  Scrape s;
+  auto stopped = [&] { return cancel && *cancel; };
+  auto is_epub_link = [](const string &url) { return lower(path_of(url)).find(".epub") != string::npos; };
+  std::map<string, string> robots;
+  auto allowed = [&](const string &url) {
+    string root = origin(url);
+    if (!robots.count(root)) {
+      WebPage r;
+      robots[root] = fetch(root + "/robots.txt", kPageBytes, r) ? r.body : "";
+    }
+    return robots_allows(robots[root], path_of(url));
+  };
+  // A file link that was typed in is downloaded like in a browser; robots.txt covers the links found on pages.
+  std::deque<std::pair<string, bool>> queue;  // address, typed in
+  std::set<string> seen;
+  for (auto &u : urls) {
+    string link = resolve_link(u, u);
+    if (lower(u).rfind("http", 0) == 0 && !link.empty() && seen.insert(link).second) queue.push_back({link, true});
+  }
+  if (queue.empty()) return s.error = "Give a full web address, such as https://example.com/book.epub.", s;
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  bool first = true, blocked = false;
+  while (!stopped() && s.data_files < max_files && !queue.empty()) {
+    auto [next, typed] = queue.front();
+    queue.pop_front();
+    if (!(typed && is_epub_link(next)) && !allowed(next)) {
+      blocked = true;
+      continue;
+    }
+    if (!first)
+      for (int waited = 0; waited < delay_ms && !stopped(); waited += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    first = false;
+    WebPage page;
+    if (stopped() || !fetch(next, kBookBytes, page)) continue;
+    if (page.body.compare(0, 4, "PK\x03\x04") == 0) {
+      std::ofstream f(dir + "/book-" + std::to_string(s.data_files + 1) + ".epub", std::ios::binary);
+      f << page.body;
+      if (f.good()) s.data_files++;
+    } else if (typed && lower(page.type).find("text/html") != string::npos) {
+      s.pages++;
+      for (auto &link : page_links(page.url, page.body))
+        if (is_epub_link(link) && seen.insert(link).second) queue.push_back({link, false});
+    }
+  }
+  if (!s.data_files) {
+    fs::remove(dir, ec);
+    s.error = stopped()  ? "Stopped downloading."
+              : blocked  ? "The site's robots.txt does not allow that to be collected."
+              : s.pages  ? "No EPUB download links worked on that page."
+                         : "Could not download that. Check the link (it must work over https).";
+  }
+  return s;
 }
 
 Scrape scrape_site(const string &url, int max_pages, const string &dir, const WebFetch &fetch, const std::atomic<bool> *cancel,
