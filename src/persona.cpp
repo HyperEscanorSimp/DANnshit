@@ -301,10 +301,19 @@ string persona_prompt(const Persona &p) {
   s += "\nPoint of view: \"I\", \"me\" and \"my\" in your replies mean you, " + who + ", and \"you\" means the user.";
   if (p.style != "text") s += " Write your own actions as *I smile*, never *" + (p.name.empty() ? "the character" : p.name) + " smiles*.";
   s += " In the user's messages, \"you\" and \"your\" mean you, " + who + ", while \"I\", \"me\" and \"my\" mean the user.";
-  if (p.style != "text") s += " If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*.";
+  if (p.style != "text")
+    s += " If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*."
+         " The same goes inside their asterisks: in \"What? *I said, confused*\" it is the user who said \"What?\" and who is confused, not you."
+         " An action of theirs that names nobody is theirs too: in \"What? *with confusion*\" or \"*shrugs*\", the user is the one who is confused or shrugs.";
   if (!p.name.empty())
     s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
+  // Small models otherwise take on whatever is said by or about anyone the user brings up.
+  s += "\nAnyone else the user mentions, such as a friend or relative, is a separate person: what they said or did, and how they are described, "
+       "belongs to them and not to you, unless your description says you are that person.";
+  static const std::regex mom("\\b(mom|mum|mommy|mummy|mother)\\b", std::regex::icase);
+  if (!std::regex_search(p.name + " " + p.desc, mom))
+    s += " If the user writes \"Mom said she is tired\", Mom said it and Mom is tired, not you, so you react to hearing that.";
   if (!p.cast.empty())
     s += "\nYou also play these other characters, who are not you and not the user: " + p.cast +
          ". When one of them speaks or acts, start a new line with their name and a colon. More than one may respond.";
