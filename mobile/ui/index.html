@@ -432,31 +432,50 @@ const PRESETS=[['friend','Friendly companion','Sam','A warm, easygoing friend wh
 ['detective','Detective','Inspector Hale','A sharp, observant detective who reasons carefully, notices details and speaks with dry wit.','detective with grey eyes in a tan trench coat and fedora on a rainy street']];
 // Prompt formats accepted by /template; they correspond to the engine's template names (see dan_set_format).
 const FORMATS='auto chatml llama3 llama2 mistral gemma gemma4 phi3 zephyr alpaca vicuna'.split(' ');
-// Text shown by /help. (Inside a template literal, so it must stay free of comments.)
-const HELP=`/hf owner/repo or link - get a GGUF chat model
-/hf list - files in that repo
-/hf <n> - download file n
-/models - installed models
-/model <n> - switch model
-/model delete <n> - remove a model
-/download <link> - get a .gguf by link
-/cancel - stop a download
-/template <name> - set the prompt format
-/clear - clear this chat
-/chat new - start a new chat
-/copy [n|all] - copy a reply or the chat
-/retry - answer again
-/draw <description> - draw an image
-/draw character [scene] - draw your character
-/rp - start roleplay; /rp off leaves
-/persona name|desc|look <text>
-/persona preset <name>
-/persona picture|generate|remove
-/update - check for an app update
-/theme green|amber|ice
-/font small|medium|large|xl
-/settings - open the menu
-/status - version and storage`;
+// Slash commands shown by /help, grouped by category. Keep this list in sync with the switch in command().
+const COMMANDS=[
+['Help','/help','List every command, grouped by category'],
+['Help','/?','Same as /help'],
+['Help','/commands','Same as /help'],
+['Chat and conversation','/clear','Clear this chat'],
+['Chat and conversation','/chat new','Start a new chat'],
+['Chat and conversation','/new','Start a new chat'],
+['Chat and conversation','/chats new','Start a new chat'],
+['Chat and conversation','/chat only on|off|new','Start or leave roleplay'],
+['Chat and conversation','/copy [n|all]','Copy a reply or the chat'],
+['Chat and conversation','/retry','Answer again'],
+['Models','/hf owner/repo or link','Get a GGUF chat model'],
+['Models','/hf list','Files in that repo'],
+['Models','/hf <n>','Download file n'],
+['Models','/models','Installed models'],
+['Models','/model <n>','Switch model'],
+['Models','/model delete <n>','Remove a model'],
+['Models','/download <link>','Get a .gguf by link'],
+['Models','/cancel','Stop a download'],
+['Models','/template <name>','Set the prompt format'],
+['Characters','/rp','Start roleplay; /rp off leaves'],
+['Characters','/roleplay','Same as /rp'],
+['Characters','/persona name|desc|look <text>','Set the character name, description or look'],
+['Characters','/persona preset <name>','Use a built-in character'],
+['Characters','/persona picture|generate|remove','Set, draw or remove the character picture'],
+['Characters','/persona edit','Open the character editor'],
+['Characters','/persona show','Show the current character'],
+['Characters','/persona reset','Clear the character'],
+['Characters','/character','Same as /persona'],
+['Characters','/personality','Same as /persona'],
+['Media','/draw <description>','Draw an image'],
+['Media','/draw character [scene]','Draw your character'],
+['Media','/image','Same as /draw'],
+['Appearance','/theme green|amber|ice','Change the color theme'],
+['Appearance','/style green|amber|ice','Same as /theme'],
+['Appearance','/font small|medium|large|xl','Change the text size'],
+['System','/update','Check for an app update'],
+['System','/settings','Open the menu'],
+['System','/menu','Same as /settings'],
+['System','/status','Version and storage']];
+const HELP=(()=>{let o='Commands, grouped by category.\n',cat='';
+for(const [c,u,d] of COMMANDS){if(c!==cat){cat=c;o+='\n'+c+'\n'}o+=u+' - '+d+'\n'}
+return o.trimEnd()})();
 // Small helpers: size() formats bytes; activeName() is the model in use; idle() is the default
 // status line; setModels() stores a model-list reply; withNotes() merges local notes into the
 // history at the positions where they were created (n.at = history length at that time);

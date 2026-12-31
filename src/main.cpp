@@ -28,6 +28,7 @@
 #include "upload.h"
 #include "voice.h"
 #include "web.h"
+#include "commands.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -11088,100 +11089,7 @@ struct App {
     if (paths) arg = dan_read_paths(arg);
 #endif
     if (cmd == "/help") {
-      notice(
-          "/memory            show long-term memory\n"
-          "/remember <fact>   save a fact to memory\n"
-          "/forget <n|all>    remove one memory or clear all\n"
-          "/profile [text]    show or replace what the AI knows about itself\n"
-          "/profile edit      edit the current profile (or 'reset')\n"
-          "/profile user [text]  show or set details about you\n"
-          "/personality       show the current personality\n"
-          "/personality <txt> set a new personality (or 'reset')\n"
-          "/persona [preset]  give a chat-only chat its own character, name and picture\n"
-          "/persona pictures on|off  let characters send pictures in chat\n"
-          "/name [your name]  the [name] tag on your messages\n"
-          "/ainame [name]  name the AI in this chat\n"
-          "/model [n|path]    list models or switch to one\n"
-          "/custom new <name> create and fine-tune your own AI from a dataset\n"
-          "/custom scrape <name> <web link> [pages]  collect a dataset from a website\n"
-          "/custom epub <name> <link>... [books]  download EPUB books as training data\n"
-          "/model choose      pick a GGUF file (Ctrl+O)\n"
-          "/model delete [n]  delete a model file\n"
-          "/download [n|url]  download and load a model\n"
-          "/hf <owner/repo>   pick the best GGUF file in a Hugging Face repo for this computer\n"
-          "/hf list           list that repo's files; /hf <n> downloads one\n"
-          "/hf search <words> [under 2gb]  find models that fit this computer\n"
-          "/template [name]   choose the prompt format\n"
-          "/tools [on|off]    allow or block PC actions\n"
-          "/permissions       let some file actions run without asking\n"
-          "/task every 30m <prompt>  repeat a prompt on an interval\n"
-          "/task at 09:00 <prompt>   run a prompt daily\n"
-          "/task now <prompt>        queue a one-off task\n"
-          "/tasks             list recurring tasks\n"
-          "/task pause|resume|delete|run|results|revoke <n>\n"
-          "/task edit <n> prompt <text> | every 30m | at 09:00\n"
-          "/task progress <n> <file>  keep a progress file updated\n"
-          "/task todo <n> <plan> [folder] [.ext]  do one to-do per run\n"
-          "/task todo-edit <n> on|off  let the AI adjust the to-do list\n"
-          "/task summary [h]  summarize what tasks did in the last hours\n"
-          "/task review       approve or decline queued task actions\n"
-          "/backups [restore <n>]  list or restore backed-up files\n"
-          "/save <file>       save the last reply to a file\n"
-          "/copy [n]          copy the last reply (or the nth most recent)\n"
-          "/retry             put your last message back in the text box\n"
-          "/up                like the last reply, and keep it to train on\n"
-          "/down              dislike the last reply and get another\n"
-          "/update [rollback] install the latest version of this app\n"
-          "/queue [clear]     show or clear queued messages and tasks\n"
-          "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
-          "/brave [install]   read and use the page open in Brave with the optional extension\n"
-          "/vision [n|path]   list or switch vision models\n"
-          "/upgrade model|<type>  get the newest version of this model family that fits\n"
-          "/optimize speed    pick a faster version of the loaded model with similar quality\n"
-          "/addons [kind]     suggest models that fit and add or remove add-ons\n"
-          "/foreground color <value>  change the green (name, #hex or r,g,b)\n"
-          "/background color <value>  change the black\n"
-          "/foreground font <name>  change the font\n"
-          "/font size <n>     change the text size (12-48, default 26)\n"
-          "/style [reset]     show or reset colors and font\n"
-          "/code [path]       open the code editor\n"
-          "/theme <idea>      restyle DAN creatively, such as /theme Mario\n"
-          "/revert [default]  go back to the previous or default look\n"
-          "/background run on|off  keep tasks running after the window is closed\n"
-          "/notify on|off     desktop notifications when tasks finish\n"
-          "/gpu auto|on|off   GPU acceleration (automatic by default)\n"
-          "/specs             show this computer's CPU, RAM, disk and GPU\n"
-          "/draw <text>       draw an image (/draw download adds image generation, /draw replace swaps the model)\n"
-          "/video <text>      make a short video (/video download adds it, /video size, /video length)\n"
-          "/sound <text>      make a sound effect (/sound download adds it)\n"
-          "/music <text>      make music (/music download adds it)\n"
-          "/media             list generated images, videos and sounds (/media open <kind> plays, delete removes)\n"
-          "/listen            speak your next message (Ctrl+R)\n"
-          "/speak [text]      read the last reply or some text aloud\n"
-          "/voice [on|off|download]  spoken replies and the voice add-on\n"
-          "/upload [path]     attach an image or document to your next message (or drop a file here)\n"
-          "/workflow <name>   run a saved workflow (/workflow new <name> <step> ;; <step>)\n"
-          "/skill [use <name>]  manage or pick reusable skills\n"
-          "/files <query>     search your own files (/files add <folder>)\n"
-          "/web <query>       search the web (/web open [n], /web engine, /web browser)\n"
-          "/split [work]      split work into subtasks run here and on peers (/split cancel)\n"
-          "/peer tailscale|wired|off  link DAN instances that share an access code\n"
-          "/peer code <code>  set the shared access code\n"
-          "/peer ask <n> <message>  send a request to a peer\n"
-          "/remote local|tailscale|off  browser access from another machine\n"
-          "/remote key <key>  set your own remote access key\n"
-          "/remote history    list recent remote sign-ins\n"
-          "/now <message>     pause the current work and run this first (Ctrl+Enter)\n"
-          "/chat new|<n>      start a new chat or open another (/chats lists them)\n"
-          "/chat only on|off|new  chat-only mode with no PC actions or tools\n"
-          "/chat delete <n>   delete a chat\n"
-          "/find <words>      search all chats (Ctrl+F); /find <n> opens a result\n"
-          "/clear             clear the current chat\n"
-          "/quit              exit\n"
-          "Messages typed while the model is busy are queued. Ctrl+Enter runs one first and resumes the paused work after.\n"
-          "Tab completes commands. Ctrl+Up/Down recalls earlier inputs. Ctrl+C copies the last reply.\n"
-          "Drag over text to select it. Ctrl+C or right-click copies it, Ctrl+V or middle-click pastes.\n"
-          "Scroll with the mouse wheel, Up/Down or PgUp/PgDn. Esc stops a reply. F11 toggles fullscreen.");
+      notice(help_text());
     } else if (cmd == "/memory") {
       if (lower(arg) == "clear") {
         store.memory.clear();
@@ -11617,10 +11525,7 @@ struct App {
       cursor = input.size();
       return;
     }
-    static const std::vector<std::string> cmds = {
-        "/addons", "/ainame", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/name", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/up", "/down", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
-        "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
+    static const std::vector<std::string> cmds = command_names();
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},
         {"/permissions", {"grant", "log", "mkdir", "revoke"}},
