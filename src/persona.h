@@ -12,8 +12,11 @@ struct Persona {
   std::string look;  // cached description of the picture
   std::string style;  // "text" for text messages, "" for a live scene
   std::string cast;   // other characters the AI also plays
+  std::string bot;    // what the AI is called in a regular chat
+  std::string summary;  // what happened in the messages that are no longer read
+  int summarized = 0;   // how many messages the summary covers
   bool drawn = false;  // the picture was drawn from the description, so it is not described again
-  bool empty() const { return name.empty() && desc.empty(); }
+  bool empty() const { return name.empty() && desc.empty() && cast.empty(); }
 };
 
 struct PersonaPreset {
@@ -43,7 +46,7 @@ std::string tag_speaker(const std::string &name, const std::string &text);
 std::string style_prompt(const Persona &p, const std::string &user);
 // The other characters the AI plays, as saved in Persona::cast ("Name: description" lines) or typed with commas.
 struct CastMember {
-  std::string name, desc;
+  std::string name, desc, gender, age, traits;
 };
 std::vector<CastMember> cast_list(const std::string &cast);
 std::string join_cast(const std::vector<CastMember> &cast);
@@ -53,7 +56,9 @@ size_t speaker_label(const std::string &text, size_t at, const std::vector<std::
 std::vector<std::string> responders(const std::string &msg, const std::string &main, const std::vector<CastMember> &cast,
                                     const std::string &last_speaker, unsigned seed);
 // The instruction added to the user's message for that order.
-std::string reply_order(const std::vector<std::string> &order);
+std::string reply_order(const std::vector<std::string> &order, const std::string &main);
+// Where a reply starts writing the user's turn, or npos. Everything from there is hidden.
+size_t user_turn_start(const std::string &reply, const std::string &user);
 // Removes the character's own tag from the start of a reply, and any lines it wrote for the user.
 void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
 // Where a character chat's prompt should start, given (is the user's, length) for each message and where it starts now.

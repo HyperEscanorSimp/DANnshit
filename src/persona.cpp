@@ -58,6 +58,7 @@ Persona load_persona(const string &data_dir, int chat) {
   p.preset = get("preset"), p.name = get("name"), p.desc = get("desc"), p.look = get("look"), p.traits = get("traits");
   p.drawn = get("drawn") == "yes";
   p.gender = get("gender"), p.age = get("age"), p.style = get("style"), p.cast = get("cast");
+  p.summary = get("summary"), p.summarized = std::atoi(get("summarized").c_str()), p.bot = get("bot");
   return p;
 }
 
@@ -65,7 +66,7 @@ void save_persona(const string &data_dir, int chat, const Persona &p) {
   std::error_code ec;
   std::filesystem::create_directories(data_dir + "/chats", ec);
   string f = persona_file(data_dir, chat);
-  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}, {"style", p.style}, {"cast", p.cast}}).dump_safe(1) << "\n";
+  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}, {"style", p.style}, {"cast", p.cast}, {"summary", p.summary}, {"summarized", std::to_string(p.summarized)}, {"bot", p.bot}}).dump_safe(1) << "\n";
   std::filesystem::rename(f + ".tmp", f, ec);
 }
 
@@ -249,10 +250,10 @@ std::string quote_speech(const std::string &text) {
 size_t character_window(const std::vector<std::pair<bool, size_t>> &msgs, size_t from) {
   size_t n = msgs.size(), chars = 0;
   for (size_t i = from; i < n; i++) chars += msgs[i].second;
-  if (n - from <= 20 && chars <= 6000) return from;
-  // Cut well below the limit, so the next several replies reuse what was already read.
+  if (n - from <= 12 && chars <= 3000) return from;
+  // Cut well below the limit, so the next several replies reuse what was already read. A summary stands in for the rest.
   size_t at = n;
-  for (size_t kept = 0; at > from && n - at < 10 && (n - at < 4 || kept + msgs[at - 1].second <= 3000); at--) kept += msgs[at - 1].second;
+  for (size_t kept = 0; at > from && n - at < 8 && (n - at < 4 || kept + msgs[at - 1].second <= 1500); at--) kept += msgs[at - 1].second;
   while (at > from && at < n && !msgs[at].first) at--;
   return at;
 }
@@ -280,6 +281,14 @@ std::vector<CastMember> cast_list(const string &cast) {
     size_t end = std::min(cast.find_first_of(breaks, at), cast.size());
     string part = trim(cast.substr(at, end - at)), name, desc;
     at = end + 1;
+    // After the description come tab-separated gender, age and traits.
+    std::vector<string> extra(3);
+    size_t tab = part.find('\t');
+    if (tab != string::npos) {
+      std::istringstream in(part.substr(tab + 1));
+      for (auto &x : extra) std::getline(in, x, '\t');
+      part = trim(part.substr(0, tab));
+    }
     if (part.empty()) continue;
     size_t colon = part.find(':');
     if (colon != string::npos) {
@@ -295,7 +304,7 @@ std::vector<CastMember> cast_list(const string &cast) {
       else name = part.substr(0, space), desc = part.substr(space + 1);
     }
     name = one_line_name(name);
-    if (!name.empty()) v.push_back({name, trim(desc)});
+    if (!name.empty()) v.push_back({name, trim(desc), extra[0], extra[1], extra[2]});
   }
   return v;
 }
@@ -305,8 +314,11 @@ string join_cast(const std::vector<CastMember> &cast) {
   for (auto &c : cast) {
     string name = one_line_name(c.name), desc = c.desc;
     for (char &ch : desc)
-      if (ch == '\n') ch = ' ';
-    if (!name.empty()) out += name + (desc.empty() ? "" : ": " + desc) + "\n";
+      if (ch == '\n' || ch == '\t') ch = ' ';
+    if (name.empty()) continue;
+    out += name + (desc.empty() ? "" : ": " + desc);
+    if (!c.gender.empty() || !c.age.empty() || !c.traits.empty()) out += "\t" + c.gender + "\t" + c.age + "\t" + c.traits;
+    out += "\n";
   }
   return out;
 }
@@ -340,16 +352,33 @@ std::vector<string> responders(const string &msg, const string &main, const std:
   bool all = std::regex_search(msg, everyone);
   std::vector<std::pair<size_t, string>> found;
   std::vector<string> addressed;
+  auto whole = [](const string &n) { return std::regex("\\b" + escape_regex(n) + "\\b", std::regex::icase); };
+  // Full names are blanked out so the "Aunt" in "Aunt May" does not also call Aunt Lisa.
+  string rest = msg;
+  for (auto &n : names)
+    if (n.find(' ') != string::npos)
+      for (std::smatch m; std::regex_search(rest, m, whole(n));) rest.replace(m.position(), m.length(), m.length(), '_');
   for (auto &n : names) {
     string e = "\\b" + escape_regex(n) + "\\b";
+    const string *text = &msg;
+    // "Aunt May" also answers to "Aunt" or "May" alone.
+    if (n.find(' ') != string::npos && !std::regex_search(msg, whole(n))) {
+      string words;
+      std::istringstream in(n);
+      for (string w; in >> w;) {
+        string l = lower(w);
+        if (w.size() > 1 && l != "the" && l != "of" && l != "my") words += (words.empty() ? "" : "|") + escape_regex(w);
+      }
+      if (!words.empty()) e = "\\b(?:" + words + ")\\b", text = &rest;
+    }
     std::smatch m;
     // "Mom said ..." is only talk about Mom.
-    bool named = std::regex_search(msg, m, std::regex(e + "(?!'s)(?!\\s+(said|says|told)\\b)", std::regex::icase));
+    bool named = std::regex_search(*text, m, std::regex(e + "(?!'s)(?!\\s+(said|says|told)\\b)", std::regex::icase));
     if (named || all) found.push_back({named ? (size_t)m.position() : string::npos, n});
     std::regex spoken("(^|[.!?\"*]\\s*|\\b(hi|hey|hello|thanks|thank you|bye|night|you)[, ]+)" + e + "\\s*([,!?.\"*]|$)|,\\s*" + e +
                           "\\s*([,!?.\"*]|$)",
                       std::regex::icase);
-    if (named && std::regex_search(msg, spoken)) addressed.push_back(n);
+    if (named && std::regex_search(*text, spoken)) addressed.push_back(n);
   }
   if (found.empty()) {
     for (auto &n : names)
@@ -370,8 +399,10 @@ std::vector<string> responders(const string &msg, const string &main, const std:
   return order;
 }
 
-string reply_order(const std::vector<string> &order) {
+string reply_order(const std::vector<string> &order, const string &main) {
   if (order.empty()) return "";
+  if (order.size() == 1 && order[0] != main)
+    return "\n[Answer only as " + order[0] + ", not as " + main + ". Begin your reply with [" + order[0] + "].]";
   string s;
   for (auto &n : order) s += (s.empty() ? "" : ", then ") + n;
   return "\n[Who replies, in this order: " + s + ". Start each one's part on a new line with their name in brackets, like [" + order[0] +
@@ -432,6 +463,18 @@ static void first_person(string &reply, const string &name) {
 const char *const kActReminder =
     "\n[Reply by doing it: start with your action in *asterisks* as \"*I ...*\", carried out in full, then anything you say.]";
 
+size_t user_turn_start(const string &reply, const string &user) {
+  string low = lower(reply), me = lower(user);
+  size_t theirs = string::npos;
+  for (const string &tag : {"[" + me + "]", me + ":", "**" + me + ":", "**" + me + "**:", string("you:"), string("user:")})
+    for (size_t at = low.find(tag); at != string::npos; at = low.find(tag, at + 1))
+      if (!at || low[at - 1] == '\n') {
+        theirs = std::min(theirs, at);
+        break;
+      }
+  return theirs;
+}
+
 void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
   string own = "[" + character + "]";
   size_t a = reply.find_first_not_of(" \n");
@@ -445,25 +488,29 @@ void strip_speakers(string &reply, const string &character, const string &user, 
       reply.clear();
     }
   }
+  // A reply that opens with the user's name is mislabelled; cutting from there would leave nothing.
+  size_t first = reply.find_first_not_of(" \n");
+  if (first != string::npos && user_turn_start(reply.substr(first), user) == 0) {
+    size_t end = reply.find(reply[first] == '[' ? ']' : ':', first);
+    if (end != string::npos) {
+      bool bold = reply.compare(first, 2, "**") == 0;
+      if (++end < reply.size() && reply[end] == ':') end++;
+      if (bold && reply.compare(end, 2, "**") == 0) end += 2;
+      reply.erase(0, reply.find_first_not_of(" \n", end));
+    }
+  }
   // Lines written as the user are dropped, along with everything after them.
-  string low = lower(reply), me = lower(user);
-  size_t theirs = string::npos;
-  for (const string &tag : {"[" + me + "]", me + ":", "**" + me + ":", "**" + me + "**:", string("you:"), string("user:")})
-    for (size_t at = low.find(tag); at != string::npos; at = low.find(tag, at + 1))
-      if (!at || low[at - 1] == '\n') {
-        theirs = std::min(theirs, at);
-        break;
-      }
+  size_t theirs = user_turn_start(reply, user);
   if (theirs != string::npos) {
     reply.resize(theirs);
     while (!reply.empty() && std::isspace((unsigned char)reply.back())) reply.pop_back();
   }
   // The reminder added to the user's message is sometimes copied into the reply.
-  for (const char *echo : {"[Reply by doing", "[Who replies"})
+  for (const char *echo : {"[Reply by doing", "[Who replies", "[Answer only as"})
     for (size_t at; (at = reply.find(echo)) != string::npos;) {
       size_t end = reply.find(']', at);
-      // The order note quotes a name in brackets before it closes.
-      if (end != string::npos && reply.compare(at, 4, "[Who") == 0 && reply.find(']', end + 1) != string::npos)
+      // The order notes quote a name in brackets before they close.
+      if (end != string::npos && reply.compare(at, 6, "[Reply") != 0 && reply.find(']', end + 1) != string::npos)
         end = reply.find(']', end + 1);
       reply.erase(at, end == string::npos ? string::npos : end + 1 - at);
     }
@@ -477,32 +524,26 @@ void strip_speakers(string &reply, const string &character, const string &user, 
 string style_prompt(const Persona &p, const string &user) {
   if (p.style == "text")
     return "\nYou and " + user + " are texting each other. Reply with a short text message, with no actions or narration. Never write " + user + "'s messages.";
-  return "\nThis is a live scene, not a text chat: you and " + user +
-         " are together in the same place, in person. Keep track of where each of you is and which way you face: positions such as "
-         "behind, beside, on top or across the room stay true until someone moves. You cannot see someone behind you unless you turn around. "
-         "Each thing the user writes is what they say or do right now: words in quotes are what they say aloud, and text in asterisks is what they do or how they say it. "
-         "Use single asterisks only for actions; to stress a word, write it **like this**. "
-         "Answer with what you say and do, putting actions between asterisks, like *I lean on the counter* \"Morning!\" "
-         "Notice what is around you, react to what " + user +
-         " does, and move the scene forward with something they can respond to. Take the lead: in each reply do one new thing that "
-         "changes the situation, and do it outright, like *I open the door and step outside*, not \"I could\", \"maybe\" or "
-         "\"should I?\". Never ask \"would you like\" or \"are you sure\". When " + user +
-         " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. "
-         "Don't announce what you are about to do: perform it in asterisks in the same reply. Not \"Watch closely.\" alone, "
-         "but \"Watch closely.\" *I flip the coin and catch it behind my back* Other people in the scene are yours to play too: "
-         "start each one's words and actions on a new line with their name in brackets, like [Tom]. "
-         "Your own lines have no name on them unless others speak in the same reply. "
-         "But " + user +
-         " is played only by the user: never write what " + user + " says, does, thinks or feels, and stop where it is their turn. "
-         "Never mention messages, texting or typing.";
+  return "\nThis is a live scene, in person with " + user +
+         ", not texting. Positions such as behind or across the room stay true until someone moves. "
+         "The user's words in quotes are spoken aloud; asterisks are what they do or their tone. "
+         "Reply with speech and actions, like *I lean on the counter* \"Morning!\" Use single asterisks only for actions and **bold** for stress. "
+         "In each reply do something new yourself, outright, without asking permission; when " + user +
+         " agrees, do it at once. Never announce an act without doing it. "
+         "Other people are yours to play, each on a new line like [Tom]. "
+         "Never write what " + user + " says, does, thinks or feels.";
 }
 
 string persona_identity(const Persona &p) {
-  return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.") + (p.cast.empty() ? "" : " " + p.cast);
+  string s = p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.");
+  for (auto &c : cast_list(p.cast)) s += " " + c.name + ". " + c.desc + (c.age.empty() ? "" : ". " + c.age + " years old.");
+  return s;
 }
 
 // Whether the character is a child. For one with an adult age, "mother to two little girls" is about someone else.
 static bool describes_child(const Persona &p) {
+  for (auto &c : cast_list(p.cast))
+    if (!c.age.empty() && std::atoi(c.age.c_str()) < 18) return true;
   string who = persona_identity(p);
   if (!describes_minor(who)) return false;
   if (p.age.empty() || std::atoi(p.age.c_str()) < 18) return true;
@@ -538,33 +579,29 @@ string persona_prompt(const Persona &p) {
   if (!p.look.empty()) s += "\nYour appearance: " + p.look;
   if (!p.desc.empty() || !t.empty() || !p.look.empty())
     s += "\nAll of these traits belong to you, " + who + ". Never say or assume the user has them.";
-  s += "\nStay in character as " + who + " and always speak in the first person.";
-  // Small models lose track of who is who without an example.
-  s += "\nPoint of view: \"I\", \"me\" and \"my\" in your replies mean you, " + who + ", and \"you\" means the user.";
-  if (p.style != "text") s += " Write your own actions as *I smile*, never *" + (p.name.empty() ? "the character" : p.name) + " smiles*.";
-  s += " In the user's messages, \"you\" and \"your\" mean you, " + who + ", while \"I\", \"me\" and \"my\" mean the user.";
+  s += "\nStay in character as " + who + " and speak in the first person: in your replies \"I\" means you and \"you\" means the user.";
+  if (p.style != "text") s += " Write your actions as *I smile*, never *" + (p.name.empty() ? "the character" : p.name) + " smiles*.";
+  s += " In the user's messages it flips: \"you\" means you, and \"I\", \"me\" and \"my\" mean the user.";
   if (p.style != "text")
-    s += " If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*."
-         " The same goes inside their asterisks: in \"What? *I said, confused*\" it is the user who said \"What?\" and who is confused, not you."
-         " Where nobody is named, go by the wording. A tone or a verb ending in s is the user: in \"What? *with confusion*\" or \"*shrugs*\", the user is confused or shrugs."
-         " A command such as \"*sit down*\" or \"come here\" is the user telling you to do it, so you are the one who does it."
-         " Anything else goes by the context: \"*the lights go out*\" happens around you both, and it is nobody's own action."
-         " Read every message together with what came just before it to work out who is meant: in \"Thanks, Mom\" *hugs her*,"
-         " the user hugs Mom, the one just spoken to, so if you are Mom it is you being hugged.";
-  if (!p.name.empty())
-    s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
+    s += " An action of theirs that names nobody, such as *shrugs*, *with confusion* or *I said*, is theirs."
+         " A command such as *sit down* is for you to do. Go by what was just said to tell who \"her\" or \"him\" is.";
+  if (!p.name.empty()) s += " Your name is " + p.name + ", which is not the user's name.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
   // Small models otherwise take on whatever is said by or about anyone the user brings up.
-  s += "\nAnyone else the user mentions, such as a friend or relative, is a separate person: what they said or did, and how they are described, "
-       "belongs to them and not to you, unless your description says you are that person.";
+  s += "\nOther people the user mentions are separate: what they said, did or are like is theirs, not yours.";
   static const std::regex mom("\\b(mom|mum|mommy|mummy|mother)\\b", std::regex::icase);
-  if (!std::regex_search(p.name + " " + p.desc, mom))
-    s += " If the user writes \"Mom said she is tired\", Mom said it and Mom is tired, not you, so you react to hearing that.";
+  if (!std::regex_search(p.name + " " + p.desc, mom)) s += " \"Mom said she is tired\" is about Mom, not you.";
   if (!p.cast.empty()) {
-    s += "\nYou also play these other characters, who are not you and not the user:";
-    for (auto &c : cast_list(p.cast)) s += "\n- " + c.name + (c.desc.empty() ? "" : ": " + c.desc);
-    s += "\nWhoever the user is talking to or about answers, going by the context; if that is more than one of you, each answers in turn. "
-         "Start each speaker's part on a new line with their name in brackets, like [" + cast_list(p.cast)[0].name + "].";
+    s += "\nYou also play these characters, who are not you or the user:";
+    for (auto &c : cast_list(p.cast)) {
+      string about = c.gender;
+      if (!c.age.empty()) about += (about.empty() ? "" : ", ") + c.age;
+      std::istringstream traits(c.traits);
+      for (string x; std::getline(traits, x, ',');)
+        if (!x.empty() && trait_allowed(p, x)) about += (about.empty() ? "" : ", ") + x;
+      s += "\n- " + c.name + (about.empty() ? "" : " (" + about + ")") + (c.desc.empty() ? "" : ": " + c.desc);
+    }
+    s += "\nWhoever the user addresses answers; several answer in turn, each on a new line like [" + cast_list(p.cast)[0].name + "].";
   }
   if (child)
     s += std::string(p.cast.empty() ? "\nThis character is a child." : "\nA character here is a child.") +

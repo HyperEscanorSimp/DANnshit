@@ -980,7 +980,7 @@ static void test_persona() {
   CHECK(tag_speaker("Nick", "[Earlier in this scene: hair: wet]\nhi") == "[Earlier in this scene: hair: wet]\n[Nick] hi");
   std::vector<std::pair<bool, size_t>> talk;
   for (int i = 0; i < 30; i++) talk.push_back({i % 2 == 0, 100});
-  CHECK(character_window(talk, 0) == 20 && character_window(talk, 20) == 20);
+  CHECK(character_window(talk, 0) == 22 && character_window(talk, 22) == 22);
   talk.resize(8);
   talk[1].second = talk[3].second = talk[5].second = 2000;
   CHECK(character_window(talk, 0) == 4);
@@ -1013,6 +1013,14 @@ static void test_persona() {
   r = "*I smile and wave, then I smile and nod*";
   strip_speakers(r, "Ivy", "Nick");
   CHECK(r == "*I smile and wave, then*");
+  r = "[Nick] *I wave*\nNick: my turn";
+  strip_speakers(r, "Ivy", "Nick");
+  CHECK(r == "*I wave*");
+  std::vector<CastMember> aunts = cast_list("Aunt Lisa: tall\nAunt May: short\tfemale\t40\tshy\n");
+  CHECK(aunts[1].age == "40" && cast_list(join_cast(aunts))[1].traits == "shy");
+  CHECK(responders("hey Aunt", "Ivy", aunts, "", 1).size() == 2);
+  CHECK(responders("hey Aunt May", "Ivy", aunts, "", 1) == std::vector<std::string>{"Aunt May"});
+  CHECK(responders("Lisa, come here", "Ivy", aunts, "", 1) == std::vector<std::string>{"Aunt Lisa"});
   r = "Tom: \"Hey.\"\n**Nick**: I wave back";
   strip_speakers(r, "Ivy", "Nick");
   CHECK(r == "Tom: \"Hey.\"");

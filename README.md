@@ -86,7 +86,8 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/chats` | List your chats |
 | `/chat new` or `/new` | Start a new chat (also Ctrl+T) |
 | `/chat only on\|off\|new` | Chat-only mode for simple conversations, with PC actions and tools off. Also in the Chats drawer |
-| `/name [your name]` | Set the `[name]` tag on your messages in character chats (`none` clears it). Character chats show who said each message, and the model is told the same |
+| `/name [your name]` | Show `[name]` on your messages (`none` clears it). Character chats also show who said each reply, and the model is told the same |
+| `/ainame [name]` | Name the AI in a regular chat, shown as `[name]` on its replies (`none` clears it) |
 | `/persona cast <who>` | Have the AI also play other characters, such as `/persona cast Tom the bartender, Mia my sister`. Each speaker gets a separate box, like `[Tom]`; whoever you address answers first. `/persona edit` has a tab per character. `/persona cast none` removes them |
 | `*action*`, `**word**` | Actions and tone go between single asterisks (shown in italics); stress a word with double ones (bold). `/i word` and `/b word` type them for you. In a live scene the character reads your plain text as speech |
 | `/persona style scene\|text` | Play a character chat as a live scene (default: the character acts and reacts in person, with actions in *asterisks*) or as text messages. Also under Personality in the Chats drawer |
@@ -315,6 +316,8 @@ The Media tab finds every image, video and sound DAN has made, with counts and s
 ## Custom AIs
 
 `/custom new <name>`, **New custom AI** under Custom AIs in the Models drawer, or "create a custom AI called chef" starts a custom AI. Choose one of the small English base models (SmolLM2 360M, Qwen2.5 0.5B, Qwen3 0.6B or Llama 3.2 1B) or give a Hugging Face repo or link (`/custom new chef Qwen/Qwen2.5-0.5B-Instruct-GGUF`; DAN takes its Q8 or F16 file), then add a dataset with `/custom data chef ~/data.jsonl` or "add the dataset ~/data.jsonl to chef".
+
+`/custom base chef <model>` changes the base of an existing AI and keeps its data; a model can be a name from `/model`, a `.gguf` path or a Hugging Face repo.
 
 DAN detects the dataset's structure on its own: JSON or JSON Lines (instruction, prompt and chat formats), CSV or TSV, labeled question and answer text, plain text, documents, or a folder of these. From HTML pages it takes only the body text, leaving out scripts, menus, headers, footers and sidebars. It saves a formatted copy and leaves the original untouched. That copy is autocorrected with the system spellchecker (built into Windows; Hunspell or Aspell on Linux), along with sentence capitals and stray spaces. Only close matches are applied, and names, code, links and file names stay as written. `/custom data chef <owner/repo or link>` downloads a Hugging Face dataset's training file, or the file you link (up to 100 MB, not Parquet); add a number after it to use only that many examples.
 

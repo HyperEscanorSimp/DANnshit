@@ -42,6 +42,7 @@
 #include <chrono>
 #include <deque>
 #include <random>
+#include <regex>
 #include <clocale>
 #include <cmath>
 #include <cstdint>
@@ -407,8 +408,10 @@ static constexpr int kSceneRows = 10;
 static std::string scene_dir, scene_loading;
 static bool scene_tags = false;  // hide picture tags in replies
 static bool is_scene(const Message &m) { return m.role == Role::Tool && m.text.rfind("[chat picture] ", 0) == 0; }
-// Speaker names shown in character chats; empty elsewhere.
+// Speaker names shown above messages; empty when unset.
 static std::string speaker_you, speaker_them;
+// Whether this is a character chat, where replies are also cleaned up and may have several speakers.
+static bool speaker_rp = false;
 // The main character and the cast, so each one's part of a reply gets its own box.
 static std::vector<std::string> speaker_names;
 
@@ -433,7 +436,7 @@ static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
   std::vector<uint8_t> marks;
   if (m.role == Role::User || m.role == Role::Assistant) marks = emphasis(s);
   for (size_t i = 0; i < s.size();) {
-    if (m.role == Role::Assistant && !speaker.empty() && (!i || s[i - 1] == '\n')) {
+    if (m.role == Role::Assistant && speaker_rp && (!i || s[i - 1] == '\n')) {
       std::string name;
       if (size_t n = speaker_label(s, i, speaker_names, name)) {
         if (!i) {
@@ -1448,6 +1451,55 @@ struct App {
     }
     std::string notes = scene_notes(older);
     if (!notes.empty()) history[0].text = "[Earlier in this scene: " + notes + "]\n" + history[0].text;
+    if (from && !who().summary.empty()) history[0].text = "[Story so far: " + who().summary + "]\n" + history[0].text;
+  }
+
+  // Older messages are summed up once, when they stop being read, so the model need not read them again.
+  bool summarizing = false;
+  int summary_chat = 0;
+  size_t summary_to = 0;
+
+  void maybe_summarize() {
+    if (busy() || job || task_id || chat_remote || !waiting.empty() || !plain_mode() || !has_persona() || llm->state() != LlmState::Ready) return;
+    size_t n = chat_len();
+    fit_model_from(n);
+    Persona &p = who();
+    if ((size_t)p.summarized > n) p.summary.clear(), p.summarized = 0;  // messages were removed
+    if (model_from <= (size_t)p.summarized) return;
+    std::string told;
+    size_t i = 0;
+    for (auto &m : msgs) {
+      if (m.role == Role::Notice) continue;
+      size_t at = i++;
+      if (at < (size_t)p.summarized || (m.role != Role::User && m.role != Role::Assistant)) continue;
+      if (at >= model_from) break;
+      std::string t = m.text;
+      if (m.role == Role::Assistant) t = visible_text(t, false), strip_notes(t), take_scene_tag(t);
+      told += (m.role == Role::User ? std::string("User: ") : character_name() + ": ") + trim(t) + "\n";
+    }
+    if (told.size() > 4000) {
+      size_t cut = told.size() - 4000;
+      while (cut < told.size() && ((unsigned char)told[cut] & 0xC0) == 0x80) cut++;
+      told.erase(0, cut);
+    }
+    std::string ask = (p.summary.empty() ? "" : "Summary so far: " + p.summary + "\n\n") + "What happened next:\n" + told +
+                      "\nWrite the new summary in under 80 words: who is where, what happened, what was agreed and how each one feels.";
+    judging = summarizing = true;
+    judge_text.clear();
+    summary_chat = store.chat, summary_to = model_from;
+    llm->generate("You keep short notes on a story. Reply with the summary only.", {{Role::User, ask, 0, ""}}, false, 140);
+  }
+
+  void summary_done() {
+    std::string s = visible_text(judge_text, false);
+    judge_text.clear();
+    summarizing = false;
+    std::replace(s.begin(), s.end(), '\n', ' ');
+    std::replace(s.begin(), s.end(), ']', ')');
+    s = trim(s);
+    if (s.empty() || summary_chat != store.chat) return;
+    who().summary = clip_utf8(s, 700), who().summarized = (int)summary_to;
+    keep_persona();
   }
 
   size_t recent_from(size_t n) {
@@ -1602,12 +1654,12 @@ struct App {
             if (speaker_label(t, at, names, name)) last_speaker = name;
           break;
         }
-      asked = reply_order(responders(history.back().text, names[0], cast_list(who().cast), last_speaker, std::random_device{}()));
+      asked = reply_order(responders(history.back().text, names[0], cast_list(who().cast), last_speaker, std::random_device{}()), names[0]);
     }
     tag_history(history);
     // Small models heed the latest message far more than the system prompt.
-    if (scene_turn && who().style != "text") history.back().text += kActReminder;
-    if (scene_turn) history.back().text += asked;
+    if (scene_turn && !bare && who().style != "text") history.back().text += kActReminder;
+    if (scene_turn && !bare) history.back().text += asked;
     if (scene_turn) judge_system = plain_prompt(), judge_history = history;
     note_prompt(history, src);
     eye.drop_ahead();
@@ -1644,6 +1696,7 @@ struct App {
     std::string s = (has_persona() ? persona_prompt(persona) : store.personality) + "\nKeep replies short unless the user asks for detail.\n"
                     "This is chat-only mode. You cannot create or change files, run programs, or control the computer. "
                     "If the user asks for any of that, say that chat-only mode cannot do it and never claim you did it.";
+    if (!has_persona()) s += chat_names();
     if (!legacy_format() && scenes_on() && has_persona() && !installed_for("image").empty()) s += kScenePrompt;
     if (has_persona()) {
       std::string you = user_name().empty() ? "the user" : user_name();
@@ -4986,7 +5039,7 @@ struct App {
       if (t.empty()) return notice("Usage: /persona trait <trait> (typing it again removes it)");
       if (!trait_allowed(p, t)) return notice("That trait can't be used for a child character.");
       toggle_trait(t);
-      return notice(has_trait(who(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
+      return notice(has_trait(shown(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
     }
     if (sub == "cast") {
       if (rest.empty()) {
@@ -5014,6 +5067,7 @@ struct App {
     if (sub == "gender") {
       std::string g = lower(rest);
       if (g != "male" && g != "female" && g != "none") return notice("Usage: /persona gender male|female|none");
+      if (edit_member([&](CastMember &c) { c.gender = g == "none" ? "" : g; })) return notice("Updated their gender.");
       p.gender = g == "none" ? "" : g, p.preset.clear();
       keep_persona();
       return notice(p.gender.empty() ? "Cleared the character's gender." : "This chat's character is now " + p.gender + ".");
@@ -5021,12 +5075,14 @@ struct App {
     if (sub == "age") {
       bool number = !rest.empty() && rest.size() <= 3 && rest.find_first_not_of("0123456789") == std::string::npos && std::stoi(rest) > 0;
       if (!number && lower(rest) != "none") return notice("Usage: /persona age <years>|none");
+      if (edit_member([&](CastMember &c) { c.age = number ? std::to_string(std::stoi(rest)) : ""; })) return notice("Updated their age.");
       p.age = number ? std::to_string(std::stoi(rest)) : "", p.preset.clear();
       keep_persona();
       return notice(number ? "This chat's character is now " + p.age + " years old." : "Cleared the character's age.");
     }
     if (sub == "name") {
       if (rest.empty()) return notice("Usage: /persona name <name>");
+      if (edit_member([&](CastMember &c) { c.name = clip_utf8(rest, 24); })) return notice("They are now called " + rest + ".");
       p.name = clip_utf8(rest, 60), p.preset.clear();
       keep_persona();
       return notice("This chat's character is now called " + p.name + ".");
@@ -5087,6 +5143,14 @@ struct App {
   bool scene_trimmed = false;
   bool scene_cpu = true;
   bool scene_turn = false, scene_open = false;
+  bool bare = false;  // answering without the reminders, after an empty reply
+
+  // Nothing to show and no picture to draw.
+  static bool blank_reply(const Message &m) {
+    if (!trim(m.view).empty()) return false;
+    std::string t = visible_text(m.text, false);
+    return take_scene_tag(t).empty();
+  }
   std::string judge_system;
   std::vector<Message> judge_history;
   std::vector<std::pair<std::string, Image>> scene_cache;
@@ -5171,7 +5235,11 @@ struct App {
       if (!what.empty() && !fits_scene(what, last_ask(chat_ctx), trim(text))) what.clear();
     }
     if (what.empty()) {
-      if (!stopped && llm->state() == LlmState::Ready && scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos) start_judge(raw);
+      // Asking the model takes another pass, so only when the reply reads like something is being shown.
+      static const std::regex shows("\\b(show|shows|hand|hands|hold|holds|send|sends|picture|photo|drawing|look at)\\b", std::regex::icase);
+      if (!stopped && llm->state() == LlmState::Ready && scene_fails < 2 && turns_since_scene() >= 2 && text.find('*') != std::string::npos &&
+          std::regex_search(text, shows))
+        start_judge(raw);
       return;
     }
     start_scene(what);
@@ -5555,11 +5623,14 @@ struct App {
       std::string bad = untrainable(path);
       if (!bad.empty()) return notice(bad);
       CustomAI c;
+      bool had = customs.get(name, c);
       c.name = name, c.base = path;
       customs.save(c);
       store.cfg.extra["custom"] = name;
       store.save_config();
       drawer_customs = customs.list();
+      if (had)
+        return notice(name + " now uses " + base_name(path) + " as its base and keeps its data. /custom train " + name + " trains it again.");
       notice("Created the custom AI " + name + " from " + base_name(path) + ".\nNow add a dataset: /custom data " + name +
              " <file or folder>, or say \"add the dataset ~/data.jsonl to " + name + "\".");
     };
@@ -5719,7 +5790,10 @@ struct App {
       return notice(o + "\nType a number to pick one, choose it in the Models drawer, or /custom base <Hugging Face repo>.");
     }
     if (sub == "base") {
-      if (custom_new.empty()) return notice("Start with /custom new <name>.");
+      CustomAI have;
+      // "/custom base chef qwen" gives an existing AI another base and keeps its data.
+      if (!more.empty() && customs.get(name, have)) return create_custom(name, more);
+      if (custom_new.empty()) return notice("Start with /custom new <name>, or change one with /custom base <name> <model>.");
       return create_custom(custom_new, rest);
     }
     CustomAI c;
@@ -6966,7 +7040,13 @@ struct App {
     if (m.role == Role::Assistant) {
       m.view = visible_text(m.text, streaming);
       if (scene_tags) strip_notes(m.view, streaming), take_scene_tag(m.view, streaming);
-      if (!speaker_them.empty()) strip_speakers(m.view, speaker_them, speaker_you, streaming);
+      if (speaker_rp) strip_speakers(m.view, speaker_them, speaker_you, streaming);
+      else if (!speaker_them.empty()) {
+        // A named AI sometimes writes its own tag, which is already shown.
+        std::string name;
+        size_t n = speaker_label(m.view, 0, {speaker_them}, name);
+        if (n && name == speaker_them) m.view.erase(0, n);
+      }
     }
     else if (untrusted(m)) {
       size_t a = std::strlen(kUntrusted) + 1, e = m.text.find(kHidden);
@@ -7048,14 +7128,15 @@ struct App {
   void relayout() {
     dirty = false;
     bool rp = store.plain_chat() && (!who().empty() || !avatar.rgb.empty());
-    std::string you = !rp ? "" : user_name().empty() ? "You" : user_name(), them = rp ? character_name() : "";
+    // A regular chat shows only the names that were set.
+    std::string you = rp && user_name().empty() ? "You" : user_name(), them = rp ? character_name() : who().bot;
     std::vector<std::string> names;
     if (rp) {
       names = {them};
       for (auto &c : cast_list(who().cast)) names.push_back(c.name);
     }
-    if (you != speaker_you || them != speaker_them || names != speaker_names) {
-      speaker_you = you, speaker_them = them, speaker_names = names;
+    if (you != speaker_you || them != speaker_them || names != speaker_names || rp != speaker_rp) {
+      speaker_you = you, speaker_them = them, speaker_names = names, speaker_rp = rp;
       laid.clear();
       lines.truncate(0);
       for (Message &m : msgs)
@@ -7726,7 +7807,7 @@ struct App {
           warm_chat();
           break;
         case LlmEvent::Failed:
-          judging = judge_skipped = false;
+          judging = judge_skipped = summarizing = false;
           model_desc.clear();
           save_model = false;
           notice(e.text);
@@ -7744,7 +7825,9 @@ struct App {
           }
           break;
         case LlmEvent::Piece:
-          if (judging) {
+          if (summarizing) {
+            judge_text += e.text;
+          } else if (judging) {
             judge_text += e.text;
             // Weak models often carry on in character instead. Stop as soon as it can't be a picture.
             size_t k = judge_text.find_first_not_of(" \n\"[*");
@@ -7763,13 +7846,21 @@ struct App {
             m.text += e.text;
             refresh_view(m, true);
             dirty = true;
+            // Anything from the user's turn on is hidden, so there is no point writing it.
+            if (speaker_rp) {
+              size_t at = user_turn_start(visible_text(m.text, true), speaker_you);
+              if (at != std::string::npos && at > 0) llm->stop();
+            }
           }
           break;
         case LlmEvent::Done:
           if (judging && judge_skipped) {
-            judging = judge_skipped = false;
+            judging = judge_skipped = summarizing = false;
             judge_text.clear();
             submit();
+          } else if (summarizing) {
+            judging = false;
+            summary_done();
           } else if (judging) {
             judge_done();
           } else if (task_gen) {
@@ -7801,6 +7892,21 @@ struct App {
             Message &m = msgs[active];
             m.text = trim(m.text);
             refresh_view(m, false);
+            if (scene_turn && !stopped && e.text.empty() && blank_reply(m)) {
+              clear_sel();
+              msgs.erase(msgs.begin() + active);
+              active = -1;
+              dirty = true;
+              if (!bare) {
+                // The extra instructions can leave a small model with nothing to say, so ask once without them.
+                bare = true;
+                start_reply();
+                bare = false;
+              } else {
+                notice("The model gave an empty reply. Send it again, or /clear to start the chat over.");
+              }
+              break;
+            }
             std::string raw = m.text;
             if (m.text.empty()) {
               clear_sel();
@@ -7820,9 +7926,10 @@ struct App {
               if (speaking_on() && !busy() && !job && !chat_remote) {
                 to_speak = visible_text(raw, false);
                 if (scene_tags) strip_notes(to_speak), take_scene_tag(to_speak);
-                if (!speaker_them.empty()) strip_speakers(to_speak, speaker_them, speaker_you);
+                if (speaker_rp) strip_speakers(to_speak, speaker_them, speaker_you);
                 to_speak = trim(to_speak);
               }
+              maybe_summarize();
             }
           }
           break;
@@ -8138,7 +8245,8 @@ struct App {
     if (scene_here() && llm->state() != LlmState::Busy) status = "drawing a picture...  (Esc to stop)";
     if (dl.active() && llm->state() != LlmState::Busy) status = dl.progress();
     if (player.playing() && llm->state() != LlmState::Busy) status = playing_media ? "playing audio...  (Esc to stop)" : "speaking...  (Esc to stop)";
-    if (judging) status = "checking for a picture...  (Enter sends your message now)";
+    if (summarizing) status = "summarizing earlier messages...  (Enter sends your message now)";
+    else if (judging) status = "checking for a picture...  (Enter sends your message now)";
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
@@ -9379,17 +9487,26 @@ struct App {
     std::string path = store.data_dir + "/character-description.txt", err;
     std::vector<CastMember> cast = cast_list(who().cast);
     tab = std::min(tab, (int)cast.size());
+    if (tab == (int)cast.size()) {
+      auto taken = [&](const std::string &name) {
+        return std::any_of(cast.begin(), cast.end(), [&](const CastMember &c) { return c.name == name; });
+      };
+      std::string name = "Friend";
+      for (int i = 2; taken(name); i++) name = "Friend " + std::to_string(i);
+      cast.push_back({name, "", "", "", ""});
+      who().cast = join_cast(cast);
+      keep_persona();
+    }
     {
       std::ofstream f(path, std::ios::trunc);
-      if (tab < 0) f << wrap_desc(who().desc);
-      else if (tab < (int)cast.size()) f << cast[tab].name << "\n\n" << wrap_desc(cast[tab].desc);
+      f << wrap_desc(tab < 0 ? who().desc : cast[tab].desc);
     }
     if (!ed.open(path, err)) return notice(err);
     desc_edit_path = path, desc_edit_chat = store.chat, desc_edit_tab = tab;
     suggesting = quit_asked = ed_force = false;
     ed_top = ed_left = 0;
     ed_note = tab < 0 ? "Describe the character below. Blank lines start a new paragraph. Limit 1200; pictures use the first 400."
-                      : "Type the name on the first line and describe them below, then save.";
+                      : "Describe them below. Limit 300.";
     show_editor(true);
   }
 
@@ -9413,9 +9530,7 @@ struct App {
   }
 
   std::string apply_cast_edit() {
-    size_t nl = std::min(ed.text.find('\n'), ed.text.size());
-    std::string name = trim(ed.text.substr(0, nl)), desc = unwrap_desc(ed.text.substr(nl));
-    if (name.empty()) return " Put their name on the first line to keep them.";
+    std::string desc = unwrap_desc(ed.text);
     bool cut = desc.size() > 300;
     desc = clip_utf8(desc, 300);
     Persona other;
@@ -9423,8 +9538,8 @@ struct App {
     if (!here) other = load_persona(store.data_dir, desc_edit_chat);
     Persona &q = here ? who() : other;
     std::vector<CastMember> cast = cast_list(q.cast);
-    if (desc_edit_tab < (int)cast.size()) cast[desc_edit_tab] = {name, desc};
-    else cast.push_back({name, desc});
+    if (desc_edit_tab >= (int)cast.size()) return " That character was removed.";
+    cast[desc_edit_tab].desc = desc;
     q.cast = join_cast(cast);
     if (here) keep_persona();
     else save_persona(store.data_dir, desc_edit_chat, q);
@@ -9531,10 +9646,34 @@ struct App {
 
   static constexpr const char *kAddTrait = "+ Custom trait";
 
+  // The character whose tab is open in the window, for its buttons.
+  Persona shown() const {
+    Persona p = persona;
+    if (char_window() && desc_edit_tab >= 0) {
+      std::vector<CastMember> cast = cast_list(p.cast);
+      if (desc_edit_tab < (int)cast.size()) {
+        const CastMember &c = cast[desc_edit_tab];
+        p.name = c.name, p.gender = c.gender, p.age = c.age, p.traits = c.traits;
+      }
+    }
+    return p;
+  }
+
+  // Applies a change to the other character whose tab is open. False when the main character is meant.
+  template <class Change> bool edit_member(Change change) {
+    if (!char_window() || desc_edit_tab < 0) return false;
+    std::vector<CastMember> cast = cast_list(who().cast);
+    if (desc_edit_tab >= (int)cast.size()) return false;
+    change(cast[desc_edit_tab]);
+    who().cast = join_cast(cast);
+    keep_persona();
+    return true;
+  }
+
   // The built-in chips, the character's own traits, and the chip that adds one.
   std::vector<std::string> trait_list() const {
     std::vector<std::string> v = {"shy", "cheerful", "playful", "caring", "curious", "teasing", "calm", "bold", "sarcastic", "serious", "moody", "loyal", "flirty"};
-    std::istringstream in(persona.traits);
+    std::istringstream in(shown().traits);
     for (std::string x; std::getline(in, x, ',');)
       if (!x.empty() && std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x);
     v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string &t) { return !trait_allowed(persona, t); }), v.end());
@@ -9553,7 +9692,7 @@ struct App {
     return rows;
   }
 
-  int char_h() const { return !char_window() ? 0 : u(32) + (desc_edit_tab < 0 ? u(72) + trait_rows() * u(32) + u(34) : u(4)); }
+  int char_h() const { return !char_window() ? 0 : u(32) + u(72) + trait_rows() * u(32) + u(34); }
   int ed_y0() const { return bar_h() + u(40) + char_h(); }
   int ed_row() const { return small.height + u(4); }
   int ed_rows() const { return std::max(1, (view_h - ed_y0() - u(6)) / ed_row()); }
@@ -9639,20 +9778,21 @@ struct App {
     return b.x + b.w + u(6);
   }
 
-  // The tabs for each character, then, for the main one, picture, name and personality traits.
+  // The tabs for each character, then the open one's name, gender, age and traits. Only the main one has a picture.
   void draw_character_header() {
-    Persona &p = who();
+    Persona &main_one = who();
+    Persona p = shown();
     int y = bar_h() + u(40), side = u(30), x = u(14);
-    std::vector<CastMember> cast = cast_list(p.cast);
-    x = ed_chip(p.name.empty() ? std::string("Main") : p.name, "c:tab:-1", x, y, desc_edit_tab < 0);
+    std::vector<CastMember> cast = cast_list(main_one.cast);
+    x = ed_chip(main_one.name.empty() ? std::string("Main") : main_one.name, "c:tab:-1", x, y, desc_edit_tab < 0);
     for (int i = 0; i < (int)cast.size(); i++) x = ed_chip(cast[i].name, "c:tab:" + std::to_string(i), x, y, desc_edit_tab == i);
     if ((int)cast.size() < kMaxCast)
       x = ed_chip("+ Add character", "c:tab:" + std::to_string(cast.size()), x, y, desc_edit_tab == (int)cast.size());
     if (desc_edit_tab >= 0 && desc_edit_tab < (int)cast.size()) ed_chip("Remove", "c:tabdel", x + u(10), y, false);
-    if (desc_edit_tab >= 0) return;
     y += u(32);
     x = u(14);
-    if (!avatar.rgb.empty()) {
+    bool main_tab = desc_edit_tab < 0;
+    if (main_tab && !avatar.rgb.empty()) {
       int crop = std::min(avatar.w, avatar.h), ox = (avatar.w - crop) / 2, oy = (avatar.h - crop) / 2;
       for (int j = 0; j < side; j++)
         for (int i = 0; i < side; i++) {
@@ -9661,16 +9801,18 @@ struct App {
           const unsigned char *c = avatar.rgb.data() + ((size_t)(oy + j * crop / side) * avatar.w + ox + i * crop / side) * 3;
           cv.px[py * W + px] = (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
         }
-    } else {
+    } else if (main_tab) {
       cv.round_rect(x, y, side, side, u(6), kEdge);
       cv.text(small, "?", x + (side - small.adv) / 2, y + (side - small.height) / 2 + small.asc, kDim);
     }
-    x += side + u(10);
+    if (main_tab) x += side + u(10);
     int by = y + (side - u(26)) / 2;
     x = ed_chip("Name: " + (p.name.empty() ? std::string("(none)") : p.name), "c:name", x, by, false);
-    x = ed_chip(avatar.rgb.empty() ? "Add picture" : "Change picture", "c:pic", x, by, false);
-    x = ed_chip("Draw picture", "c:gen", x, by, false);
-    if (!avatar.rgb.empty()) x = ed_chip("Remove picture", "c:rmpic", x, by, false);
+    if (main_tab) {
+      x = ed_chip(avatar.rgb.empty() ? "Add picture" : "Change picture", "c:pic", x, by, false);
+      x = ed_chip("Draw picture", "c:gen", x, by, false);
+      if (!avatar.rgb.empty()) x = ed_chip("Remove picture", "c:rmpic", x, by, false);
+    }
     y += side + u(6);
     x = u(14);
     cv.text(small, "Gender:", x, y + (u(26) - small.height) / 2 + small.asc, kDim);
@@ -9694,16 +9836,20 @@ struct App {
   }
 
   void toggle_trait(const std::string &t) {
+    auto toggled = [&](const std::string &traits) {
+      std::string out;
+      bool had = false;
+      std::istringstream in(traits);
+      for (std::string x; std::getline(in, x, ',');) {
+        if (x == t) had = true;
+        else if (!x.empty()) out += (out.empty() ? "" : ",") + x;
+      }
+      if (!had) out += (out.empty() ? "" : ",") + t;
+      return out;
+    };
+    if (edit_member([&](CastMember &c) { c.traits = toggled(c.traits); })) return;
     Persona &p = who();
-    std::string out;
-    bool had = false;
-    std::istringstream in(p.traits);
-    for (std::string x; std::getline(in, x, ',');) {
-      if (x == t) had = true;
-      else if (!x.empty()) out += (out.empty() ? "" : ",") + x;
-    }
-    if (!had) out += (out.empty() ? "" : ",") + t;
-    p.traits = out;
+    p.traits = toggled(p.traits);
     p.preset.clear();
     keep_persona();
   }
@@ -9731,7 +9877,7 @@ struct App {
     if (char_window() && desc_edit_tab < 0)
       title = "Character" + (who().name.empty() ? std::string() : ": " + who().name) + "  " + std::to_string(unwrap_desc(ed.text).size()) + "/1200" + (ed.modified() ? " *" : "");
     else if (char_window())
-      title = std::string("Other character (name on the first line)") + (ed.modified() ? " *" : "");
+      title = "Character: " + shown().name + (ed.modified() ? " *" : "");
     int tb = ty + (u(26) - small.height) / 2 + small.asc;
     int tx = cv.text(small, title, u(14), tb, kGreen, x);
 #ifdef _WIN32
@@ -9811,7 +9957,7 @@ struct App {
       } else if ((c == "c:pic" || c == "c:gen" || c == "c:rmpic") && (busy() || task_id)) {
         ed_note = "Still busy. Wait, or press Esc to stop.";
       } else if (c == "c:name") {
-        edit_in_input("/persona name " + who().name);
+        edit_in_input("/persona name " + shown().name);
         ed_focus = false;
         ed_note = "Type the name below and press Enter.";
       } else if (c == "c:pic") {
@@ -9823,9 +9969,9 @@ struct App {
       } else if (c.rfind("c:gender:", 0) == 0) {
         // Clicking the chosen one again clears it.
         std::string g = c.substr(9);
-        command("/persona gender " + (who().gender == g ? std::string("none") : g));
+        command("/persona gender " + (shown().gender == g ? std::string("none") : g));
       } else if (c == "c:age") {
-        edit_in_input("/persona age " + who().age);
+        edit_in_input("/persona age " + shown().age);
         ed_focus = false;
         ed_note = "Type the age in years below and press Enter.";
       } else if (c == "c:addtrait") {
@@ -9837,7 +9983,10 @@ struct App {
       }
       return;
     }
-    if (c == "close") show_editor(false);
+    if (c == "close") {
+      if (char_window() && ed.modified()) save_code();
+      show_editor(false);
+    }
     else if (c == "open") pick_code();
     else if (c == "save") save_code();
     else if (c == "accept") settle_code(true);
@@ -10227,8 +10376,16 @@ struct App {
     frame.present(dpy, win, gc);
   }
 
+  // The names set for a regular chat.
+  std::string chat_names() {
+    std::string s;
+    if (!who().bot.empty()) s += "\nIn this chat your name is " + who().bot + ". Do not start replies with it.";
+    if (!user_name().empty()) s += "\nThe user's name is " + user_name() + ".";
+    return s;
+  }
+
   std::string system_prompt() {
-    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.\n" + store.profile;
+    std::string s = store.personality + "\nKeep replies short unless the user asks for detail.\n" + store.profile + chat_names();
     if (!store.user_profile.empty()) s += "\nAbout the user: " + store.user_profile;
     if (!store.memory.empty()) {
       s += "\n\nThings you remember about the user:";
@@ -10862,7 +11019,8 @@ struct App {
           "/personality <txt> set a new personality (or 'reset')\n"
           "/persona [preset]  give a chat-only chat its own character, name and picture\n"
           "/persona pictures on|off  let characters send pictures in chat\n"
-          "/name [your name]  the [name] tag on your messages in character chats\n"
+          "/name [your name]  the [name] tag on your messages\n"
+          "/ainame [name]  name the AI in this chat\n"
           "/model [n|path]    list models or switch to one\n"
           "/custom new <name> create and fine-tune your own AI from a dataset\n"
           "/model choose      pick a GGUF file (Ctrl+O)\n"
@@ -10983,7 +11141,7 @@ struct App {
       brave_command(arg);
     } else if (cmd == "/name") {
       if (arg.empty()) {
-        notice(user_name().empty() ? "No name set. /name <your name> sets the tag on your messages in character chats."
+        notice(user_name().empty() ? "No name set. /name <your name> shows it on your messages."
                                    : "Your name is " + user_name() + ". /name none clears it.");
       } else {
         std::string n;
@@ -10994,7 +11152,22 @@ struct App {
         else store.cfg.extra["username"] = n;
         store.save_config();
         llm->drop_prompt();
-        notice(n.empty() ? "Name cleared." : "Your name in character chats is now " + n + ".");
+        notice(n.empty() ? "Name cleared." : "Your name in chats is now " + n + ".");
+      }
+    } else if (cmd == "/ainame") {
+      std::string n;
+      for (char c : arg)
+        if (c != '[' && c != ']' && c != ':' && (unsigned char)c >= ' ') n += c;
+      n = trim(clip_utf8(n, 24));
+      if (has_persona()) {
+        notice("This chat has a character; /persona name <name> renames it.");
+      } else if (arg.empty()) {
+        notice(who().bot.empty() ? "/ainame <name> names the AI in this chat." : "The AI here is " + who().bot + ". /ainame none clears it.");
+      } else {
+        who().bot = lower(n) == "none" ? "" : n;
+        keep_persona();
+        llm->drop_prompt();
+        notice(who().bot.empty() ? "The AI's name is cleared." : "The AI in this chat is now " + who().bot + ".");
       }
     } else if (cmd == "/persona" || cmd == "/character") {
       persona_command(arg);
@@ -11241,6 +11414,7 @@ struct App {
       if (scene_chat == store.chat) drop_scene();
       msgs.clear();
       store.clear_history();
+      if (plain_mode() && !who().summary.empty()) who().summary.clear(), who().summarized = 0, keep_persona();
       llm->drop_prompt();
       scroll = 0;
       notice("This chat was cleared.");
@@ -11362,7 +11536,7 @@ struct App {
       return;
     }
     static const std::vector<std::string> cmds = {
-        "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/name", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
+        "/addons", "/ainame", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/name", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
         "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/up", "/down", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
