@@ -4,12 +4,14 @@
 #include "json.h"
 #include "store.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <cstring>
+#include <random>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -255,13 +257,129 @@ size_t character_window(const std::vector<std::pair<bool, size_t>> &msgs, size_t
   return at;
 }
 
-// Small models label their own lines with their name, or narrate themselves as "*Luna smiles*".
-static void first_person(string &reply, const string &name) {
-  if (name.empty()) return;
+static string escape_regex(const string &s) {
   static const std::regex special(R"([.^$|()\[\]{}*+?\\])");
-  string n = std::regex_replace(name, special, R"(\$&)");
-  // A label before its own words, or its name alone in quotes.
-  reply = std::regex_replace(reply, std::regex("(^|\\n)\\s*(\\*\\*)?" + n + "(\\*\\*)?:(\\*\\*)?[ \\t]*", std::regex::icase), "$1");
+  return std::regex_replace(s, special, R"(\$&)");
+}
+
+static string one_line_name(const string &s) {
+  string out;
+  for (char c : s)
+    if (c != ':' && c != '[' && c != ']' && c != '\n') out += c;
+  out = trim(out);
+  if (out.size() > 24) out = trim(out.substr(0, out.find_last_of(' ', 24) == string::npos ? 24 : out.find_last_of(' ', 24)));
+  if (!out.empty()) out[0] = (char)std::toupper((unsigned char)out[0]);
+  return out;
+}
+
+std::vector<CastMember> cast_list(const string &cast) {
+  std::vector<CastMember> v;
+  // Saved casts hold one character per line. A single typed line is split at commas.
+  const char *breaks = cast.find('\n') != string::npos ? "\n" : ",;";
+  for (size_t at = 0; at < cast.size();) {
+    size_t end = std::min(cast.find_first_of(breaks, at), cast.size());
+    string part = trim(cast.substr(at, end - at)), name, desc;
+    at = end + 1;
+    if (part.empty()) continue;
+    size_t colon = part.find(':');
+    if (colon != string::npos) {
+      name = part.substr(0, colon), desc = part.substr(colon + 1);
+    } else if (breaks[0] == '\n') {
+      name = part;
+    } else {
+      string first = lower(part.substr(0, part.find(' ')));
+      bool described = first == "my" || first == "a" || first == "an" || first == "the" || first == "his" || first == "her";
+      size_t space = described ? part.rfind(' ') : part.find(' ');
+      if (space == string::npos) name = part;
+      else if (described) name = part.substr(space + 1), desc = part.substr(0, space);
+      else name = part.substr(0, space), desc = part.substr(space + 1);
+    }
+    name = one_line_name(name);
+    if (!name.empty()) v.push_back({name, trim(desc)});
+  }
+  return v;
+}
+
+string join_cast(const std::vector<CastMember> &cast) {
+  string out;
+  for (auto &c : cast) {
+    string name = one_line_name(c.name), desc = c.desc;
+    for (char &ch : desc)
+      if (ch == '\n') ch = ' ';
+    if (!name.empty()) out += name + (desc.empty() ? "" : ": " + desc) + "\n";
+  }
+  return out;
+}
+
+size_t speaker_label(const string &text, size_t at, const std::vector<string> &names, string &name) {
+  static const std::regex label(
+      "[ \\t]*(?:\\[([^\\]\\[:\\n]{1,24})\\]:?|(?:\\*\\*)?([^\\]\\[:*\"\\n]{1,24}?)(?:\\*\\*:|:\\*\\*|:))[ \\t]*");
+  static const std::regex titled("[A-Z][A-Za-z'.-]*( [A-Z][A-Za-z'.-]*)?");
+  std::smatch m;
+  if (at >= text.size() || !std::regex_search(text.begin() + at, text.end(), m, label, std::regex_constants::match_continuous)) return 0;
+  string found = m[1].matched ? m[1].str() : m[2].str();
+  for (auto &n : names)
+    if (lower(n) == lower(found)) {
+      name = n;
+      return m.length();
+    }
+  // Someone who is not in the cast: only what clearly reads as a speaker.
+  if (!std::regex_match(found, titled) || found == "Note" || found == "Picture" || found == "I") return 0;
+  size_t next = at + m.length();
+  if (!m[1].matched && (next >= text.size() || (text[next] != '"' && text[next] != '*' && text.compare(next, 3, "\xE2\x80\x9C") != 0))) return 0;
+  name = found;
+  return m.length();
+}
+
+std::vector<string> responders(const string &msg, const string &main, const std::vector<CastMember> &cast,
+                               const string &last_speaker, unsigned seed) {
+  std::vector<string> names = {main};
+  for (auto &c : cast) names.push_back(c.name);
+  static const std::regex everyone("\\b(everyone|everybody|y'all|you all|all of you|you both|both of you|you two|you guys)\\b",
+                                   std::regex::icase);
+  bool all = std::regex_search(msg, everyone);
+  std::vector<std::pair<size_t, string>> found;
+  std::vector<string> addressed;
+  for (auto &n : names) {
+    string e = "\\b" + escape_regex(n) + "\\b";
+    std::smatch m;
+    // "Mom said ..." is only talk about Mom.
+    bool named = std::regex_search(msg, m, std::regex(e + "(?!'s)(?!\\s+(said|says|told)\\b)", std::regex::icase));
+    if (named || all) found.push_back({named ? (size_t)m.position() : string::npos, n});
+    std::regex spoken("(^|[.!?\"*]\\s*|\\b(hi|hey|hello|thanks|thank you|bye|night|you)[, ]+)" + e + "\\s*([,!?.\"*]|$)|,\\s*" + e +
+                          "\\s*([,!?.\"*]|$)",
+                      std::regex::icase);
+    if (named && std::regex_search(msg, spoken)) addressed.push_back(n);
+  }
+  if (found.empty()) {
+    for (auto &n : names)
+      if (n == last_speaker) return {n};
+    return {};
+  }
+  std::stable_sort(found.begin(), found.end(), [](auto &a, auto &b) { return a.first < b.first; });
+  std::vector<string> order;
+  for (auto &f : found) order.push_back(f.second);
+  // The one being spoken to goes first; with no clear main subject the order is random.
+  string subject = addressed.size() == 1 ? addressed[0] : order.size() == 1 ? order[0] : "";
+  if (subject.empty()) {
+    std::shuffle(order.begin(), order.end(), std::mt19937(seed));
+  } else {
+    auto it = std::find(order.begin(), order.end(), subject);
+    std::rotate(order.begin(), it, it + 1);
+  }
+  return order;
+}
+
+string reply_order(const std::vector<string> &order) {
+  if (order.empty()) return "";
+  string s;
+  for (auto &n : order) s += (s.empty() ? "" : ", then ") + n;
+  return "\n[Who replies, in this order: " + s + ". Start each one's part on a new line with their name in brackets, like [" + order[0] +
+         "]. Nobody else speaks.]";
+}
+
+// Small models label their own lines with their name, or narrate themselves as "*Luna smiles*".
+static void first_person_part(string &reply, const string &n) {
   reply = std::regex_replace(reply, std::regex("(\"|\xE2\x80\x9C)" + n + "[,.:]?(\"|\xE2\x80\x9D),?[ \\t]*", std::regex::icase), "");
   std::regex acts("\\*" + n + "('s)?[ \\t]+((?:[a-z]+ly[ \\t]+)?)([a-z]+)", std::regex::icase);
   std::smatch m;
@@ -284,6 +402,31 @@ static void first_person(string &reply, const string &name) {
     }
     reply = m.prefix().str() + out + m.suffix().str();
   }
+}
+
+// Only the character's own lines are rewritten; other speakers may well mention it by name.
+static void first_person(string &reply, const string &name) {
+  if (name.empty()) return;
+  string n = escape_regex(name), out, part, who;
+  bool own = true, others = false;
+  for (size_t at = 0; at < reply.size(); at = reply.find('\n', at) == string::npos ? reply.size() : reply.find('\n', at) + 1)
+    if (speaker_label(reply, at, {name}, who) && lower(who) != lower(name)) others = true;
+  // Alone, its label goes; among others it says whose line it is.
+  if (!others)
+    reply = std::regex_replace(reply, std::regex("(^|\\n)\\s*(\\*\\*)?" + n + "(\\*\\*)?:(\\*\\*)?[ \\t]*", std::regex::icase), "$1");
+  auto flush = [&] {
+    if (own) first_person_part(part, n);
+    out += part, part.clear();
+  };
+  for (size_t at = 0; at < reply.size();) {
+    size_t end = reply.find('\n', at);
+    end = end == string::npos ? reply.size() : end + 1;
+    if (speaker_label(reply, at, {name}, who)) flush(), own = lower(who) == lower(name);
+    part += reply.substr(at, end - at);
+    at = end;
+  }
+  flush();
+  reply = out;
 }
 
 const char *const kActReminder =
@@ -316,10 +459,14 @@ void strip_speakers(string &reply, const string &character, const string &user, 
     while (!reply.empty() && std::isspace((unsigned char)reply.back())) reply.pop_back();
   }
   // The reminder added to the user's message is sometimes copied into the reply.
-  for (size_t at; (at = reply.find("[Reply by doing")) != string::npos;) {
-    size_t end = reply.find(']', at);
-    reply.erase(at, end == string::npos ? string::npos : end + 1 - at);
-  }
+  for (const char *echo : {"[Reply by doing", "[Who replies"})
+    for (size_t at; (at = reply.find(echo)) != string::npos;) {
+      size_t end = reply.find(']', at);
+      // The order note quotes a name in brackets before it closes.
+      if (end != string::npos && reply.compare(at, 4, "[Who") == 0 && reply.find(']', end + 1) != string::npos)
+        end = reply.find(']', end + 1);
+      reply.erase(at, end == string::npos ? string::npos : end + 1 - at);
+    }
   first_person(reply, character);
   // Bold markers are set aside so they are not read as the edges of actions.
   for (size_t at; (at = reply.find("**")) != string::npos;) reply.replace(at, 2, "\x02");
@@ -343,8 +490,8 @@ string style_prompt(const Persona &p, const string &user) {
          " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. "
          "Don't announce what you are about to do: perform it in asterisks in the same reply. Not \"Watch closely.\" alone, "
          "but \"Watch closely.\" *I flip the coin and catch it behind my back* Other people in the scene are yours to play too: "
-         "put each one's words and actions on a new line starting with their name and a colon. "
-         "Only those other people get their name and a colon at the start of a line; your own lines never have your name on them. "
+         "start each one's words and actions on a new line with their name in brackets, like [Tom]. "
+         "Your own lines have no name on them unless others speak in the same reply. "
          "But " + user +
          " is played only by the user: never write what " + user + " says, does, thinks or feels, and stop where it is their turn. "
          "Never mention messages, texting or typing.";
@@ -399,7 +546,11 @@ string persona_prompt(const Persona &p) {
   if (p.style != "text")
     s += " If the user writes \"I hug you\", the user is hugging you, so answer like *I hug you back*."
          " The same goes inside their asterisks: in \"What? *I said, confused*\" it is the user who said \"What?\" and who is confused, not you."
-         " An action of theirs that names nobody is theirs too: in \"What? *with confusion*\" or \"*shrugs*\", the user is the one who is confused or shrugs.";
+         " Where nobody is named, go by the wording. A tone or a verb ending in s is the user: in \"What? *with confusion*\" or \"*shrugs*\", the user is confused or shrugs."
+         " A command such as \"*sit down*\" or \"come here\" is the user telling you to do it, so you are the one who does it."
+         " Anything else goes by the context: \"*the lights go out*\" happens around you both, and it is nobody's own action."
+         " Read every message together with what came just before it to work out who is meant: in \"Thanks, Mom\" *hugs her*,"
+         " the user hugs Mom, the one just spoken to, so if you are Mom it is you being hugged.";
   if (!p.name.empty())
     s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
@@ -409,9 +560,12 @@ string persona_prompt(const Persona &p) {
   static const std::regex mom("\\b(mom|mum|mommy|mummy|mother)\\b", std::regex::icase);
   if (!std::regex_search(p.name + " " + p.desc, mom))
     s += " If the user writes \"Mom said she is tired\", Mom said it and Mom is tired, not you, so you react to hearing that.";
-  if (!p.cast.empty())
-    s += "\nYou also play these other characters, who are not you and not the user: " + p.cast +
-         ". When one of them speaks or acts, start a new line with their name and a colon. More than one may respond.";
+  if (!p.cast.empty()) {
+    s += "\nYou also play these other characters, who are not you and not the user:";
+    for (auto &c : cast_list(p.cast)) s += "\n- " + c.name + (c.desc.empty() ? "" : ": " + c.desc);
+    s += "\nWhoever the user is talking to or about answers, going by the context; if that is more than one of you, each answers in turn. "
+         "Start each speaker's part on a new line with their name in brackets, like [" + cast_list(p.cast)[0].name + "].";
+  }
   if (child)
     s += std::string(p.cast.empty() ? "\nThis character is a child." : "\nA character here is a child.") +
          " Keep everything innocent and age-appropriate: never flirt, act romantic or write anything sexual, whatever anyone asks.";

@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <random>
 #include <clocale>
 #include <cmath>
 #include <cstdint>
@@ -408,6 +409,8 @@ static bool scene_tags = false;  // hide picture tags in replies
 static bool is_scene(const Message &m) { return m.role == Role::Tool && m.text.rfind("[chat picture] ", 0) == 0; }
 // Speaker names shown in character chats; empty elsewhere.
 static std::string speaker_you, speaker_them;
+// The main character and the cast, so each one's part of a reply gets its own box.
+static std::vector<std::string> speaker_names;
 
 static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
   if (m.view.empty() && !live) return;
@@ -430,6 +433,21 @@ static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
   std::vector<uint8_t> marks;
   if (m.role == Role::User || m.role == Role::Assistant) marks = emphasis(s);
   for (size_t i = 0; i < s.size();) {
+    if (m.role == Role::Assistant && !speaker.empty() && (!i || s[i - 1] == '\n')) {
+      std::string name;
+      if (size_t n = speaker_label(s, i, speaker_names, name)) {
+        if (!i) {
+          out.cps.resize(start);  // the label replaces the main character's
+          out.ends.resize(start);
+        } else if (out.rows.back().n) {
+          out.rows.push_back({(uint32_t)out.cps.size(), 0, -1});
+        }
+        i += n;
+        std::string tag = "[" + name + "] ";
+        for (size_t k = 0; k < tag.size();) out.add(next_cp(tag, k), (uint32_t)i);
+        continue;
+      }
+    }
     size_t at = i;
     uint32_t cp = next_cp(s, i), style = 0;
     if (!marks.empty()) {
@@ -1570,9 +1588,26 @@ struct App {
     }
     scene_turn = plain && !merge && !chat_remote && has_persona() && !history.empty() && history.back().role == Role::User;
     if (scene_turn) offer_scene(history.back().text);
+    std::string asked;
+    if (scene_turn && !who().cast.empty()) {
+      // Worked out from the words as typed, before they are dressed up for the model.
+      std::string last_speaker, name;
+      std::vector<std::string> names = {character_name()};
+      for (auto &c : cast_list(who().cast)) names.push_back(c.name);
+      for (size_t i = history.size() - 1; i-- > 0;)
+        if (history[i].role == Role::Assistant) {
+          last_speaker = names[0];
+          const std::string &t = history[i].text;
+          for (size_t at = 0; at < t.size(); at = t.find('\n', at) == std::string::npos ? t.size() : t.find('\n', at) + 1)
+            if (speaker_label(t, at, names, name)) last_speaker = name;
+          break;
+        }
+      asked = reply_order(responders(history.back().text, names[0], cast_list(who().cast), last_speaker, std::random_device{}()));
+    }
     tag_history(history);
     // Small models heed the latest message far more than the system prompt.
     if (scene_turn && who().style != "text") history.back().text += kActReminder;
+    if (scene_turn) history.back().text += asked;
     if (scene_turn) judge_system = plain_prompt(), judge_history = history;
     note_prompt(history, src);
     eye.drop_ahead();
@@ -4954,11 +4989,18 @@ struct App {
       return notice(has_trait(who(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
     }
     if (sub == "cast") {
-      if (rest.empty()) return notice(p.cast.empty() ? "Usage: /persona cast <who else is here>, for example /persona cast Tom the bartender, Mia my sister"
-                                                     : "Also in this chat: " + p.cast + "\n/persona cast none removes them.");
-      p.cast = lower(rest) == "none" ? "" : clip_utf8(rest, 600);
+      if (rest.empty()) {
+        std::string list;
+        for (auto &c : cast_list(p.cast)) list += "\n  " + c.name + (c.desc.empty() ? "" : ": " + c.desc);
+        return notice(list.empty() ? "Usage: /persona cast <who else is here>, for example /persona cast Tom the bartender, Mia my sister\n"
+                                     "/persona edit has a tab for each of them."
+                                   : "Also in this chat:" + list + "\n/persona edit changes them; /persona cast none removes them.");
+      }
+      p.cast = lower(rest) == "none" ? "" : join_cast(cast_list(clip_utf8(rest, 600)));
       keep_persona();
-      return notice(p.cast.empty() ? "Only the main character is left." : "The AI now also plays: " + p.cast);
+      std::string names;
+      for (auto &c : cast_list(p.cast)) names += (names.empty() ? "" : ", ") + c.name;
+      return notice(names.empty() ? "Only the main character is left." : "The AI now also plays: " + names);
     }
     if (sub == "style") {
       std::string v = lower(rest);
@@ -7007,8 +7049,13 @@ struct App {
     dirty = false;
     bool rp = store.plain_chat() && (!who().empty() || !avatar.rgb.empty());
     std::string you = !rp ? "" : user_name().empty() ? "You" : user_name(), them = rp ? character_name() : "";
-    if (you != speaker_you || them != speaker_them) {
-      speaker_you = you, speaker_them = them;
+    std::vector<std::string> names;
+    if (rp) {
+      names = {them};
+      for (auto &c : cast_list(who().cast)) names.push_back(c.name);
+    }
+    if (you != speaker_you || them != speaker_them || names != speaker_names) {
+      speaker_you = you, speaker_them = them, speaker_names = names;
       laid.clear();
       lines.truncate(0);
       for (Message &m : msgs)
@@ -9274,7 +9321,8 @@ struct App {
   // The character description opens in the code editor as a text file. Paragraphs are separated by blank lines and
   // long lines are wrapped for reading; saving joins the wrapped lines again.
   std::string desc_edit_path;
-  int desc_edit_chat = 0;
+  int desc_edit_chat = 0, desc_edit_tab = -1;
+  static constexpr int kMaxCast = 6;
 
   static std::string wrap_desc(const std::string &desc) {
     std::string out, line;
@@ -9317,7 +9365,8 @@ struct App {
     return out;
   }
 
-  void edit_persona_desc() {
+  // `tab` is -1 for the main character, or a place in the cast; one past its end adds a new one.
+  void edit_persona_desc(int tab = -1) {
     if (!plain_mode()) return notice("Characters are for chat-only chats. /chat only new starts one.");
     if (coding) return show_editor(true), void(ed_note = "Wait for the suggestion, or press Esc to stop it.");
     if (ed.modified() && !ed_discard) {
@@ -9328,21 +9377,26 @@ struct App {
     }
     ed_discard = false;
     std::string path = store.data_dir + "/character-description.txt", err;
+    std::vector<CastMember> cast = cast_list(who().cast);
+    tab = std::min(tab, (int)cast.size());
     {
       std::ofstream f(path, std::ios::trunc);
-      f << wrap_desc(who().desc);
+      if (tab < 0) f << wrap_desc(who().desc);
+      else if (tab < (int)cast.size()) f << cast[tab].name << "\n\n" << wrap_desc(cast[tab].desc);
     }
     if (!ed.open(path, err)) return notice(err);
-    desc_edit_path = path, desc_edit_chat = store.chat;
+    desc_edit_path = path, desc_edit_chat = store.chat, desc_edit_tab = tab;
     suggesting = quit_asked = ed_force = false;
     ed_top = ed_left = 0;
-    ed_note = "Describe the character below. Blank lines start a new paragraph. Limit 1200; pictures use the first 400.";
+    ed_note = tab < 0 ? "Describe the character below. Blank lines start a new paragraph. Limit 1200; pictures use the first 400."
+                      : "Type the name on the first line and describe them below, then save.";
     show_editor(true);
   }
 
   // Called after the editor saved its file; copies a saved description into its character.
   std::string apply_desc_edit() {
     if (ed.path != desc_edit_path || desc_edit_path.empty()) return "";
+    if (desc_edit_tab >= 0) return apply_cast_edit();
     std::string d = unwrap_desc(ed.text);
     bool cut = d.size() > 1200;
     d = clip_utf8(d, 1200);
@@ -9356,6 +9410,25 @@ struct App {
       persona_names.clear();
     }
     return cut ? " Description updated, but it is limited to 1200 characters, so the end was cut off." : " Description updated.";
+  }
+
+  std::string apply_cast_edit() {
+    size_t nl = std::min(ed.text.find('\n'), ed.text.size());
+    std::string name = trim(ed.text.substr(0, nl)), desc = unwrap_desc(ed.text.substr(nl));
+    if (name.empty()) return " Put their name on the first line to keep them.";
+    bool cut = desc.size() > 300;
+    desc = clip_utf8(desc, 300);
+    Persona other;
+    bool here = desc_edit_chat == store.chat;
+    if (!here) other = load_persona(store.data_dir, desc_edit_chat);
+    Persona &q = here ? who() : other;
+    std::vector<CastMember> cast = cast_list(q.cast);
+    if (desc_edit_tab < (int)cast.size()) cast[desc_edit_tab] = {name, desc};
+    else cast.push_back({name, desc});
+    q.cast = join_cast(cast);
+    if (here) keep_persona();
+    else save_persona(store.data_dir, desc_edit_chat, q);
+    return cut ? " Saved, but descriptions here are limited to 300 characters." : " Saved.";
   }
 
   void save_code() {
@@ -9480,7 +9553,7 @@ struct App {
     return rows;
   }
 
-  int char_h() const { return char_window() ? u(72) + trait_rows() * u(32) + u(34) : 0; }
+  int char_h() const { return !char_window() ? 0 : u(32) + (desc_edit_tab < 0 ? u(72) + trait_rows() * u(32) + u(34) : u(4)); }
   int ed_y0() const { return bar_h() + u(40) + char_h(); }
   int ed_row() const { return small.height + u(4); }
   int ed_rows() const { return std::max(1, (view_h - ed_y0() - u(6)) / ed_row()); }
@@ -9566,10 +9639,19 @@ struct App {
     return b.x + b.w + u(6);
   }
 
-  // The part of the character window above the description: picture, name and personality traits.
+  // The tabs for each character, then, for the main one, picture, name and personality traits.
   void draw_character_header() {
     Persona &p = who();
     int y = bar_h() + u(40), side = u(30), x = u(14);
+    std::vector<CastMember> cast = cast_list(p.cast);
+    x = ed_chip(p.name.empty() ? std::string("Main") : p.name, "c:tab:-1", x, y, desc_edit_tab < 0);
+    for (int i = 0; i < (int)cast.size(); i++) x = ed_chip(cast[i].name, "c:tab:" + std::to_string(i), x, y, desc_edit_tab == i);
+    if ((int)cast.size() < kMaxCast)
+      x = ed_chip("+ Add character", "c:tab:" + std::to_string(cast.size()), x, y, desc_edit_tab == (int)cast.size());
+    if (desc_edit_tab >= 0 && desc_edit_tab < (int)cast.size()) ed_chip("Remove", "c:tabdel", x + u(10), y, false);
+    if (desc_edit_tab >= 0) return;
+    y += u(32);
+    x = u(14);
     if (!avatar.rgb.empty()) {
       int crop = std::min(avatar.w, avatar.h), ox = (avatar.w - crop) / 2, oy = (avatar.h - crop) / 2;
       for (int j = 0; j < side; j++)
@@ -9646,8 +9728,10 @@ struct App {
       ed_button("Open", "open", x, ty);
     }
     std::string title = ed.path.empty() ? "Code editor" : base_name(ed.path) + (ed.modified() ? " *" : "");
-    if (char_window())
+    if (char_window() && desc_edit_tab < 0)
       title = "Character" + (who().name.empty() ? std::string() : ": " + who().name) + "  " + std::to_string(unwrap_desc(ed.text).size()) + "/1200" + (ed.modified() ? " *" : "");
+    else if (char_window())
+      title = std::string("Other character (name on the first line)") + (ed.modified() ? " *" : "");
     int tb = ty + (u(26) - small.height) / 2 + small.asc;
     int tx = cv.text(small, title, u(14), tb, kGreen, x);
 #ifdef _WIN32
@@ -9711,7 +9795,20 @@ struct App {
 
   void ed_action(const std::string &c) {
     if (c.rfind("c:", 0) == 0) {
-      if ((c == "c:pic" || c == "c:gen" || c == "c:rmpic") && (busy() || task_id)) {
+      if (c.rfind("c:tab", 0) == 0) {
+        // Switching tabs keeps what was typed.
+        if (ed.modified()) save_code();
+        if (ed.modified()) return;
+        if (c == "c:tabdel") {
+          std::vector<CastMember> cast = cast_list(who().cast);
+          if (desc_edit_tab >= 0 && desc_edit_tab < (int)cast.size()) cast.erase(cast.begin() + desc_edit_tab);
+          who().cast = join_cast(cast);
+          keep_persona();
+          edit_persona_desc();
+        } else {
+          edit_persona_desc(std::atoi(c.c_str() + 6));
+        }
+      } else if ((c == "c:pic" || c == "c:gen" || c == "c:rmpic") && (busy() || task_id)) {
         ed_note = "Still busy. Wait, or press Esc to stop.";
       } else if (c == "c:name") {
         edit_in_input("/persona name " + who().name);

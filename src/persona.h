@@ -41,6 +41,19 @@ std::string scene_notes(const std::vector<std::string> &replies);
 std::string tag_speaker(const std::string &name, const std::string &text);
 // How the chat is played: a live scene or text messages.
 std::string style_prompt(const Persona &p, const std::string &user);
+// The other characters the AI plays, as saved in Persona::cast ("Name: description" lines) or typed with commas.
+struct CastMember {
+  std::string name, desc;
+};
+std::vector<CastMember> cast_list(const std::string &cast);
+std::string join_cast(const std::vector<CastMember> &cast);
+// The length of a speaker label such as "[Mom]" or "Mom:" at `at`, or 0. `names` are the known speakers.
+size_t speaker_label(const std::string &text, size_t at, const std::vector<std::string> &names, std::string &name);
+// Who should answer a message, in order. Empty when nothing says who.
+std::vector<std::string> responders(const std::string &msg, const std::string &main, const std::vector<CastMember> &cast,
+                                    const std::string &last_speaker, unsigned seed);
+// The instruction added to the user's message for that order.
+std::string reply_order(const std::vector<std::string> &order);
 // Removes the character's own tag from the start of a reply, and any lines it wrote for the user.
 void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
 // Where a character chat's prompt should start, given (is the user's, length) for each message and where it starts now.
