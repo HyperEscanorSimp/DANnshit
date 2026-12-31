@@ -984,7 +984,10 @@ static void test_persona() {
   talk.resize(8);
   talk[1].second = talk[3].second = talk[5].second = 2000;
   CHECK(character_window(talk, 0) == 4);
-  std::string r = "[Ivy]: Hello!\n[Nick] Hi back";
+  std::string r = "Luna: \xE2\x80\x9CLuna,\xE2\x80\x9D *Luna softly says* \"Take it.\" *Luna's eyes shine*";
+  strip_speakers(r, "Luna", "Nick");
+  CHECK(r == "*I softly say* \"Take it.\" *My eyes shine*");
+  r = "[Ivy]: Hello!\n[Nick] Hi back";
   strip_speakers(r, "Ivy", "Nick");
   CHECK(r == "Hello!");
   r = "[Iv";

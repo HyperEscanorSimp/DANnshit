@@ -45,6 +45,8 @@ std::string style_prompt(const Persona &p, const std::string &user);
 void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
 // Where a character chat's prompt should start, given (is the user's, length) for each message and where it starts now.
 size_t character_window(const std::vector<std::pair<bool, size_t>> &msgs, size_t from);
+// Appended to the user's latest message in a live scene so the character acts instead of only talking.
+extern const char *const kActReminder;
 // The user's message as the model reads it: words outside asterisks are put in quotes as speech.
 std::string quote_speech(const std::string &text);
 // Turns "/i word" in a message into "*word*" and "/b word" into "**word**".

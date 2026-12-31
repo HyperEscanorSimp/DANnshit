@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <cstring>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -254,6 +255,40 @@ size_t character_window(const std::vector<std::pair<bool, size_t>> &msgs, size_t
   return at;
 }
 
+// Small models label their own lines with their name, or narrate themselves as "*Luna smiles*".
+static void first_person(string &reply, const string &name) {
+  if (name.empty()) return;
+  static const std::regex special(R"([.^$|()\[\]{}*+?\\])");
+  string n = std::regex_replace(name, special, R"(\$&)");
+  // A label before its own words, or its name alone in quotes.
+  reply = std::regex_replace(reply, std::regex("(^|\\n)\\s*(\\*\\*)?" + n + "(\\*\\*)?:(\\*\\*)?[ \\t]*", std::regex::icase), "$1");
+  reply = std::regex_replace(reply, std::regex("(\"|\xE2\x80\x9C)" + n + "[,.:]?(\"|\xE2\x80\x9D),?[ \\t]*", std::regex::icase), "");
+  std::regex acts("\\*" + n + "('s)?[ \\t]+((?:[a-z]+ly[ \\t]+)?)([a-z]+)", std::regex::icase);
+  std::smatch m;
+  while (std::regex_search(reply, m, acts)) {
+    string word = m[3], out;
+    auto ends = [&](const char *e) {
+      size_t k = std::strlen(e);
+      return word.size() > k && word.compare(word.size() - k, k, e) == 0;
+    };
+    if (m[1].matched)
+      out = "*My " + m[2].str() + word;
+    else {
+      if (word == "is") word = "am";
+      else if (word == "has") word = "have";
+      else if (word == "does" || word == "goes") word.resize(word.size() - 2);
+      else if (ends("ies") && word.size() > 4) word.replace(word.size() - 3, 3, "y");
+      else if (ends("sses") || ends("shes") || ends("ches") || ends("xes")) word.resize(word.size() - 2);
+      else if (word != "was" && ends("s") && !ends("ss")) word.pop_back();
+      out = "*I " + m[2].str() + word;
+    }
+    reply = m.prefix().str() + out + m.suffix().str();
+  }
+}
+
+const char *const kActReminder =
+    "\n[Reply by doing it: start with your action in *asterisks* as \"*I ...*\", carried out in full, then anything you say.]";
+
 void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
   string own = "[" + character + "]";
   size_t a = reply.find_first_not_of(" \n");
@@ -280,6 +315,12 @@ void strip_speakers(string &reply, const string &character, const string &user, 
     reply.resize(theirs);
     while (!reply.empty() && std::isspace((unsigned char)reply.back())) reply.pop_back();
   }
+  // The reminder added to the user's message is sometimes copied into the reply.
+  for (size_t at; (at = reply.find("[Reply by doing")) != string::npos;) {
+    size_t end = reply.find(']', at);
+    reply.erase(at, end == string::npos ? string::npos : end + 1 - at);
+  }
+  first_person(reply, character);
   // Bold markers are set aside so they are not read as the edges of actions.
   for (size_t at; (at = reply.find("**")) != string::npos;) reply.replace(at, 2, "\x02");
   drop_repeats(reply);
@@ -302,6 +343,7 @@ string style_prompt(const Persona &p, const string &user) {
          " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. "
          "Don't announce what you are about to do: perform it in asterisks in the same reply. Not \"Watch closely.\" alone, "
          "but \"Watch closely.\" *I flip the coin and catch it behind my back* Other people in the scene are yours to play too: "
+         "put each one's words and actions on a new line starting with their name and a colon. "
          "Only those other people get their name and a colon at the start of a line; your own lines never have your name on them. "
          "But " + user +
          " is played only by the user: never write what " + user + " says, does, thinks or feels, and stop where it is their turn. "

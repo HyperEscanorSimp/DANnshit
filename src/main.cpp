@@ -1571,6 +1571,8 @@ struct App {
     scene_turn = plain && !merge && !chat_remote && has_persona() && !history.empty() && history.back().role == Role::User;
     if (scene_turn) offer_scene(history.back().text);
     tag_history(history);
+    // Small models heed the latest message far more than the system prompt.
+    if (scene_turn && who().style != "text") history.back().text += kActReminder;
     if (scene_turn) judge_system = plain_prompt(), judge_history = history;
     note_prompt(history, src);
     eye.drop_ahead();
