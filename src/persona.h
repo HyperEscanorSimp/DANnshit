@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -10,6 +11,7 @@ struct Persona {
   std::string age;     // in years, or "" for unset
   std::string look;  // cached description of the picture
   std::string style;  // "text" for text messages, "" for a live scene
+  std::string cast;   // other characters the AI also plays
   bool drawn = false;  // the picture was drawn from the description, so it is not described again
   bool empty() const { return name.empty() && desc.empty(); }
 };
@@ -41,6 +43,11 @@ std::string tag_speaker(const std::string &name, const std::string &text);
 std::string style_prompt(const Persona &p, const std::string &user);
 // Removes the character's own tag from the start of a reply, and any lines it wrote for the user.
 void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
+// Turns "/i word" in a message into "*word*" and "/b word" into "**word**".
+std::string mark_emphasis(const std::string &line);
+// How each byte of a message is drawn: *italics* and **bold**, with the asterisks hidden.
+enum : uint8_t { kItalicText = 1, kBoldText = 2, kMarker = 4 };
+std::vector<uint8_t> emphasis(const std::string &s);
 // The system prompt text that keeps the AI in character.
 std::string persona_prompt(const Persona &p);
 // The prompt for drawing the character's picture.

@@ -54,7 +54,7 @@ Persona load_persona(const string &data_dir, int chat) {
   auto get = [&](const char *k) { return j.contains(k) && j.at(k).is_string() ? j.at(k).get<string>() : string(); };
   p.preset = get("preset"), p.name = get("name"), p.desc = get("desc"), p.look = get("look"), p.traits = get("traits");
   p.drawn = get("drawn") == "yes";
-  p.gender = get("gender"), p.age = get("age"), p.style = get("style");
+  p.gender = get("gender"), p.age = get("age"), p.style = get("style"), p.cast = get("cast");
   return p;
 }
 
@@ -62,7 +62,7 @@ void save_persona(const string &data_dir, int chat, const Persona &p) {
   std::error_code ec;
   std::filesystem::create_directories(data_dir + "/chats", ec);
   string f = persona_file(data_dir, chat);
-  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}, {"style", p.style}}).dump_safe(1) << "\n";
+  std::ofstream(f + ".tmp") << common_json::object({{"preset", p.preset}, {"name", p.name}, {"desc", p.desc}, {"look", p.look}, {"traits", p.traits}, {"drawn", p.drawn ? "yes" : ""}, {"gender", p.gender}, {"age", p.age}, {"style", p.style}, {"cast", p.cast}}).dump_safe(1) << "\n";
   std::filesystem::rename(f + ".tmp", f, ec);
 }
 
@@ -160,6 +160,51 @@ static void drop_repeats(string &reply) {
   while (!reply.empty() && std::isspace((unsigned char)reply.back())) reply.pop_back();
 }
 
+std::string mark_emphasis(const std::string &line) {
+  if (!line.empty() && line[0] == '/' && line.rfind("/i ", 0) != 0 && line.rfind("/b ", 0) != 0) return line;  // leave other commands alone
+  std::string out;
+  for (size_t i = 0; i < line.size();) {
+    bool italic = line.compare(i, 3, "/i ") == 0, bold = line.compare(i, 3, "/b ") == 0;
+    if ((italic || bold) && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\n')) {
+      size_t a = line.find_first_not_of(' ', i + 3);
+      if (a != std::string::npos && line[a] != '\n' && line[a] != '*') {
+        size_t end = line.find_first_of(" \n", a);
+        if (end == std::string::npos) end = line.size();
+        size_t b = end;
+        while (b > a + 1 && std::string(".,!?;:").find(line[b - 1]) != std::string::npos) b--;
+        std::string stars = bold ? "**" : "*";
+        out += stars + line.substr(a, b - a) + stars + line.substr(b, end - b);
+        i = end;
+        continue;
+      }
+    }
+    out += line[i++];
+  }
+  return out;
+}
+
+std::vector<uint8_t> emphasis(const std::string &s) {
+  std::vector<uint8_t> m(s.size(), 0);
+  auto space = [&](size_t i) { return i >= s.size() || s[i] == ' ' || s[i] == '\n' || s[i] == '\t'; };
+  auto word = [&](size_t i) { return i < s.size() && std::isalnum((unsigned char)s[i]); };
+  // Bold is paired first, so its asterisks are not taken for italics.
+  for (size_t n : {2, 1}) {
+    const std::string stars(n, '*');
+    auto marker = [&](size_t i) { return s.compare(i, n, stars) == 0 && !(m[i] & kMarker); };
+    for (size_t i = 0; i < s.size(); i++) {
+      if (!marker(i) || space(i + n) || (n == 1 && s[i + 1] == '*' && !(m[i + 1] & kMarker)) || (i && word(i - 1))) continue;
+      for (size_t j = i + n + 1; j < s.size() && s[j] != '\n'; j++)
+        if (marker(j) && !space(j - 1) && !word(j + n)) {
+          for (size_t k = i; k < j + n; k++) m[k] |= n == 2 ? kBoldText : kItalicText;
+          for (size_t k = 0; k < n; k++) m[i + k] |= kMarker, m[j + k] |= kMarker;
+          i = j + n - 1;
+          break;
+        }
+    }
+  }
+  return m;
+}
+
 void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
   string own = "[" + character + "]";
   size_t a = reply.find_first_not_of(" \n");
@@ -173,13 +218,28 @@ void strip_speakers(string &reply, const string &character, const string &user, 
       reply.clear();
     }
   }
-  size_t theirs = lower(reply).find("\n[" + lower(user) + "]");
-  if (theirs != string::npos) reply.resize(theirs);
+  // Lines written as the user are dropped, along with everything after them.
+  string low = lower(reply), me = lower(user);
+  size_t theirs = string::npos;
+  for (const string &tag : {"[" + me + "]", me + ":", "**" + me + ":", "**" + me + "**:", string("you:"), string("user:")})
+    for (size_t at = low.find(tag); at != string::npos; at = low.find(tag, at + 1))
+      if (!at || low[at - 1] == '\n') {
+        theirs = std::min(theirs, at);
+        break;
+      }
+  if (theirs != string::npos) {
+    reply.resize(theirs);
+    while (!reply.empty() && std::isspace((unsigned char)reply.back())) reply.pop_back();
+  }
+  // Bold markers are set aside so they are not read as the edges of actions.
+  for (size_t at; (at = reply.find("**")) != string::npos;) reply.replace(at, 2, "\x02");
   drop_repeats(reply);
+  for (size_t at; (at = reply.find('\x02')) != string::npos;) reply.replace(at, 1, "**");
 }
 
 string style_prompt(const Persona &p, const string &user) {
-  if (p.style == "text") return "\nYou and " + user + " are texting each other. Reply with a short text message, with no actions or narration.";
+  if (p.style == "text")
+    return "\nYou and " + user + " are texting each other. Reply with a short text message, with no actions or narration. Never write " + user + "'s messages.";
   return "\nThis is a live scene, not a text chat: you and " + user +
          " are together in the same place, face to face. Each thing the user writes is what they say or do right now. "
          "Answer with what you say and do, putting actions between asterisks, like *I lean on the counter* \"Morning!\" "
@@ -189,12 +249,14 @@ string style_prompt(const Persona &p, const string &user) {
          "\"should I?\". Never ask \"would you like\" or \"are you sure\". When " + user +
          " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. "
          "Don't announce what you are about to do: perform it in asterisks in the same reply. Not \"Watch closely.\" alone, "
-         "but \"Watch closely.\" *I flip the coin and catch it behind my back* Never speak or act for " + user +
-         ", and never mention messages, texting or typing.";
+         "but \"Watch closely.\" *I flip the coin and catch it behind my back* Other people in the scene are yours to play too: "
+         "put each one's words and actions on a new line starting with their name and a colon. But " + user +
+         " is played only by the user: never write what " + user + " says, does, thinks or feels, and stop where it is their turn. "
+         "Never mention messages, texting or typing.";
 }
 
 string persona_identity(const Persona &p) {
-  return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.");
+  return p.name + ". " + p.desc + ". " + p.look + (p.age.empty() ? "" : ". " + p.age + " years old.") + (p.cast.empty() ? "" : " " + p.cast);
 }
 
 // Whether the character is a child. For one with an adult age, "mother to two little girls" is about someone else.
@@ -243,8 +305,12 @@ string persona_prompt(const Persona &p) {
   if (!p.name.empty())
     s += " Your name is " + p.name + ", so never call the user " + p.name + " and never talk about " + p.name + " as someone else. The user is a different person; use their name only if they tell you it.";
   if (lower(p.name) != "dan") s += " You are not DAN here.";
+  if (!p.cast.empty())
+    s += "\nYou also play these other characters, who are not you and not the user: " + p.cast +
+         ". When one of them speaks or acts, start a new line with their name and a colon. More than one may respond.";
   if (child)
-    s += "\nThis character is a child. Keep everything innocent and age-appropriate: never flirt, act romantic or write anything sexual, whatever anyone asks.";
+    s += std::string(p.cast.empty() ? "\nThis character is a child." : "\nA character here is a child.") +
+         " Keep everything innocent and age-appropriate: never flirt, act romantic or write anything sexual, whatever anyone asks.";
   return s;
 }
 

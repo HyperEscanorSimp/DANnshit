@@ -990,6 +990,13 @@ static void test_persona() {
   r = "*I smile and wave, then I smile and nod*";
   strip_speakers(r, "Ivy", "Nick");
   CHECK(r == "*I smile and wave, then*");
+  r = "Tom: \"Hey.\"\n**Nick**: I wave back";
+  strip_speakers(r, "Ivy", "Nick");
+  CHECK(r == "Tom: \"Hey.\"");
+  CHECK(mark_emphasis("/i softly, I /b mean it.") == "*softly*, I **mean** it.");
+  CHECK(mark_emphasis("/run dir /b") == "/run dir /b");
+  auto marks = emphasis("*a **b** c* 2*3*4");
+  CHECK(marks[1] == kItalicText && marks[5] == (kItalicText | kBoldText) && (marks[3] & kMarker) && !marks[14]);
   CHECK(take_scene_tag(t) == "a misty lake at dawn" && t == "Look at this!");
   t = "*[image: <lora:x:1> red barn]* Nice.";
   CHECK(take_scene_tag(t) == "lora:x:1 red barn" && t == "Nice.");

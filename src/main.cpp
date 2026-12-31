@@ -216,6 +216,7 @@ static std::string lookup_font() {
 // ---------- Framebuffer ----------
 
 struct Canvas {
+  static constexpr uint32_t kSlant = 1u << 31, kBold = 1u << 30;  // set on a code point to draw it in italics or bold
   int w = 0, h = 0;
   uint32_t *px = nullptr;
   int clip0 = 0, clip1 = 1 << 30;  // rows glyphs may draw on
@@ -270,18 +271,23 @@ struct Canvas {
     return rb | g;
   }
   void glyph(Face &f, uint32_t cp, int x, int base, uint32_t c, int alpha = 255) {
-    const Glyph &g = f.get(cp);
+    const Glyph &g = f.get(cp & ~(kSlant | kBold));
     int gx = x + g.left, gy = base - g.top;
-    int i0 = std::max(0, -gx), i1 = std::min(g.w, w - gx);
+    // Bold smears each row sideways.
+    int extra = cp & kBold ? std::max(1, g.h / 12) : 0;
     int j0 = std::max(0, std::max(0, clip0) - gy), j1 = std::min(g.h, std::min(h, clip1) - gy);
     for (int j = j0; j < j1; j++) {
+      // Italics lean each row further right the higher it sits.
+      int rx = gx + (cp & kSlant ? (g.top - j) / 5 : 0);
+      int i0 = std::max(0, -rx), i1 = std::min(g.w + extra, w - rx);
       const uint8_t *src = g.a.data() + j * g.w;
       uint32_t *dst = px + (gy + j) * w;
       for (int i = i0; i < i1; i++) {
-        int a = src[i];
+        int a = 0;
+        for (int k = std::max(0, i - extra); k <= std::min(i, g.w - 1); k++) a = std::max(a, (int)src[k]);
         if (!a) continue;
         if (alpha < 255) a = (a * (alpha + 1)) >> 8;
-        uint32_t &d = dst[gx + i];
+        uint32_t &d = dst[rx + i];
         d = d ? mix(d, c, a) : scale(c, a + (a >> 7));
       }
     }
@@ -420,8 +426,17 @@ static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
     start = (uint32_t)out.cps.size();
   };
   const std::string &s = m.view;
+  // Asterisks mark italics and bold, and are not drawn themselves.
+  std::vector<uint8_t> marks;
+  if (m.role == Role::User || m.role == Role::Assistant) marks = emphasis(s);
   for (size_t i = 0; i < s.size();) {
-    uint32_t cp = next_cp(s, i);
+    size_t at = i;
+    uint32_t cp = next_cp(s, i), style = 0;
+    if (!marks.empty()) {
+      if (marks[at] & kMarker) continue;
+      if (marks[at] & kItalicText) style |= Canvas::kSlant;
+      if (marks[at] & kBoldText) style |= Canvas::kBold;
+    }
     if (cp == '\r' || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x1F000 && cp <= 0x1FAFF)) continue;
     if (cp == '\n') {
       flush();
@@ -452,7 +467,7 @@ static void wrap(const Message &m, int idx, int cols, bool live, Lines &out) {
         out.ends.pop_back();
       }
     }
-    out.add(cp, (uint32_t)i);
+    out.add(cp != ' ' ? cp | style : cp, (uint32_t)i);
   }
   if (out.cps.size() > start || m.role == Role::Assistant) flush();
   out.rows.push_back({(uint32_t)out.cps.size(), 0, -1});
@@ -4915,7 +4930,7 @@ struct App {
       if (!avatar.rgb.empty()) o += "\nPicture: " + (p.look.empty() ? std::string("set") : p.look);
       o += "\nPresets:";
       for (size_t i = 0; i < ps.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + ps[i].label + " (" + ps[i].name + ")";
-      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona gender male|female|none, /persona age <years>|none, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona style scene|text, /persona reset");
+      return notice(o + "\n/persona <preset>, /persona name <name>, /persona desc <description> (replaces it), /persona add <more>, /persona trait <trait>, /persona gender male|female|none, /persona age <years>|none, /persona edit (opens it in a window), /persona picture <path>, /persona generate, /persona pictures on|off|stop, /persona cast <other characters>|none, /persona style scene|text, /persona reset");
     }
     if (sub == "reset" || sub == "default" || sub == "off" || sub == "clear") {
       if (scene_chat == store.chat) drop_scene();
@@ -4933,6 +4948,13 @@ struct App {
       if (!trait_allowed(p, t)) return notice("That trait can't be used for a child character.");
       toggle_trait(t);
       return notice(has_trait(who(), t) ? "Added the trait " + t + "." : "Removed the trait " + t + ".");
+    }
+    if (sub == "cast") {
+      if (rest.empty()) return notice(p.cast.empty() ? "Usage: /persona cast <who else is here>, for example /persona cast Tom the bartender, Mia my sister"
+                                                     : "Also in this chat: " + p.cast + "\n/persona cast none removes them.");
+      p.cast = lower(rest) == "none" ? "" : clip_utf8(rest, 600);
+      keep_persona();
+      return notice(p.cast.empty() ? "Only the main character is left." : "The AI now also plays: " + p.cast);
     }
     if (sub == "style") {
       std::string v = lower(rest);
@@ -6899,7 +6921,6 @@ struct App {
       m.view = visible_text(m.text, streaming);
       if (scene_tags) strip_notes(m.view, streaming), take_scene_tag(m.view, streaming);
       if (!speaker_them.empty()) strip_speakers(m.view, speaker_them, speaker_you, streaming);
-      for (size_t k; (k = m.view.find("**")) != std::string::npos;) m.view.erase(k, 2);
     }
     else if (untrusted(m)) {
       size_t a = std::strlen(kUntrusted) + 1, e = m.text.find(kHidden);
@@ -11282,7 +11303,7 @@ struct App {
         {"/brave", {"back", "click", "enter", "forward", "install", "pair", "read", "reload", "scroll", "select", "status", "type", "unpair"}},
         {"/memory", {"clear"}},
         {"/forget", {"all"}},
-        {"/persona", {"add", "desc", "edit", "generate", "name", "picture", "pictures", "preset", "reset", "show", "style"}},
+        {"/persona", {"add", "cast", "desc", "edit", "generate", "name", "picture", "pictures", "preset", "reset", "show", "style"}},
         {"/personality", {"reset"}},
         {"/profile", {"edit", "reset", "user"}},
         {"/template", kFormats}};
@@ -11319,7 +11340,7 @@ struct App {
   }
 
   void submit(bool priority = false) {
-    std::string line = trim(input);
+    std::string line = mark_emphasis(trim(input));
     if (line.empty()) return;
     if (lower(line.substr(0, line.find(' '))) == "/revert") {
       input.clear();
