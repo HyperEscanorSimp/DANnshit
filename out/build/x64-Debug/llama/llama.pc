@@ -1,0 +1,10 @@
+prefix=C:/Users/hyper/DANnshit/out/install/x64-Debug
+exec_prefix=C:/Users/hyper/DANnshit/out/install/x64-Debug
+libdir=C:/Users/hyper/DANnshit/out/install/x64-Debug/lib
+includedir=C:/Users/hyper/DANnshit/out/install/x64-Debug/include
+
+Name: llama
+Description: Port of Facebook's LLaMA model in C/C++
+Version: 1.2.0-dev
+Libs: -L${libdir} -lggml -lggml-base -lllama
+Cflags: -I${includedir}

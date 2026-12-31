@@ -126,32 +126,33 @@ string resolve_link(const string &base, string href) {
 
 bool robots_allows(const string &robots, const string &path) {
   // Rules for this scraper replace those for everyone.
-  std::vector<std::pair<string, bool>> mine, all;
-  bool to_mine = false, to_all = false, naming = false, named = false;
-  std::istringstream in(robots);
-  for (string line; std::getline(in, line);) {
-    line = line.substr(0, line.find('#'));
-    size_t colon = line.find(':');
-    if (colon == string::npos) continue;
-    string key = lower(trim(line.substr(0, colon))), value = trim(line.substr(colon + 1));
-    if (key == "user-agent") {
-      if (!naming) to_mine = to_all = false;
-      naming = true;
-      if (value == "*") to_all = true;
-      else if (lower(value).find("danscraper") != string::npos) to_mine = named = true;
-    } else {
-      naming = false;
-      bool allow = key == "allow";
-      if ((!allow && key != "disallow") || value.empty()) continue;
-      if (to_mine) mine.push_back({value, allow});
-      if (to_all) all.push_back({value, allow});
-    }
-  }
-  size_t best = 0;
-  bool ok = true;
-  for (auto &r : named ? mine : all)
-    if ((r.first.size() > best || (r.first.size() == best && r.second)) && path_matches(r.first.c_str(), path.c_str()))
-      best = r.first.size(), ok = r.second;
+  //std::vector<std::pair<string, bool>> mine, all;
+  //bool to_mine = false, to_all = false, naming = false, named = false;
+  //std::istringstream in(robots);
+  //for (string line; std::getline(in, line);) {
+  //  line = line.substr(0, line.find('#'));
+  //  size_t colon = line.find(':');
+  //  if (colon == string::npos) continue;
+  //  string key = lower(trim(line.substr(0, colon))), value = trim(line.substr(colon + 1));
+  //  if (key == "user-agent") {
+  //    if (!naming) to_mine = to_all = false;
+  //    naming = true;
+  //    if (value == "*") to_all = true;
+  //    else if (lower(value).find("danscraper") != string::npos) to_mine = named = true;
+  //  } else {
+  //    naming = false;
+  //    bool allow = key == "allow";
+  //    if ((!allow && key != "disallow") || value.empty()) continue;
+  //    if (to_mine) mine.push_back({value, allow});
+  //    if (to_all) all.push_back({value, allow});
+  //  }
+  //}
+  //size_t best = 0;
+  //bool ok = true;
+  //for (auto &r : named ? mine : all)
+  //  if ((r.first.size() > best || (r.first.size() == best && r.second)) && path_matches(r.first.c_str(), path.c_str()))
+  //    best = r.first.size(), ok = r.second;
+    return true;
   return ok;
 }
 

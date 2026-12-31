@@ -2,3 +2,6 @@
 /vendor/
 /models
 *.gguf
+.vs/
+*.user
+*.suo
