@@ -5569,21 +5569,24 @@ struct App {
     custom_new.clear();
     const auto &bs = base_models();
     std::string path, url;
-    int i = index_arg(base, bs.size());
+    // Numbers count the downloaded models first (as in /model), then the downloadable bases.
+    auto have = known_models();
+    int pick = index_arg(base, have.size() + bs.size()), i = -1;
+    if (pick >= (int)have.size()) i = pick - (int)have.size();
+    else if (pick >= 0) path = have[pick];
     std::string local = real_path(expand_path(base)), low = lower(base);
     bool link = low.rfind("https://", 0) == 0 || low.rfind("hf.co/", 0) == 0 || low.rfind("huggingface.co/", 0) == 0;
     bool gguf = low.size() > 5 && low.compare(low.size() - 5, 5, ".gguf") == 0;
-    if (i < 0 && base.find('/') == std::string::npos) {
+    if (pick < 0 && base.find('/') == std::string::npos) {
       std::vector<std::string> names;
       for (auto &b : bs) names.push_back(std::string(b.name) + " " + url_model_name(b.url));
       std::string err;
       i = find_model(names, base, err);
       if (i < 0) {
-        auto have = known_models();
         int k = find_model(have, base, err);
         if (k >= 0) path = have[k];
       }
-    } else if (i < 0 && !file_exists(local) && !hf_repo_id(base).empty() && (link || !gguf)) {
+    } else if (pick < 0 && !file_exists(local) && !hf_repo_id(base).empty() && (link || !gguf)) {
       std::string id = hf_repo_id(base);
       for (const char *k : {"/resolve/main/", "/blob/main/"}) {
         size_t at = base.find(k);
@@ -5593,13 +5596,13 @@ struct App {
       }
       if (url.empty()) return create_custom_from_repo(name, id);
       return create_custom_with(name, store.data_dir + "/custom-bases/" + url_model_name(url), url, url_model_name(url));
-    } else if (i < 0) path = local;
+    } else if (pick < 0) path = local;
     std::string label;
     if (i >= 0) {
       url = bs[i].url, path = store.data_dir + "/custom-bases/" + url_model_name(url);
       label = std::string(bs[i].name) + "  (" + human_size(bs[i].mb * 1e6) + ")";
     }
-    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(bs.size()) + ", or give a Hugging Face repo (owner/name).");
+    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(have.size() + bs.size()) + ", or give a Hugging Face repo (owner/name).");
     create_custom_with(name, path, url, label);
   }
 
@@ -5808,7 +5811,9 @@ struct App {
       custom_new = n, custom_chat = store.chat;
       std::string o = "Choose a base model for " + n + ":";
       const auto &bs = base_models();
-      for (size_t i = 0; i < bs.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + bs[i].name + "  " + human_size(bs[i].mb * 1e6);
+      auto local = known_models();
+      for (size_t i = 0; i < local.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + base_name(local[i]) + "  (downloaded)";
+      for (size_t i = 0; i < bs.size(); i++) o += "\n" + std::to_string(local.size() + i + 1) + ". " + bs[i].name + "  " + human_size(bs[i].mb * 1e6);
       return notice(o + "\nType a number to pick one, choose it in the Models drawer, or /custom base <Hugging Face repo>.");
     }
     if (sub == "base") {
@@ -9032,7 +9037,9 @@ struct App {
         run("Upgrade chat model", "/upgrade chat");
         if (!custom_new.empty()) {
           head("Base model for " + custom_new);
-          for (size_t i = 0; i < base_models().size(); i++) run(num(i) + ". " + base_models()[i].name, "/custom base " + num(i));
+          size_t n = drawer_models.size();
+          for (size_t i = 0; i < n; i++) run(num(i) + ". " + base_name(drawer_models[i]), "/custom base " + num(i));
+          for (size_t i = 0; i < base_models().size(); i++) run(num(n + i) + ". " + base_models()[i].name, "/custom base " + num(n + i));
         }
         if (more("Custom AIs")) {
           fill("New custom AI", "/custom new ");
@@ -11778,7 +11785,7 @@ struct App {
     if (!wf.empty() && flows.find(wf)) return run_flow(*flows.find(wf));
     std::string sk = attachment.empty() ? skill_request(line) : "";
     if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
-    if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, base_models().size()) >= 0) return create_custom(custom_new, line);
+    if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, known_models().size() + base_models().size()) >= 0) return create_custom(custom_new, line);
     if (upgrade_chat >= 0) {
       int k = upgrade_chat == store.chat ? index_arg(line, upgrades.size()) : -1;
       upgrade_chat = -1;

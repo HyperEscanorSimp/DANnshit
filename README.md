@@ -317,7 +317,7 @@ The Media tab finds every image, video and sound DAN has made, with counts and s
 
 `/custom new <name>`, **New custom AI** under Custom AIs in the Models drawer, or "create a custom AI called chef" starts a custom AI. Choose one of the small English base models (SmolLM2 360M, Qwen2.5 0.5B, Qwen3 0.6B or Llama 3.2 1B) or give a Hugging Face repo or link (`/custom new chef Qwen/Qwen2.5-0.5B-Instruct-GGUF`; DAN takes its Q8 or F16 file), then add a dataset with `/custom data chef ~/data.jsonl` or "add the dataset ~/data.jsonl to chef".
 
-`/custom base chef <model>` changes the base of an existing AI and keeps its data; a model can be a name from `/model`, a `.gguf` path or a Hugging Face repo.
+`/custom base chef <model>` changes the base of an existing AI and keeps its data; a model can be a number or name from `/model` (`/custom base chef 1`), a `.gguf` path or a Hugging Face repo.
 
 `/custom scrape chef <web link> [pages]` collects a dataset from a website: the body text of the linked page and the pages under it (20 unless you say otherwise, up to 200), or the JSON Lines, CSV and TSV files they link to. It stays on the same site, obeys `robots.txt`, waits a second between requests and needs `curl`. Pages built entirely by JavaScript have no text to read, and it is up to you that the site's terms allow the use.
 
