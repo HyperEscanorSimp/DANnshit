@@ -243,6 +243,17 @@ std::string quote_speech(const std::string &text) {
   return out;
 }
 
+size_t character_window(const std::vector<std::pair<bool, size_t>> &msgs, size_t from) {
+  size_t n = msgs.size(), chars = 0;
+  for (size_t i = from; i < n; i++) chars += msgs[i].second;
+  if (n - from <= 20 && chars <= 6000) return from;
+  // Cut well below the limit, so the next several replies reuse what was already read.
+  size_t at = n;
+  for (size_t kept = 0; at > from && n - at < 10 && (n - at < 4 || kept + msgs[at - 1].second <= 3000); at--) kept += msgs[at - 1].second;
+  while (at > from && at < n && !msgs[at].first) at--;
+  return at;
+}
+
 void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
   string own = "[" + character + "]";
   size_t a = reply.find_first_not_of(" \n");
@@ -291,7 +302,8 @@ string style_prompt(const Persona &p, const string &user) {
          " says yes or agrees, do it right away in that reply and never ask again. Once you start something, carry it through. "
          "Don't announce what you are about to do: perform it in asterisks in the same reply. Not \"Watch closely.\" alone, "
          "but \"Watch closely.\" *I flip the coin and catch it behind my back* Other people in the scene are yours to play too: "
-         "put each one's words and actions on a new line starting with their name and a colon. But " + user +
+         "Only those other people get their name and a colon at the start of a line; your own lines never have your name on them. "
+         "But " + user +
          " is played only by the user: never write what " + user + " says, does, thinks or feels, and stop where it is their turn. "
          "Never mention messages, texting or typing.";
 }

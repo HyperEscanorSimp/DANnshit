@@ -978,6 +978,12 @@ static void test_persona() {
   words = "tiny chat";
   CHECK(take_size_limit(words) == 0 && words == "tiny chat");
   CHECK(tag_speaker("Nick", "[Earlier in this scene: hair: wet]\nhi") == "[Earlier in this scene: hair: wet]\n[Nick] hi");
+  std::vector<std::pair<bool, size_t>> talk;
+  for (int i = 0; i < 30; i++) talk.push_back({i % 2 == 0, 100});
+  CHECK(character_window(talk, 0) == 20 && character_window(talk, 20) == 20);
+  talk.resize(8);
+  talk[1].second = talk[3].second = talk[5].second = 2000;
+  CHECK(character_window(talk, 0) == 4);
   std::string r = "[Ivy]: Hello!\n[Nick] Hi back";
   strip_speakers(r, "Ivy", "Nick");
   CHECK(r == "Hello!");

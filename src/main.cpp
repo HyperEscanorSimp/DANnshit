@@ -1410,9 +1410,11 @@ struct App {
       while (model_from < req && chat_role(model_from) != Role::User) model_from++;
     }
     // Character chats read less for speed. The jump is rare, so most replies reuse what was already read.
-    if (plain_mode() && has_persona() && n - model_from > 20) {
-      model_from = n - 10;
-      while (model_from > 0 && chat_role(model_from) != Role::User) model_from--;
+    if (plain_mode() && has_persona()) {
+      std::vector<std::pair<bool, size_t>> sizes;
+      for (auto &m : msgs)
+        if (m.role != Role::Notice) sizes.push_back({m.role == Role::User, m.text.size()});
+      model_from = character_window(sizes, model_from);
     }
   }
 
