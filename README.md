@@ -79,6 +79,7 @@ Type in the box and press Enter. While a reply or task runs, the status line sho
 | `/save <file>` | Save the last reply to a text file |
 | `/copy [n]` | Copy the last reply, or the nth most recent one |
 | `/retry` | Put your last message back in the text box |
+| `/up`, `/down` | Rate the last reply. `/up` keeps it in a custom AI called `liked`, which `/custom train liked` learns from. `/down` removes it from that set and writes another reply |
 | `/queue [clear]` | Show or clear queued messages and tasks |
 | `/now <message or command>` | Pause the current work and run this first, like Ctrl+Enter |
 | `/update [rollback]` | Install the latest version, or return to the previous one |

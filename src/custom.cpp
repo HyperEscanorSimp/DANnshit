@@ -738,6 +738,14 @@ void CustomAIs::clear(const string &name) const {
   fs::remove(path(name) + "/dataset.jsonl", ec);
 }
 
+int CustomAIs::rate(const string &name, const Sample &s, bool keep) const {
+  std::vector<Sample> all = load_samples(path(name) + "/dataset.jsonl");
+  all.erase(std::remove_if(all.begin(), all.end(), [&](const Sample &x) { return x.prompt == s.prompt && x.answer == s.answer; }), all.end());
+  if (keep) all.push_back(s);
+  clear(name);
+  return add(name, all) ? (int)all.size() : -1;
+}
+
 // ---------- Plain text ----------
 
 string custom_request(const string &text) {

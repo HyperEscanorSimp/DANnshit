@@ -5367,6 +5367,52 @@ struct App {
            (c.model.empty() ? "not trained yet" : "trained") + ")";
   }
 
+  // /up keeps the latest exchange as a training example; /down drops it and writes another reply.
+  void rate_reply(bool good) {
+    if (busy()) return notice("Wait for the current reply to finish.");
+    int reply = -1, asked = -1;
+    for (int i = (int)msgs.size() - 1; i >= 0 && asked < 0; i--) {
+      if (msgs[i].role == Role::Notice) continue;
+      if (reply < 0) {
+        if (msgs[i].role != Role::Assistant) break;
+        reply = i;
+      } else if (msgs[i].role == Role::User) {
+        asked = i;
+      } else {
+        break;  // the reply followed an action, not a message
+      }
+    }
+    if (asked < 0) return notice("There is no reply to rate. Use /up or /down right after one.");
+    const std::string liked = "liked";
+    Sample s{has_persona() ? persona_prompt(persona) + style_prompt(persona, user_name().empty() ? "the user" : user_name()) : "",
+             msgs[asked].text, trim(msgs[reply].view)};
+    if (s.answer.empty()) return notice("That reply has no text to learn from.");
+    if (good && (looks_secret(s.prompt) || looks_secret(s.answer))) return notice("That looks like it has a password or key, so it was not saved.");
+    CustomAI c;
+    bool have = customs.get(liked, c);
+    if (good && !have) {
+      c = CustomAI();
+      c.name = liked, c.base = model_path, c.sources = "rated chats";
+      customs.save(c);
+      have = true;
+    }
+    if (have) {
+      int n = customs.rate(liked, s, good);
+      if (n < 0) return notice("Could not save the rating.");
+      c.samples = n;
+      customs.save(c);
+      drawer_customs = customs.list();
+    }
+    if (good)
+      return notice("Saved. " + std::to_string(c.samples) + " liked repl" + (c.samples == 1 ? "y" : "ies") +
+                    ". /custom train liked teaches a model to answer like them (more is better, aim for 20+).");
+    clear_sel();
+    msgs.erase(msgs.begin() + reply);
+    store.clear_history();
+    for (auto &m : msgs) store.append_history(m);
+    begin_chat();
+  }
+
   bool find_custom(std::string name, CustomAI &c) {
     auto all = customs.list();
     if (all.empty()) return notice("You have no custom AIs yet. /custom new <name> creates one."), false;
@@ -8702,6 +8748,8 @@ struct App {
         }
         nested = false;
         run("Retry", "/retry");
+        run("Good reply", "/up");
+        run("Bad reply, try again", "/down");
         run("Copy last reply", "/copy");
         fill("Save last reply", "/save ");
         run("Voice input", "/listen");
@@ -10719,6 +10767,8 @@ struct App {
           "/save <file>       save the last reply to a file\n"
           "/copy [n]          copy the last reply (or the nth most recent)\n"
           "/retry             put your last message back in the text box\n"
+          "/up                like the last reply, and keep it to train on\n"
+          "/down              dislike the last reply and get another\n"
           "/update [rollback] install the latest version of this app\n"
           "/queue [clear]     show or clear queued messages and tasks\n"
           "/click <target>    find something on screen and click it (/rightclick, /doubleclick)\n"
@@ -11050,6 +11100,8 @@ struct App {
       }
     } else if (cmd == "/copy") {
       copy_reply(arg);
+    } else if (cmd == "/up" || cmd == "/down") {
+      rate_reply(cmd == "/up");
     } else if (cmd == "/retry") {
       // The message goes back into the text box, so it can be changed before sending it again.
       std::string last;
@@ -11189,7 +11241,7 @@ struct App {
     }
     static const std::vector<std::string> cmds = {
         "/addons", "/background", "/backups", "/brave", "/chat", "/chats", "/clear", "/click", "/code", "/copy", "/custom", "/doubleclick", "/download", "/draw", "/files", "/find", "/font", "/foreground", "/forget", "/gpu", "/help", "/hf", "/listen", "/media", "/memory", "/model", "/music", "/name", "/new", "/notify", "/now", "/peer", "/peers", "/permissions",
-        "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
+        "/optimize", "/persona", "/personality", "/profile", "/queue", "/quit", "/remember", "/remote", "/retry", "/up", "/down", "/revert", "/rightclick", "/save", "/skill", "/skills", "/sound", "/speak", "/specs", "/split", "/style", "/suggest", "/task", "/tasks", "/template",
         "/tools", "/update", "/upgrade", "/upload", "/video", "/vision", "/voice", "/web", "/workflow", "/workflows"};
     static const std::vector<std::pair<std::string, std::vector<std::string>>> subs = {
         {"/task", {"at", "background", "delete", "edit", "every", "now", "pause", "progress", "results", "resume", "review", "revoke", "run", "summary", "todo", "todo-edit"}},

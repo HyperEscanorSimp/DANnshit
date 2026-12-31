@@ -54,6 +54,8 @@ struct CustomAIs {
   // Appends formatted samples to a custom AI's own copy of its data.
   bool add(const std::string &name, const std::vector<Sample> &s) const;
   void clear(const std::string &name) const;
+  // Keeps or drops one rated example, never storing it twice. Returns the number of examples, or -1 if it could not be saved.
+  int rate(const std::string &name, const Sample &s, bool keep) const;
 };
 std::string custom_name(const std::string &text);
 // "owner/repo" from that or a Hugging Face dataset page link, or "".

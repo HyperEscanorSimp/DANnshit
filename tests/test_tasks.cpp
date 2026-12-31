@@ -1077,6 +1077,8 @@ static void test_custom() {
   cs.save(c);
   CHECK(cs.add("chef", {{"", "q", "a"}}) && load_samples(cs.path("chef") + "/dataset.jsonl").size() == 1);
   CHECK(cs.get("chef", g) && g.base == "/b.gguf" && cs.list().size() == 1 && !cs.get("../x", g));
+  CHECK(cs.rate("chef", {"", "hi", "hello"}, true) == 2 && cs.rate("chef", {"", "hi", "hello"}, true) == 2);
+  CHECK(cs.rate("chef", {"", "hi", "hello"}, false) == 1);
   std::filesystem::remove_all(dir);
 }
 
