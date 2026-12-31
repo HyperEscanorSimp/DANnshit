@@ -1,4 +1,4 @@
-// Collects a dataset from a website: the pages under a link, or the data files they link to.
+// Collects a dataset from a website: the readable story text of pages under a link, or the data files they link to.
 #pragma once
 #include <atomic>
 #include <functional>
@@ -17,8 +17,11 @@ struct Scrape {
   std::string error;
   int pages = 0, data_files = 0;
 };
-// Saves up to `max_pages` pages from the same site and section as `url` into `dir`. When they link to
-// JSON Lines, CSV or TSV files, those are saved instead of the page text. Obeys robots.txt.
+// Title and readable story text from an HTML page, with tags, scripts, styles and page chrome removed.
+std::string story_text(const std::string &html);
+
+// Saves up to `max_pages` pages from the same site and section as `url` into `dir` as readable story text.
+// When they link to JSON Lines, CSV or TSV files, those are saved instead of the page text. Obeys robots.txt.
 Scrape scrape_site(const std::string &url, int max_pages, const std::string &dir, const WebFetch &fetch,
                    const std::atomic<bool> *cancel = nullptr, int delay_ms = 1000);
 

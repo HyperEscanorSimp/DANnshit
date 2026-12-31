@@ -82,7 +82,186 @@ bool path_matches(const char *pattern, const char *path) {
   return *path == *pattern && path_matches(pattern + 1, path + 1);
 }
 
+bool tag_boundary(char c) { return c == '>' || c == '/' || std::isspace((unsigned char)c); }
+
+// `tag` starts with '<' and names the element, such as "<article" or "</nav".
+size_t find_tag(const string &low, const string &tag, size_t from = 0) {
+  for (size_t at = low.find(tag, from); at != string::npos; at = low.find(tag, at + 1))
+    if (at + tag.size() < low.size() && tag_boundary(low[at + tag.size()])) return at;
+  return string::npos;
+}
+
+string tag_name(const string &low, size_t at) {
+  size_t i = at + 1;
+  if (i < low.size() && (low[i] == '/' || low[i] == '!' || low[i] == '?')) i++;
+  size_t start = i;
+  while (i < low.size() && (std::isalnum((unsigned char)low[i]) || low[i] == '-' || low[i] == ':')) i++;
+  return low.substr(start, i - start);
+}
+
+size_t skip_element(const string &low, size_t open_at, const string &name) {
+  size_t gt = low.find('>', open_at);
+  if (gt == string::npos) return low.size();
+  if (gt > open_at && low[gt - 1] == '/') return gt + 1;
+  int depth = 1;
+  string open = "<" + name, close = "</" + name;
+  for (size_t i = gt + 1; i < low.size() && depth;) {
+    size_t next_open = find_tag(low, open, i), next_close = find_tag(low, close, i);
+    if (next_close == string::npos) return low.size();
+    if (next_open != string::npos && next_open < next_close) {
+      depth++;
+      i = next_open + open.size();
+    } else {
+      depth--;
+      size_t end = low.find('>', next_close);
+      i = end == string::npos ? low.size() : end + 1;
+      if (!depth) return i;
+    }
+  }
+  return low.size();
+}
+
+string inner_html(const string &html, const string &low, const string &open, const string &close) {
+  size_t at = find_tag(low, open);
+  if (at == string::npos) return "";
+  size_t gt = low.find('>', at);
+  if (gt == string::npos) return "";
+  size_t end = find_tag(low, close, gt);
+  return html.substr(gt + 1, (end == string::npos ? html.size() : end) - gt - 1);
+}
+
+string attr_value(const string &html, const string &low, size_t tag_at, const string &key) {
+  size_t end = low.find('>', tag_at);
+  if (end == string::npos) return "";
+  for (size_t at = low.find(key, tag_at); at != string::npos && at < end; at = low.find(key, at + 1)) {
+    if (at > tag_at && (std::isalnum((unsigned char)low[at - 1]) || low[at - 1] == '-' || low[at - 1] == ':')) continue;
+    size_t v = low.find_first_not_of(" \t\r\n", at + key.size());
+    if (v == string::npos || v >= end || low[v] != '=') continue;
+    v = low.find_first_not_of(" \t\r\n", v + 1);
+    if (v == string::npos || v >= end) continue;
+    char quote = html[v] == '"' || html[v] == '\'' ? html[v] : 0;
+    size_t e = quote ? html.find(quote, ++v) : html.find_first_of(" \t\r\n>", v);
+    if (e == string::npos || e > end) continue;
+    return html.substr(v, e - v);
+  }
+  return "";
+}
+
+bool chrome_tag(const string &name) {
+  for (const char *tag : {"script", "style", "noscript", "svg", "template", "iframe", "canvas", "object", "embed", "applet",
+                          "nav", "aside", "footer", "form", "header", "button", "select", "textarea"})
+    if (name == tag) return true;
+  return false;
+}
+
+bool chrome_attrs(const string &open_low) {
+  for (const char *mark : {"cookie", "advert", "sidebar", "breadcrumb", "share-button", "comments", "newsletter",
+                           "related-post", "social-share", "navbar", "site-footer", "site-header", "promo-banner"})
+    if (open_low.find(mark) != string::npos) return true;
+  return open_low.find("role=\"navigation\"") != string::npos || open_low.find("role='navigation'") != string::npos ||
+         open_low.find("role=\"banner\"") != string::npos || open_low.find("role=\"contentinfo\"") != string::npos;
+}
+
+bool block_tag(const string &name) {
+  for (const char *tag : {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "br", "hr", "section",
+                          "article", "main", "pre", "figcaption", "dt", "dd"})
+    if (name == tag) return true;
+  return false;
+}
+
+string collapse_ws(string s) {
+  string o;
+  for (char c : s) {
+    bool ws = c == ' ' || c == '\n' || c == '\r' || c == '\t';
+    if (ws) {
+      if (!o.empty() && o.back() != ' ') o += ' ';
+    } else o += c;
+  }
+  return trim(o);
+}
+
+string page_title(const string &html, const string &low, const string &region, const string &region_low) {
+  string title = html_text(inner_html(html, low, "<title", "</title"));
+  if (!title.empty()) return title;
+  for (size_t at = low.find("<meta"); at != string::npos; at = low.find("<meta", at + 1)) {
+    string prop = lower(attr_value(html, low, at, "property"));
+    if (prop.empty()) prop = lower(attr_value(html, low, at, "name"));
+    if (prop == "og:title" || prop == "twitter:title") {
+      title = html_text(attr_value(html, low, at, "content"));
+      if (!title.empty()) return title;
+    }
+  }
+  return html_text(inner_html(region, region_low, "<h1", "</h1"));
+}
+
+// Prefer the story container, then the page body.
+void content_region(const string &html, const string &low, string &region, string &region_low) {
+  for (const char *open : {"<article", "<main"}) {
+    string inner = inner_html(html, low, open, string("</") + (open + 1));
+    if (html_text(inner).size() >= 80) {
+      region = inner, region_low = lower(inner);
+      return;
+    }
+  }
+  size_t role = low.find("role=\"main\"");
+  if (role == string::npos) role = low.find("role='main'");
+  if (role != string::npos) {
+    size_t tag = low.rfind('<', role);
+    if (tag != string::npos) {
+      string name = tag_name(low, tag);
+      string inner = inner_html(html.substr(tag), low.substr(tag), "<" + name, "</" + name);
+      if (html_text(inner).size() >= 80) {
+        region = inner, region_low = lower(inner);
+        return;
+      }
+    }
+  }
+  region = inner_html(html, low, "<body", "</body");
+  if (region.empty()) region = html;
+  region_low = lower(region);
+}
+
 }  // namespace
+
+string story_text(const string &html) {
+  string low = lower(html), region, region_low;
+  content_region(html, low, region, region_low);
+  string title = page_title(html, low, region, region_low);
+  string out, part;
+  auto flush = [&] {
+    string t = collapse_ws(html_text(part));
+    part.clear();
+    if (t.empty()) return;
+    if (!out.empty()) out += "\n\n";
+    out += t;
+  };
+  for (size_t i = 0; i < region.size();) {
+    if (region[i] != '<') {
+      part += region[i++];
+      continue;
+    }
+    if (region_low.compare(i, 4, "<!--") == 0) {
+      size_t end = region_low.find("-->", i + 4);
+      i = end == string::npos ? region.size() : end + 3;
+      continue;
+    }
+    string name = tag_name(region_low, i);
+    size_t gt = region_low.find('>', i);
+    string open = gt == string::npos ? region_low.substr(i) : region_low.substr(i, gt - i + 1);
+    bool closing = i + 1 < region_low.size() && region_low[i + 1] == '/';
+    if (!closing && (chrome_tag(name) || chrome_attrs(open))) {
+      i = skip_element(region_low, i, name);
+      flush();
+      continue;
+    }
+    if (block_tag(name) || name == "br") flush();
+    i = gt == string::npos ? region.size() : gt + 1;
+  }
+  flush();
+  if (out.empty()) return title;
+  if (!title.empty() && lower(out).rfind(lower(title), 0) != 0) out = title + "\n\n" + out;
+  return out;
+}
 
 string resolve_link(const string &base, string href) {
   href = trim(href);
@@ -260,7 +439,7 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
     f << body;
     return f.good();
   };
-  bool first = true, blocked = false;
+  bool first = true, blocked = false, saw_html = false;
   // Data files go ahead of further pages, and share the limit with them.
   for (int tries = 0; !stopped() && s.pages + s.data_files < max_pages && tries < max_pages * 2 && (!pages.empty() || !data.empty()); ) {
     bool is_data = !data.empty();
@@ -284,9 +463,8 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
       continue;
     }
     if (type.find("text/html") == string::npos) continue;
-    string name = "page-" + number + ".html";
-    if (!save(name, page.body)) continue;
-    saved_pages.push_back(name), s.pages++;
+    saw_html = true;
+    // Keep crawling from the markup, but store only the readable story.
     for (auto &link : page_links(page.url, page.body)) {
       if (origin(link) != root || !seen.insert(link).second) continue;
       string e = ext_of(link);
@@ -294,6 +472,11 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
       else if (path_of(link).rfind(section, 0) == 0 && (e.empty() || e == "html" || e == "htm" || e == "php" || e == "aspx"))
         pages.push_back(link);
     }
+    string story = story_text(page.body);
+    if (story.empty()) continue;
+    string name = "page-" + number + ".txt";
+    if (!save(name, story + "\n")) continue;
+    saved_pages.push_back(name), s.pages++;
   }
   // A link straight to a data file.
   if (!s.pages && !s.data_files && data_ext(ext_of(start)) && !stopped() && robots_allows(robots.body, path_of(start))) {
@@ -306,9 +489,10 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
     for (auto &name : saved_pages) fs::remove(dir + "/" + name, ec);
   if (!s.pages && !s.data_files) {
     fs::remove(dir, ec);
-    s.error = stopped() ? "Stopped scraping."
-              : blocked ? "The site's robots.txt does not allow that page to be collected."
-                        : "Could not read that page. Check the link (it must work over https).";
+    s.error = stopped()  ? "Stopped scraping."
+              : blocked  ? "The site's robots.txt does not allow that page to be collected."
+              : saw_html ? "No readable story text was found on those pages."
+                         : "Could not read that page. Check the link (it must work over https).";
   }
   return s;
 }
