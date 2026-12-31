@@ -2184,6 +2184,8 @@ struct App {
   std::atomic<int> job_pid{0};
   std::atomic<bool> job_cancel{false};
   bool job_stoppable = false;
+  std::atomic<int> scraped{0};
+  int scrape_most = 0;
 
   void cancel_job() {
     job_cancel = true;
@@ -5667,8 +5669,19 @@ struct App {
     int most = pages.empty() ? 20 : std::clamp(std::atoi(pages.c_str()), 1, 200);
     std::string dir = store.data_dir + "/datasets/web-" + random_hex(3), name = c.name;
     auto found = std::make_shared<Scrape>();
+    scraped = 0;
+    scrape_most = most;
     run_job("scraping up to " + std::to_string(most) + " pages...",
-            [this, found, url, most, dir] { *found = scrape_site(url, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel); },
+            [this, found, url, most, dir] {
+              // Counts each page as it arrives, for the status line.
+              auto get = curl_fetch(&job_pid, dir + ".part");
+              auto counted = [this, get](const std::string &link, auto &&...rest) {
+                auto page = get(link, std::forward<decltype(rest)>(rest)...);
+                if (link.find("/robots.txt") == std::string::npos) scraped++;
+                return page;
+              };
+              *found = scrape_site(url, most, dir, counted, &job_cancel);
+            },
             [this, found, name, dir] {
               if (!found->error.empty()) return notice(found->error);
               notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " page(s).") +
@@ -8313,6 +8326,8 @@ struct App {
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
+    if (working && job_status.rfind("scraping", 0) == 0)
+      status = "scraping " + std::to_string(std::min(scraped.load(), scrape_most)) + "/" + std::to_string(scrape_most) + " pages...  (Esc to stop)";
     if (working && job_status.rfind("drawing", 0) == 0) {
       long s = (long)(time(nullptr) - job_since);
       status += "  " + std::to_string(s / 60) + (s % 60 < 10 ? ":0" : ":") + std::to_string(s % 60);
