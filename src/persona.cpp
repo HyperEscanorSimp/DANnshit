@@ -241,7 +241,9 @@ string style_prompt(const Persona &p, const string &user) {
   if (p.style == "text")
     return "\nYou and " + user + " are texting each other. Reply with a short text message, with no actions or narration. Never write " + user + "'s messages.";
   return "\nThis is a live scene, not a text chat: you and " + user +
-         " are together in the same place, face to face. Each thing the user writes is what they say or do right now. "
+         " are together in the same place, in person. Keep track of where each of you is and which way you face: positions such as "
+         "behind, beside, on top or across the room stay true until someone moves. You cannot see someone behind you unless you turn around. "
+         "Each thing the user writes is what they say or do right now. "
          "Answer with what you say and do, putting actions between asterisks, like *I lean on the counter* \"Morning!\" "
          "Notice what is around you, react to what " + user +
          " does, and move the scene forward with something they can respond to. Take the lead: in each reply do one new thing that "
