@@ -20,6 +20,13 @@ $cc = $dirs[0]
 $ninja = $dirs[1]
 function Slash($p) { $p.Replace('\', '/') }
 
+# With CCACHE_DIR set (as on GitHub), only files that changed since the cached build are compiled again.
+$launch = @()
+if ($env:CCACHE_DIR) {
+  $ccache = Slash (Get-Command ccache.exe).Source
+  $launch = "-DCMAKE_C_COMPILER_LAUNCHER=$ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccache"
+}
+
 $option = @{
   sse4_2 = 'SSE42'; avx = 'AVX'; f16c = 'F16C'; fma = 'FMA'; avx2 = 'AVX2'; bmi2 = 'BMI2'; avx_vnni = 'AVX_VNNI'
   avx512f = 'AVX512'; avx512_vnni = 'AVX512_VNNI'; avx512vbmi = 'AVX512_VBMI'; avx512_bf16 = 'AVX512_BF16'
@@ -49,7 +56,7 @@ foreach ($line in Get-Content (Join-Path $repo 'release\cpu-levels.txt')) {
   }
 
   Write-Host "== $Gpu $level"
-  & cmake.exe -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release "-DMATRIXCHAT_GPU=$Gpu" -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF @opts `
+  & cmake.exe -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release "-DMATRIXCHAT_GPU=$Gpu" -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF @opts @launch `
     "-DCMAKE_C_COMPILER=$(Slash (Join-Path $cc 'clang.exe'))" "-DCMAKE_CXX_COMPILER=$(Slash (Join-Path $cc 'clang++.exe'))" `
     "-DCMAKE_RC_COMPILER=$(Slash (Join-Path $cc 'windres.exe'))" "-DCMAKE_MAKE_PROGRAM=$(Slash (Join-Path $ninja 'ninja.exe'))" | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "cmake failed for $Gpu $level." }

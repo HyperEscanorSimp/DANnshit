@@ -3,6 +3,8 @@ name: Prebuilt release
 on:
   push:
     branches: [main, cursor/matrix-chat-3104]
+    # Phone app and documentation changes do not alter the desktop builds.
+    paths-ignore: ['mobile/**', '**.md']
   workflow_dispatch:
 
 permissions:
@@ -115,8 +117,21 @@ jobs:
       - name: Download the build tools
         shell: pwsh
         run: ./setup.ps1 -ToolsOnly
+      - uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-windows-${{ matrix.gpu }}-${{ github.sha }}
+          restore-keys: ccache-windows-${{ matrix.gpu }}-
+      - name: Install ccache
+        shell: pwsh
+        run: choco install ccache -y --no-progress
       - name: Build every CPU level
         shell: pwsh
+        env:
+          CCACHE_DIR: ${{ github.workspace }}\.ccache
+          CCACHE_MAXSIZE: 3G
+          # The compiler is downloaded afresh each run, so compare its contents, not its date.
+          CCACHE_COMPILERCHECK: content
         run: ./release/build-windows.ps1 -Gpu ${{ matrix.gpu }} -Out dist
       - name: Check the builds
         shell: pwsh
