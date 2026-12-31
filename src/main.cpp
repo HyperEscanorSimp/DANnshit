@@ -1597,7 +1597,7 @@ struct App {
     if (!plain_mode() || !has_persona()) return;
     std::string you = user_name().empty() ? "User" : user_name();
     for (auto &m : history)
-      if (m.role == Role::User && who().style == "text") m.text = tag_speaker(you, m.text);
+      if (m.role == Role::User) m.text = who().style == "text" ? tag_speaker(you, m.text) : quote_speech(m.text);
       else if (m.role == Role::Assistant) strip_speakers(m.text, character_name(), you);
   }
 

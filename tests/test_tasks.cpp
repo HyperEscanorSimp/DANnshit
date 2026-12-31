@@ -995,6 +995,9 @@ static void test_persona() {
   CHECK(r == "Tom: \"Hey.\"");
   CHECK(mark_emphasis("/i softly, I /b mean it.") == "*softly*, I **mean** it.");
   CHECK(mark_emphasis("/run dir /b") == "/run dir /b");
+  CHECK(quote_speech("fuck you *with confusion*") == "\"fuck you\" *with confusion*");
+  CHECK(quote_speech("I **really** mean it. *shrugs*") == "\"I **really** mean it.\" *shrugs*");
+  CHECK(quote_speech("[Earlier in this scene: hair: wet]\nshe said \"no\"") == "[Earlier in this scene: hair: wet]\nshe said \"no\"");
   auto marks = emphasis("*a **b** c* 2*3*4");
   CHECK(marks[1] == kItalicText && marks[5] == (kItalicText | kBoldText) && (marks[3] & kMarker) && !marks[14]);
   CHECK(take_scene_tag(t) == "a misty lake at dawn" && t == "Look at this!");

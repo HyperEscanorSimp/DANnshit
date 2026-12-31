@@ -205,6 +205,44 @@ std::vector<uint8_t> emphasis(const std::string &s) {
   return m;
 }
 
+std::string quote_speech(const std::string &text) {
+  std::string out;
+  for (size_t at = 0; at <= text.size();) {
+    size_t nl = std::min(text.find('\n', at), text.size());
+    std::string line = text.substr(at, nl - at);
+    at = nl + 1;
+    if (!out.empty()) out += '\n';
+    if (!line.empty() && line[0] == '[') {  // an added note, not something the user said
+      out += line;
+      continue;
+    }
+    std::vector<uint8_t> m = emphasis(line);
+    auto letter = [&](size_t i) { return i < line.size() && (std::isalnum((unsigned char)line[i]) || (unsigned char)line[i] >= 128); };
+    size_t done = 0;
+    auto speech = [&](size_t end) {
+      std::string part = line.substr(done, end - done);
+      size_t a = part.find_first_not_of(' '), b = part.find_last_not_of(' ');
+      bool words = false;
+      for (size_t i = done; i < end; i++) words |= letter(i);
+      if (words && part.find('"') == std::string::npos) part = part.substr(0, a) + "\"" + part.substr(a, b + 1 - a) + "\"" + part.substr(b + 1);
+      out += part;
+    };
+    for (size_t i = 0; i < line.size();) {
+      if (!(m[i] & kItalicText)) {
+        i++;
+        continue;
+      }
+      size_t end = i;
+      while (end < line.size() && (m[end] & kItalicText)) end++;
+      speech(i);
+      out += line.substr(i, end - i);
+      done = i = end;
+    }
+    speech(line.size());
+  }
+  return out;
+}
+
 void strip_speakers(string &reply, const string &character, const string &user, bool streaming) {
   string own = "[" + character + "]";
   size_t a = reply.find_first_not_of(" \n");
@@ -243,7 +281,8 @@ string style_prompt(const Persona &p, const string &user) {
   return "\nThis is a live scene, not a text chat: you and " + user +
          " are together in the same place, in person. Keep track of where each of you is and which way you face: positions such as "
          "behind, beside, on top or across the room stay true until someone moves. You cannot see someone behind you unless you turn around. "
-         "Each thing the user writes is what they say or do right now. "
+         "Each thing the user writes is what they say or do right now: words in quotes are what they say aloud, and text in asterisks is what they do or how they say it. "
+         "Use single asterisks only for actions; to stress a word, write it **like this**. "
          "Answer with what you say and do, putting actions between asterisks, like *I lean on the counter* \"Morning!\" "
          "Notice what is around you, react to what " + user +
          " does, and move the scene forward with something they can respond to. Take the lead: in each reply do one new thing that "

@@ -43,6 +43,8 @@ std::string tag_speaker(const std::string &name, const std::string &text);
 std::string style_prompt(const Persona &p, const std::string &user);
 // Removes the character's own tag from the start of a reply, and any lines it wrote for the user.
 void strip_speakers(std::string &reply, const std::string &character, const std::string &user, bool streaming = false);
+// The user's message as the model reads it: words outside asterisks are put in quotes as speech.
+std::string quote_speech(const std::string &text);
 // Turns "/i word" in a message into "*word*" and "/b word" into "**word**".
 std::string mark_emphasis(const std::string &line);
 // How each byte of a message is drawn: *italics* and **bold**, with the asterisks hidden.
