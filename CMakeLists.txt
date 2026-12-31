@@ -140,7 +140,7 @@ endforeach()
 file(WRITE "${CMAKE_BINARY_DIR}/archs.inc.new" "\"${ARCHS}\"\n")
 configure_file("${CMAKE_BINARY_DIR}/archs.inc.new" "${CMAKE_BINARY_DIR}/archs.inc" COPYONLY)
 
-set(CORE src/prebuilt.cpp src/upgrade.cpp src/editor.cpp src/brave.cpp src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp src/vision.cpp src/vision_engine.cpp src/screen.cpp src/specs.cpp src/peers.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/gpu.cpp src/custom.cpp src/train.cpp src/persona.cpp src/scrape.cpp)
+set(CORE src/prebuilt.cpp src/upgrade.cpp src/editor.cpp src/brave.cpp src/llm.cpp src/store.cpp src/tools.cpp src/chat.cpp src/models.cpp src/tasks.cpp src/permissions.cpp src/update.cpp src/todo.cpp src/remote.cpp src/vision.cpp src/vision_engine.cpp src/screen.cpp src/specs.cpp src/peers.cpp src/web.cpp src/upload.cpp src/voice.cpp src/imagegen.cpp src/mediagen.cpp src/style.cpp src/filesearch.cpp src/desktop.cpp src/workflows.cpp src/skills.cpp src/gpu.cpp src/custom.cpp src/train.cpp src/persona.cpp src/scrape.cpp src/commands.cpp)
 add_executable(matrixchat src/main.cpp ${CORE})
 set_target_properties(matrixchat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(matrixchat PRIVATE -Os -Wall -Wextra -ffunction-sections -fdata-sections)
@@ -188,3 +188,8 @@ add_executable(test_tasks EXCLUDE_FROM_ALL tests/test_tasks.cpp src/tasks.cpp sr
 set_target_properties(test_tasks PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(test_tasks PRIVATE src "${CMAKE_BINARY_DIR}")
 target_link_libraries(test_tasks PRIVATE jinja Threads::Threads)
+
+add_executable(test_help EXCLUDE_FROM_ALL tests/test_help.cpp src/commands.cpp)
+set_target_properties(test_help PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_help PRIVATE src)
+target_compile_definitions(test_help PRIVATE DAN_SRC="${CMAKE_CURRENT_SOURCE_DIR}")
