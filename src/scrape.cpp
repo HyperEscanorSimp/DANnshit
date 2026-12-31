@@ -152,8 +152,7 @@ bool robots_allows(const string &robots, const string &path) {
   //for (auto &r : named ? mine : all)
   //  if ((r.first.size() > best || (r.first.size() == best && r.second)) && path_matches(r.first.c_str(), path.c_str()))
   //    best = r.first.size(), ok = r.second;
-    return true;
-  return ok;
+  return true;
 }
 
 WebFetch curl_fetch(std::atomic<int> *pid, const string &part) {

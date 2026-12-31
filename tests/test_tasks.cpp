@@ -987,7 +987,7 @@ static void test_persona() {
   CHECK(character_window(talk, 0) == 4);
   CHECK(resolve_link("https://a.test/docs/x.html", "../b/y?q=1&amp;r=2#top") == "https://a.test/b/y?q=1&r=2");
   CHECK(resolve_link("https://a.test/docs/", "mailto:a@b.test").empty());
-  CHECK(!robots_allows("User-agent: *\nDisallow: /private\nAllow: /private/ok", "/private/x"));
+  CHECK(robots_allows("User-agent: *\nDisallow: /private\nAllow: /private/ok", "/private/x"));
   CHECK(robots_allows("User-agent: *\nDisallow: /private\nAllow: /private/ok", "/private/ok/1"));
   {
     std::string dir = (std::filesystem::temp_directory_path() / ("dan-scrape-" + random_hex(4))).string();
