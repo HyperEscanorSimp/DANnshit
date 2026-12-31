@@ -1002,6 +1002,51 @@ static void test_persona() {
     };
     Scrape got = scrape_site("https://a.test/docs/", 10, dir, site, nullptr, 0);
     CHECK(got.error.empty() && got.pages == 2 && got.data_files == 0);
+    std::ifstream saved(dir + "/page-2.txt");
+    std::ostringstream text;
+    text << saved.rdbuf();
+    CHECK(text.str().find("Second") != std::string::npos && text.str().find('<') == std::string::npos);
+    CHECK(!std::filesystem::exists(dir + "/page-1.html") && !std::filesystem::exists(dir + "/page-2.html"));
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string story = story_text(
+        "<html><head><title>Night Sea</title><style>p{color:red}</style><script>var x='<p>no</p>'</script></head>"
+        "<body><nav>Home Menu</nav><article><h1>Night Sea</h1><p>The sea is wide and the wind is cold tonight.</p>"
+        "<p>She walked along the shore until the lamps went out.</p></article>"
+        "<aside>Related stories</aside><footer>Copyright</footer></body></html>");
+    CHECK(story.find("Night Sea") != std::string::npos);
+    CHECK(story.find("The sea is wide and the wind is cold tonight.") != std::string::npos);
+    CHECK(story.find("She walked along the shore") != std::string::npos);
+    CHECK(story.find('<') == std::string::npos && story.find("Home Menu") == std::string::npos);
+    CHECK(story.find("Related stories") == std::string::npos && story.find("Copyright") == std::string::npos);
+    CHECK(story.find("color:red") == std::string::npos && story.find("var x") == std::string::npos);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-story-" + random_hex(4))).string();
+    WebFetch site = [](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/stories/")
+        page.body = "<html><head><title>Stories</title></head><body><nav>Home</nav>"
+                    "<p>Pick a story from this list of tales.</p><a href=\"night\">Night Sea</a></body></html>";
+      else if (url == "https://a.test/stories/night")
+        page.body = "<html><head><title>Night Sea</title><script>alert(1)</script></head><body>"
+                    "<header>Site header</header><article><h1>Night Sea</h1>"
+                    "<p>The sea is wide and the wind is cold tonight.</p></article>"
+                    "<footer>Copyright</footer></body></html>";
+      else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/stories/", 10, dir, site, nullptr, 0);
+    CHECK(got.error.empty() && got.pages == 2);
+    std::ifstream saved(dir + "/page-2.txt");
+    std::ostringstream text;
+    text << saved.rdbuf();
+    CHECK(text.str().find("Night Sea") != std::string::npos);
+    CHECK(text.str().find("The sea is wide and the wind is cold tonight.") != std::string::npos);
+    CHECK(text.str().find('<') == std::string::npos && text.str().find("Site header") == std::string::npos);
+    CHECK(text.str().find("Copyright") == std::string::npos && text.str().find("alert") == std::string::npos);
     std::filesystem::remove_all(dir);
   }
   // EPUB links: typed ones are downloaded, a page's own obey robots.txt, and its text is not kept.
