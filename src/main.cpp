@@ -5661,31 +5661,24 @@ struct App {
     });
   }
 
-  // "<link> [pages]": collects pages or data files from a website and adds them.
+  // "<link> [stories]": finds stories or data files on a website and adds them.
   void scrape_dataset(const CustomAI &c, const std::string &given) {
     size_t sp = given.find(' ');
     std::string url = given.substr(0, sp), pages = sp == std::string::npos ? "" : trim(given.substr(sp + 1));
     if (pages.size() > 3 || pages.find_first_not_of("0123456789") != std::string::npos || (lower(url).rfind("https://", 0) != 0 && lower(url).rfind("http://", 0) != 0))
-      return notice("Usage: /custom scrape " + c.name + " <web link> [pages, 20 if left out]");
+      return notice("Usage: /custom scrape " + c.name + " <web link> [stories, 20 if left out]");
     int most = pages.empty() ? 20 : std::clamp(std::atoi(pages.c_str()), 1, 200);
     std::string dir = store.data_dir + "/datasets/web-" + random_hex(3), name = c.name;
     auto found = std::make_shared<Scrape>();
     scraped = 0;
     scrape_most = most;
-    run_job("scraping up to " + std::to_string(most) + " pages...",
+    run_job("finding up to " + std::to_string(most) + " stories...",
             [this, found, url, most, dir] {
-              // Counts each page as it arrives, for the status line.
-              auto get = curl_fetch(&job_pid, dir + ".part");
-              auto counted = [this, get](const std::string &link, auto &&...rest) {
-                auto page = get(link, std::forward<decltype(rest)>(rest)...);
-                if (link.find("/robots.txt") == std::string::npos) scraped++;
-                return page;
-              };
-              *found = scrape_site(url, most, dir, counted, &job_cancel);
+              *found = scrape_site(url, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel, 1000, &scraped);
             },
             [this, found, name, dir] {
               if (!found->error.empty()) return notice(found->error);
-              notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " page(s).") +
+              notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " story(ies).") +
                      " Check the site's terms allow this use.");
               CustomAI now;
               if (customs.get(name, now)) add_dataset(now, dir);
@@ -5834,7 +5827,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [pages], /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [stories], /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -8327,8 +8320,8 @@ struct App {
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
-    if (working && job_status.rfind("scraping", 0) == 0)
-      status = "scraping " + std::to_string(std::min(scraped.load(), scrape_most)) + "/" + std::to_string(scrape_most) + " pages...  (Esc to stop)";
+    if (working && job_status.rfind("finding", 0) == 0)
+      status = "finding stories " + std::to_string(std::min(scraped.load(), scrape_most)) + "/" + std::to_string(scrape_most) + "...  (Esc to stop)";
     if (working && job_status.rfind("drawing", 0) == 0) {
       long s = (long)(time(nullptr) - job_since);
       status += "  " + std::to_string(s / 60) + (s % 60 < 10 ? ":0" : ":") + std::to_string(s % 60);
