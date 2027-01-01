@@ -39,10 +39,15 @@ static bool under_dir(const string &path, const string &root) {
   if (ec) a = fs::path(path);
   fs::path b = fs::weakly_canonical(root, ec);
   if (ec) b = fs::path(root);
-  fs::path rel = fs::relative(a, b, ec);
-  if (ec) return false;
-  string s = rel.generic_string();
-  return s != ".." && s.rfind("../", 0) != 0;
+  auto norm = [](string s) {
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+  };
+  string as = norm(a.string()), bs = norm(b.string());
+  if (bs.empty()) return false;
+  if (as == bs) return true;
+  return as.size() > bs.size() && as.compare(0, bs.size(), bs) == 0 && as[bs.size()] == '/';
 }
 
 static std::uintmax_t tree_bytes(const string &path) {
@@ -50,9 +55,32 @@ static std::uintmax_t tree_bytes(const string &path) {
   if (fs::is_regular_file(path, ec)) return fs::file_size(path, ec);
   std::uintmax_t n = 0;
   for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
-    if (it->is_regular_file(ec)) n += it->file_size(ec);
+    if (it->is_regular_file(ec)) n += fs::file_size(it->path(), ec);
   }
   return n;
+}
+
+static string first_component_under(const string &path, const string &root) {
+  std::error_code ec;
+  fs::path a = fs::weakly_canonical(path, ec);
+  if (ec) a = fs::path(path), ec.clear();
+  fs::path b = fs::weakly_canonical(root, ec);
+  if (ec) b = fs::path(root);
+
+  auto norm = [](string s) {
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+  };
+
+  string as = norm(a.string()), bs = norm(b.string());
+  if (bs.empty() || as.empty()) return "";
+  if (as == bs) return "";
+  if (!(as.size() > bs.size() && as.compare(0, bs.size(), bs) == 0 && as[bs.size()] == '/')) return "";
+
+  string rel = as.substr(bs.size() + 1);
+  size_t slash = rel.find('/');
+  return slash == string::npos ? rel : rel.substr(0, slash);
 }
 
 static int count_items(const string &path, bool formatted) {
@@ -289,8 +317,8 @@ void Datasets::note(const string &path, const string &ai) {
   if (formatted) {
     id = "formatted-" + fs::path(real).parent_path().filename().string();
   } else if (owned) {
-    fs::path rel = fs::relative(real, dir, ec);
-    id = rel.empty() ? base_name(real) : rel.begin()->string();
+    id = first_component_under(real, dir);
+    if (id.empty()) id = base_name(real);
   } else {
     id = "ref-" + custom_name(base_name(real));
     if (id == "ref-") id = "ref-dataset";
