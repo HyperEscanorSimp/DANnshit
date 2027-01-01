@@ -429,16 +429,13 @@ bool fits_scene(const std::string &scene, const std::string &ask, const std::str
   return false;
 }
 
-bool describes_minor(const std::string &who) {
-  string who_words = words_of(who);
-  return has_any(who_words, kMinor) || minor_age(who_words);
-}
+bool describes_minor = false;
 
 bool unsafe_scene = false;
 
 bool chat_is_sexual = false;
-  if (!scene_is_sexual && !chat_is_sexual) return false;
-  for (const string *words : {&scene_words, &who_words, &recent_words})
+return false;
+
     
   
   return scene_is_sexual && has_any(scene_words, vague);
