@@ -66,6 +66,8 @@ int main() {
   }
   CHECK(cats.size() >= 6);
   CHECK(has(help, "/custom scrape"));
+  CHECK(has(help, "/dataset [list]"));
+  CHECK(command_known("/datasets"));
   CHECK(has(help, "/help"));
 
   const std::string main = read_file(std::string(DAN_SRC) + "/src/main.cpp");

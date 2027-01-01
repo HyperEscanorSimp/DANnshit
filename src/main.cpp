@@ -7,6 +7,7 @@
 #include "skills.h"
 #include "mediagen.h"
 #include "custom.h"
+#include "datasets.h"
 #include "persona.h"
 #include "brave.h"
 #include "editor.h"
@@ -5483,6 +5484,7 @@ struct App {
   // ---------- Custom AIs ----------
 
   CustomAIs customs;
+  Datasets datasets;
   std::vector<CustomAI> drawer_customs;
   std::string custom_new;  // a custom AI waiting for its base model
   int custom_chat = -1;
@@ -5518,6 +5520,26 @@ struct App {
   static std::string custom_line(const CustomAI &c) {
     return c.name + "  (from " + base_name(c.base) + ", " + std::to_string(c.samples) + " examples, " +
            (c.model.empty() ? "not trained yet" : "trained") + ")";
+  }
+
+  static std::string dataset_users(const DatasetInfo &d) {
+    if (d.used_by.empty()) return "unused";
+    std::string o;
+    for (size_t i = 0; i < d.used_by.size(); i++) o += (i ? ", " : "") + d.used_by[i];
+    return o;
+  }
+
+  static std::string dataset_line(const DatasetInfo &d) {
+    return d.name + "  (" + dataset_users(d) + ", " + std::to_string(d.items) + (d.items == 1 ? " item, " : " items, ") +
+           human_size((double)d.bytes) + ")";
+  }
+
+  bool find_dataset(const std::string &key, DatasetInfo &d) {
+    auto all = datasets.list();
+    if (all.empty()) return notice("You have no datasets yet. Add one with /custom data <name> <file or folder>."), false;
+    if (datasets.find(key, d)) return true;
+    notice("There is no dataset called " + key + ". /dataset lists them.");
+    return false;
   }
 
   // /up keeps the latest exchange as a training example; /down drops it and writes another reply.
@@ -5759,6 +5781,7 @@ struct App {
     c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
     if (c.sources.size() > 200) c.sources = c.sources.substr(c.sources.size() - 200);
     customs.save(c);
+    datasets.note(path, c.name);
     drawer_customs = customs.list();
     return true;
   }
@@ -5851,7 +5874,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [stories], /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [stories], /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>, /dataset");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5929,7 +5952,7 @@ struct App {
         customs.save(c);
         drawer_customs = customs.list();
         if (tw_ai.name == c.name) tw_ai = c, tw_files.clear();
-        notice("Cleared the dataset of " + c.name + ".");
+        notice("Cleared the formatted dataset of " + c.name + ". Collected files stay in /dataset.");
       });
     }
     if (sub == "train") {
@@ -5942,16 +5965,56 @@ struct App {
       return switch_model(c.model);
     }
     if (sub == "delete" || sub == "remove") {
-      if (name.empty()) return notice("Usage: /custom delete <name>");
+      if (name.empty()) return notice("Usage: /custom delete <name> [all]");
       if (!find_custom(name, c)) return;
-      return ask_prompt("Delete " + c.name + "?", "Delete the custom AI " + c.name + (c.model.empty() ? "" : " and its trained model") +
-                        ". The base model and your original dataset files are kept.", "[Y] Delete", [this, c] {
+      bool all = lower(more) == "all";
+      std::string body = "Delete the custom AI " + c.name + (c.model.empty() ? "" : " and its trained model") +
+                         ". The base model is kept.";
+      if (all)
+        body += " Datasets used only by " + c.name + " are also deleted. Shared datasets and files outside DAN's dataset folder stay.";
+      else
+        body += " Its datasets are kept. /dataset lists them, and /dataset delete <n> removes one.";
+      return ask_prompt("Delete " + c.name + "?", body, "[Y] Delete", [this, c, all] {
+        auto before = datasets.list();
+        std::string kept = datasets.keep_formatted(c.name);
         customs.remove(c.name);
         if (tw_ai.name == c.name) train_win = false, tw_ai = CustomAI();
         drawer_customs = customs.list();
         if (!c.model.empty()) delete_model(c.model);
         drawer_models = known_models();
-        notice("Deleted the custom AI " + c.name + ".");
+        if (all) {
+          for (auto &d : before) {
+            bool uses = std::find(d.used_by.begin(), d.used_by.end(), c.name) != d.used_by.end();
+            if (!uses || !d.owned || d.used_by.size() > 1) continue;
+            DatasetInfo now;
+            if (datasets.find(d.id, now) || datasets.find(d.name, now)) datasets.remove(now.id);
+          }
+          datasets.remove_owned_for(c.name);
+          datasets.forget_ai(c.name);
+          notice("Deleted the custom AI " + c.name + " and the datasets only it used.");
+          return;
+        }
+        datasets.forget_ai(c.name);
+        std::string kept_names;
+        int n = 0;
+        for (auto &d : datasets.list()) {
+          if (!d.unused()) continue;
+          bool was = false;
+          for (auto &b : before)
+            if ((b.id == d.id || b.name == d.name || b.path == d.path) &&
+                std::find(b.used_by.begin(), b.used_by.end(), c.name) != b.used_by.end())
+              was = true;
+          if (!was && d.path != kept && base_name(d.path) != base_name(kept) && d.id != c.name + "-formatted") continue;
+          kept_names += (kept_names.empty() ? "" : ", ") + d.name;
+          n++;
+        }
+        std::string msg = "Deleted the custom AI " + c.name + ".";
+        if (n)
+          msg += " Kept " + std::to_string(n) + " dataset" + (n == 1 ? "" : "s") + ": " + kept_names +
+                 ". /dataset lists them. /dataset delete <n> removes one, or /custom delete " + c.name + " all would have removed them with the AI.";
+        else
+          msg += " No leftover dataset was found. /dataset lists datasets.";
+        notice(msg);
       });
     }
     if (sub == "info" || sub == "show") {
@@ -5959,6 +6022,63 @@ struct App {
       return notice(custom_line(c) + (c.sources.empty() ? "" : "\nData from: " + c.sources) + (c.result.empty() ? "" : "\n" + c.result));
     }
     notice("Usage: /custom new|data|train|use|info|clear|delete");
+  }
+
+  void dataset_command(const std::string &arg) {
+    size_t sp = arg.find(' ');
+    std::string sub = lower(arg.substr(0, sp)), rest = sp == std::string::npos ? "" : trim(arg.substr(sp + 1));
+    size_t sp2 = rest.find(' ');
+    std::string key = rest.substr(0, sp2), more = sp2 == std::string::npos ? "" : trim(rest.substr(sp2 + 1));
+    if (sub.empty() || sub == "list") {
+      auto all = datasets.list();
+      if (all.empty()) return notice("No datasets yet. Add one with /custom data <name> <file or folder>, /custom scrape or /custom epub.");
+      std::string o = "Datasets:";
+      for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + dataset_line(all[i]);
+      return notice(o + "\n/dataset info <n|name>, /dataset rename <n|name> <new name>, /dataset delete <n|name>, /dataset use <n|name> <custom AI>");
+    }
+    DatasetInfo d;
+    if (sub == "info" || sub == "show" || sub == "open") {
+      if (key.empty()) return notice("Usage: /dataset info <n|name>");
+      if (!find_dataset(key, d)) return;
+      std::string folder = d.path;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(folder, ec)) folder = std::filesystem::path(folder).parent_path().string();
+      std::string o = dataset_line(d) + "\nKind: " + d.kind + "\nLocation: " + d.path + (d.owned ? "" : "\nThis is a file outside DAN's dataset folder. Deleting it only forgets the listing.");
+      Action act = plan_action({"open_file", {{"path", folder}}});
+      if (act.error.empty()) o += "\n" + run_action(act);
+      return notice(o);
+    }
+    if (sub == "rename" || sub == "name") {
+      if (key.empty() || more.empty()) return notice("Usage: /dataset rename <n|name> <new name>");
+      if (!find_dataset(key, d)) return;
+      std::string err = datasets.rename(key, more);
+      if (!err.empty()) return notice(err);
+      DatasetInfo now;
+      datasets.find(custom_name(more), now);
+      drawer_customs = customs.list();
+      return notice("Renamed the dataset to " + (now.name.empty() ? custom_name(more) : now.name) + ".");
+    }
+    if (sub == "delete" || sub == "remove") {
+      if (key.empty()) return notice("Usage: /dataset delete <n|name>");
+      if (!find_dataset(key, d)) return;
+      std::string body = d.owned ? "Delete the dataset " + d.name + " (" + human_size((double)d.bytes) + ")."
+                                 : "Forget the listing for " + d.name + ". The original file stays at " + d.path + ".";
+      if (!d.used_by.empty()) body += " " + dataset_users(d) + " still use" + (d.used_by.size() == 1 ? "s" : "") + " it.";
+      if (d.formatted && !d.used_by.empty()) body += " This also clears that custom AI's formatted examples.";
+      return ask_prompt("Delete " + d.name + "?", body, "[Y] Delete", [this, d] {
+        std::string err = datasets.remove(d.id);
+        drawer_customs = customs.list();
+        notice(err.empty() ? "Deleted the dataset " + d.name + "." : err);
+      });
+    }
+    if (sub == "use" || sub == "attach") {
+      if (key.empty() || more.empty()) return notice("Usage: /dataset use <n|name> <custom AI>");
+      if (!find_dataset(key, d)) return;
+      CustomAI c;
+      if (!find_custom(more, c)) return;
+      return add_dataset(c, d.path);
+    }
+    notice("Usage: /dataset list|info|rename|delete|use");
   }
 
   // ---------- Audio generation ----------
@@ -9114,6 +9234,7 @@ struct App {
             if (c.samples) run(c.model.empty() ? "Train" : "Train again", "/custom train " + c.name);
             run("Delete", "/custom delete " + c.name);
           }
+          fill("Datasets", "/dataset");
         }
         if (more("Suggested models")) {
           for (const char *k : {"text", "vision", "voice", "image", "video", "audio"}) {
@@ -11286,6 +11407,8 @@ struct App {
       media_command(arg);
     } else if (cmd == "/custom") {
       custom_command(arg);
+    } else if (cmd == "/dataset" || cmd == "/datasets") {
+      dataset_command(arg);
     } else if (cmd == "/video") {
       video_command(arg);
     } else if (cmd == "/draw" || cmd == "/image") {
@@ -11569,6 +11692,8 @@ struct App {
         {"/media", {"delete", "list", "open"}},
         {"/addons", {"audio", "image", "remove", "suggest", "text", "video", "vision", "voice"}},
         {"/custom", {"base", "clear", "data", "delete", "epub", "info", "list", "new", "scrape", "stop", "train", "use", "window"}},
+        {"/dataset", {"delete", "info", "list", "open", "rename", "use"}},
+        {"/datasets", {"delete", "info", "list", "open", "rename", "use"}},
         {"/video", {"download", "length", "open", "size"}},
         {"/suggest", {"image", "text", "vision", "voice"}},
         {"/web", {"browser", "engine", "open"}},
@@ -12055,6 +12180,8 @@ struct App {
     flows.load(store.config_dir);
     skills.load(store.config_dir);
     customs.dir = store.data_dir + "/custom";
+    datasets.dir = store.data_dir + "/datasets";
+    datasets.customs = &customs;
     remote.load(store.config_dir, store.data_dir);
     vision.load(store.config_dir, store.data_dir);
     peers.load(store.config_dir);

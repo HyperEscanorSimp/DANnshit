@@ -21,6 +21,7 @@
 #include "imagegen.h"
 #include "mediagen.h"
 #include "custom.h"
+#include "datasets.h"
 #include "scrape.h"
 #include "persona.h"
 #include "brave.h"
@@ -1014,8 +1015,8 @@ static void test_persona() {
     std::ifstream saved(dir + "/Two-Boats.txt");
     std::ostringstream text;
     text << saved.rdbuf();
-    CHECK(text.str().find("Two Boats") != std::string::npos && text.str().find("by Mina Cole") != std::string::npos);
     CHECK(text.str().find("Two boats waited by the quiet harbor") != std::string::npos && text.str().find('<') == std::string::npos);
+    CHECK(text.str().find("by Mina Cole") == std::string::npos && text.str().find("Summary:") == std::string::npos);
     std::filesystem::remove_all(dir);
   }
   {
@@ -1117,11 +1118,10 @@ static void test_persona() {
     std::ifstream saved(dir + "/Harbor-Light.txt");
     std::ostringstream text;
     text << saved.rdbuf();
-    CHECK(text.str().find("Harbor Light") != std::string::npos && text.str().find("by Ada Quinn") != std::string::npos);
-    CHECK(text.str().find("Summary:") != std::string::npos);
     CHECK(text.str().find("The lamp turned over the black water") != std::string::npos);
     CHECK(text.str().find("At dawn the harbor was empty") != std::string::npos);
-    CHECK(text.str().find("A keeper waits through one long night") != std::string::npos);
+    CHECK(text.str().find("by Ada Quinn") == std::string::npos && text.str().find("Summary:") == std::string::npos);
+    CHECK(text.str().find("A keeper waits through one long night") == std::string::npos);
     std::filesystem::remove_all(dir);
   }
   {
@@ -1149,7 +1149,7 @@ static void test_persona() {
     std::ifstream saved(dir + "/Green-Hill.txt");
     std::ostringstream text;
     text << saved.rdbuf();
-    CHECK(text.str().find("by Jon Hale") != std::string::npos);
+    CHECK(text.str().find("by Jon Hale") == std::string::npos && text.str().find("Summary:") == std::string::npos);
     CHECK(text.str().find("They climbed until the town was small") != std::string::npos);
     CHECK(text.str().find("This chapter should not be used") == std::string::npos);
     std::filesystem::remove_all(dir);
@@ -1167,8 +1167,71 @@ static void test_persona() {
       return true;
     };
     Scrape got = scrape_site("https://a.test/only/summary", 10, dir, site, nullptr, 0);
+    CHECK(!std::filesystem::exists(dir));
     CHECK(!got.error.empty() && got.pages == 0 && got.skipped == 1);
     CHECK(!std::filesystem::exists(dir + "/Closed-Tale.txt"));
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-ao3-" + random_hex(4))).string();
+    int full_fetches = 0, adult_fetches = 0;
+    WebFetch site = [&](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://archiveofourown.org/robots.txt") page.body = "User-agent: *\nDisallow: /downloads/";
+      else if (url == "https://archiveofourown.org/works/55")
+        page.body = "<html><body><p>This work could have adult content. If you proceed you have agreed that you are willing to see such content.</p>"
+                    "<a href=\"/works/55?view_adult=true\">Yes, Continue</a></body></html>";
+      else if (url.find("view_full_work=true") != std::string::npos) {
+        full_fetches++;
+        adult_fetches += url.find("view_adult=true") != std::string::npos;
+        page.body =
+            "<html><head><title>Night Ferry - Chapter 1 - Mina Cole - Fandom | Archive of Our Own</title></head><body>"
+            "<div id=\"main\" role=\"main\"><dl class=\"work meta group\"><dt>Rating:</dt><dd>General Audiences</dd>"
+            "<dt>Words:</dt><dd>900</dd></dl><div class=\"preface group\"><h2 class=\"title heading\">Night Ferry</h2>"
+            "<h3 class=\"byline heading\">Mina Cole</h3><div class=\"summary module\"><h3 class=\"heading\">Summary:</h3>"
+            "<blockquote class=\"userstuff\"><p>A short summary that must not be saved as the story.</p></blockquote></div>"
+            "<div class=\"notes module\"><h3 class=\"heading\">Notes:</h3><div class=\"userstuff\"><p>Author notes that must not be saved.</p></div></div></div>"
+            "<div id=\"chapters\"><div class=\"chapter\"><div class=\"chapter preface group\"><h3 class=\"title\">Chapter 1</h3>"
+            "<div class=\"summary module\"><p>Chapter summary must not be saved.</p></div></div>"
+            "<div class=\"userstuff module\" role=\"article\"><p>The ferry left the dock after midnight, and the river kept the town's lights behind it.</p></div></div>"
+            "<div class=\"chapter\"><div class=\"userstuff module\" role=\"article\">"
+            "<p>By morning the ferry had crossed, and the passengers stepped onto the far shore.</p></div></div></div>"
+            "<div id=\"feedback\"><div class=\"notes module\"><p>End notes must not be saved.</p></div></div>"
+            "<div id=\"kudos\"><p>Kudos must not be saved.</p></div><div id=\"comments\"><p>A comment must not be saved.</p></div>"
+            "</div></body></html>";
+      } else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://archiveofourown.org/works/55", 5, dir, site, nullptr, 0);
+    CHECK(got.error.empty() && got.pages == 1 && full_fetches == 1 && adult_fetches == 1);
+    CHECK(std::filesystem::exists(dir + "/Night-Ferry.txt"));
+    std::ifstream saved(dir + "/Night-Ferry.txt");
+    std::ostringstream text;
+    text << saved.rdbuf();
+    CHECK(text.str().find("The ferry left the dock after midnight") != std::string::npos);
+    CHECK(text.str().find("By morning the ferry had crossed") != std::string::npos);
+    CHECK(text.str().find("short summary") == std::string::npos && text.str().find("Author notes") == std::string::npos);
+    CHECK(text.str().find("Chapter summary") == std::string::npos && text.str().find("End notes") == std::string::npos);
+    CHECK(text.str().find("Kudos") == std::string::npos && text.str().find("comment") == std::string::npos);
+    CHECK(text.str().find("Mina Cole") == std::string::npos && text.str().find("Summary:") == std::string::npos);
+    CHECK(text.str().find("General Audiences") == std::string::npos && text.str().find("Night Ferry") == std::string::npos);
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-pref-" + random_hex(4))).string();
+    WebFetch site = [](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/works/only")
+        page.body = "<html><head><title>Only Preface</title></head><body><div role=\"main\">"
+                    "<div class=\"preface group\"><h2 class=\"title heading\">Only Preface</h2>"
+                    "<div class=\"summary module\"><p>This preface is long enough to look like a story if the extractor stops too soon, but it is not the story.</p></div>"
+                    "</div><div id=\"chapters\"></div></div></body></html>";
+      else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/works/only", 5, dir, site, nullptr, 0);
+    CHECK(got.pages == 0 && !std::filesystem::exists(dir + "/Only-Preface.txt"));
     std::filesystem::remove_all(dir);
   }
   // EPUB links: typed ones are downloaded, a page's own obey robots.txt, and its text is not kept.
@@ -1189,7 +1252,7 @@ static void test_persona() {
     std::string dir = (std::filesystem::temp_directory_path() / ("dan-epub-" + random_hex(4))).string();
     Scrape got = scrape_epubs({"https://a.com/private/x.epub", "https://a.com/books"}, 10, dir, fake, nullptr, 0);
     CHECK(got.error.empty() && got.data_files == 2 && fetched_about == 0);
-    CHECK(std::filesystem::file_size(dir + "/book-2.epub") == 5);
+    CHECK(std::filesystem::exists(dir + "/book-2.epub") && std::filesystem::file_size(dir + "/book-2.epub") == 5);
     std::filesystem::remove_all(dir);
   }
 
@@ -1330,6 +1393,73 @@ static void test_custom() {
   CHECK(cs.rate("chef", {"", "hi", "hello"}, true) == 2 && cs.rate("chef", {"", "hi", "hello"}, true) == 2);
   CHECK(cs.rate("chef", {"", "hi", "hello"}, false) == 1);
   std::filesystem::remove_all(dir);
+}
+
+static void test_datasets() {
+  std::string root = "/tmp/dan-datasets-" + std::to_string(getpid());
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root + "/datasets/web-aaa111");
+  std::filesystem::create_directories(root + "/datasets/epub-bbb222");
+  std::ofstream(root + "/datasets/web-aaa111/story.txt") << "Once upon a time a fox crossed the river.\n";
+  std::ofstream(root + "/datasets/epub-bbb222/book.txt") << "Chapter one. The ship left at dawn.\n";
+  std::ofstream(root + "/outside.jsonl") << "{\"prompt\":\"Hi\",\"answer\":\"Hello\"}\n";
+
+  CustomAIs cs{root + "/custom"};
+  CustomAI chef, baker;
+  chef.name = "chef", chef.base = "/b.gguf", chef.sources = "web-aaa111", chef.samples = 1;
+  baker.name = "baker", baker.base = "/b.gguf", baker.sources = "epub-bbb222", baker.samples = 1;
+  cs.save(chef);
+  cs.save(baker);
+  CHECK(cs.add("chef", {{"", "", "fox"}}));
+  CHECK(cs.add("baker", {{"", "", "ship"}}));
+
+  Datasets ds;
+  ds.dir = root + "/datasets";
+  ds.customs = &cs;
+  ds.note(root + "/datasets/web-aaa111", "chef");
+  ds.note(root + "/datasets/epub-bbb222", "baker");
+  ds.note(root + "/outside.jsonl", "chef");
+
+  auto all = ds.list();
+  CHECK(all.size() >= 4);
+  DatasetInfo web, epub, formatted, outside;
+  CHECK(ds.find("web-aaa111", web) && web.used_by.size() == 1 && web.used_by[0] == "chef" && web.items == 1 && web.bytes > 0);
+  CHECK(ds.find("epub-bbb222", epub) && epub.used_by[0] == "baker");
+  CHECK(ds.find("formatted-chef", formatted) && formatted.formatted && formatted.used_by[0] == "chef" && formatted.items == 1);
+  CHECK(ds.find("1", web));
+  CHECK(ds.find("outside.jsonl", outside) && !outside.owned);
+
+  CHECK(ds.rename("web-aaa111", "Cooking Stories").empty());
+  CHECK(ds.find("cooking-stories", web) && web.name == "cooking-stories");
+  CHECK(std::filesystem::exists(root + "/datasets/cooking-stories/story.txt"));
+  CHECK(!std::filesystem::exists(root + "/datasets/web-aaa111"));
+  CustomAI got;
+  CHECK(cs.get("chef", got) && got.sources.find("cooking-stories") != std::string::npos);
+  CHECK(got.sources.find("web-aaa111") == std::string::npos);
+
+  std::string kept = ds.keep_formatted("chef");
+  CHECK(!kept.empty() && std::filesystem::exists(kept + "/dataset.jsonl"));
+  CHECK(cs.remove("chef"));
+  ds.forget_ai("chef");
+  CHECK(ds.find("cooking-stories", web) && web.unused());
+  CHECK(ds.find("chef-formatted", formatted) && formatted.unused() && formatted.formatted);
+  CHECK(ds.find("epub-bbb222", epub) && !epub.unused() && epub.used_by[0] == "baker");
+
+  CHECK(ds.remove("cooking-stories").empty());
+  CHECK(!std::filesystem::exists(root + "/datasets/cooking-stories"));
+  CHECK(ds.remove("outside.jsonl").empty());
+  CHECK(std::filesystem::exists(root + "/outside.jsonl"));
+  CHECK(!ds.find("cooking-stories", web));
+
+  ds.keep_formatted("baker");
+  CHECK(cs.remove("baker"));
+  CHECK(ds.remove_owned_for("baker").empty());
+  ds.forget_ai("baker");
+  CHECK(!std::filesystem::exists(root + "/datasets/epub-bbb222"));
+  CHECK(ds.find("chef-formatted", formatted) && formatted.unused());
+
+  std::filesystem::remove_all(root);
+  std::filesystem::remove(root + "/outside.jsonl");
 }
 
 static void test_mediagen() {
@@ -1846,6 +1976,7 @@ int main() {
   test_imagegen();
   test_mediagen();
   test_custom();
+  test_datasets();
   test_persona();
   test_brave();
   test_theme();
