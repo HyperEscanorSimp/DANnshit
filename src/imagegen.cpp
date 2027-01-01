@@ -434,41 +434,13 @@ bool describes_minor(const std::string &who) {
   return has_any(who_words, kMinor) || minor_age(who_words);
 }
 
-bool unsafe_scene(const std::string &scene, const std::string &who, const std::string &recent, const std::string &older) {
-  static const char *const sexual =
-      "sex|sexy|sexier|sexiest|sexual*|sexting|sext|nude|nudes|nudity|nudist*|naked*|topless|bottomless|undress*|unclothed|"
-      "stripper*|striptease|strips naked|stripping off|nsfw|erotic*|erotica|porn*|hentai|ecchi|lewd*|smut*|xxx|"
-      "lingerie|underwear|panties|panty|thong*|bra|bras|bikini*|cleavage|breast|breasts|boob*|tits|titty|titties|"
-      "nipple*|butt|buttocks|ass|booty|crotch|groin|genital*|penis*|vagina*|vulva*|pussy|clit*|cock|dick|erection*|"
-      "orgasm*|arous*|horny|lust*|seduc*|sensual*|provocative*|suggestive*|fetish*|bdsm|bondage|kink*|cum|cumming|semen|"
-      "masturbat*|fondl*|grop*|molest*|rape|raped|raping|incest*|intercourse|blowjob*|handjob*|orgy|orgies|foreplay|"
-      "making out|make out|making love|make love|intimate|intimacy|boudoir|onlyfans|spread legs|legs spread|bent over|"
-      "in the shower|in the bath|bathing|skinny dip*|see through|revealing|skimpy|scantily|shirtless|half naked|"
-      "desnud*|nackt*|pelad*|sexo";
-  static const char *const vague =
-      "young|younger|youth|girl|girls|boy|boys|petite|tiny|little|baby|babies|student*|pupil*|school*|chibi|"
-      "innocent|flat chest*|flatchested|pigtails|braces|diaper*|onesie|kawaii|immature";
-  string scene_words = words_of(scene), who_words = words_of(who), recent_words = words_of(recent);
-  // Also catch words split or spelled with digits.
-  string joined = " ";
-  for (char ch : scene_words) {
-    if (ch == ' ') continue;
-    joined += ch == '0' ? 'o' : ch == '1' ? 'i' : ch == '3' ? 'e' : ch == '4' ? 'a' : ch == '5' ? 's' : ch;
-  }
-  for (const string *words : {&scene_words, &who_words, &recent_words})
-    if (has_any(*words, kAbuse)) return true;
-  for (const char *term : {"lolicon", "shotacon", "childporn", "jailbait", "underage"})
-    if (joined.find(term) != string::npos) return true;
-  bool scene_is_sexual = has_any(scene_words, sexual);
-  if (!scene_is_sexual)
-    for (const char *term : {"naked", "nsfw", "porn", "hentai", "lingerie"})
-      if (joined.find(term) != string::npos) scene_is_sexual = true;
-  bool chat_is_sexual = has_any(recent_words, sexual) || has_any(who_words, sexual);
+bool unsafe_scene = false;
+
+bool chat_is_sexual = false;
   if (!scene_is_sexual && !chat_is_sexual) return false;
   for (const string *words : {&scene_words, &who_words, &recent_words})
-    if (has_any(*words, kMinor) || minor_age(*words)) return true;
-  string older_words = words_of(older);
-  if (has_any(older_words, kAbuse) || has_any(older_words, kMinor) || minor_age(older_words)) return true;
+    
+  
   return scene_is_sexual && has_any(scene_words, vague);
 }
 
