@@ -1,4 +1,5 @@
 #include "imagegen.h"
+#include "imagetrain.h"
 #include "style.h"
 #include "filesearch.h"
 #include "desktop.h"
@@ -4040,6 +4041,7 @@ struct App {
   std::string image_model() {
     auto list = image_models(store.data_dir);
     std::string cur = store.cfg.get("image");
+    if (is_merged_model(cur) && file_exists(cur)) return cur;
     for (auto &m : list)
       if (m == cur) return m;
     return list.empty() ? "" : list[0];
@@ -4163,6 +4165,7 @@ struct App {
     if (dl.active()) return notice("A download is already running. Press Esc to cancel it.");
     std::string old = image_model();
     if (old.empty()) return notice("There is no image model to replace. Use /draw download instead.");
+    if (is_merged_model(old)) return notice("A custom AI's model is in use. Choose another with /draw use <number> first.");
     int i = index_arg(arg, list.size());
     bool link = lower(arg).rfind("https://", 0) == 0;
     if (i < 0 && !link) return notice("Give a number from /draw or an https:// link to a .gguf file.");
@@ -4205,6 +4208,8 @@ struct App {
       std::string o = list.empty() ? "Image generation is not installed. /draw download adds it." : "Image models:";
       for (size_t i = 0; i < list.size(); i++)
         o += "\n" + std::to_string(i + 1) + ". " + base_name(list[i]) + (list[i] == image_model() ? "  (in use)" : "");
+      if (is_merged_model(image_model()))
+        o += "\nDrawing with your custom AI " + std::filesystem::path(image_model()).parent_path().filename().string() + ".";
       return notice(o + "\n/draw <description> draws an image, /draw show shows the last one, /draw open opens it in your image viewer.");
     }
     if (a == "download") return offer_image("");
@@ -5505,8 +5510,9 @@ struct App {
   }
 
   static std::string custom_line(const CustomAI &c) {
-    return c.name + "  (from " + base_name(c.base) + ", " + std::to_string(c.samples) + " examples, " +
-           (c.model.empty() ? "not trained yet" : "trained") + ")";
+    bool image = is_image_base(c.base);
+    return c.name + "  (from " + base_name(c.base) + ", " + std::to_string(c.samples) + (image ? " pictures, " : " examples, ") +
+           ((image ? c.result : c.model).empty() ? "not trained yet" : "trained") + ")";
   }
 
   static std::string dataset_users(const DatasetInfo &d) {
@@ -5594,9 +5600,12 @@ struct App {
     custom_new.clear();
     const auto &bs = base_models();
     std::string path, url;
-    // Numbers count the downloaded models first (as in /model), then the downloadable bases.
+    // Numbers count the downloaded models first (as in /model), then the downloadable bases, then the image models.
     auto have = known_models();
-    int pick = index_arg(base, have.size() + bs.size()), i = -1;
+    auto images = image_models(store.data_dir);
+    const size_t text_picks = have.size() + bs.size();
+    int pick = index_arg(base, text_picks + images.size()), i = -1;
+    if (pick >= (int)text_picks) return create_image_custom(name, images[pick - text_picks]);
     if (pick >= (int)have.size()) i = pick - (int)have.size();
     else if (pick >= 0) path = have[pick];
     std::string local = real_path(expand_path(base)), low = lower(base);
@@ -5610,6 +5619,12 @@ struct App {
       if (i < 0) {
         int k = find_model(have, base, err);
         if (k >= 0) path = have[k];
+        else {
+          std::vector<std::string> image_names;
+          for (auto &m : images) image_names.push_back(base_name(m));
+          int n = find_model(image_names, base, err);
+          if (n >= 0) return create_image_custom(name, images[n]);
+        }
       }
     } else if (pick < 0 && !file_exists(local) && !hf_repo_id(base).empty() && (link || !gguf)) {
       std::string id = hf_repo_id(base);
@@ -5627,7 +5642,7 @@ struct App {
       url = bs[i].url, path = store.data_dir + "/custom-bases/" + url_model_name(url);
       label = std::string(bs[i].name) + "  (" + human_size(bs[i].mb * 1e6) + ")";
     }
-    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(have.size() + bs.size()) + ", or give a Hugging Face repo (owner/name).");
+    if (path.empty()) return notice("Pick a base model from 1 to " + std::to_string(text_picks + images.size()) + ", or give a Hugging Face repo (owner/name).");
     create_custom_with(name, path, url, label);
   }
 
@@ -5649,10 +5664,12 @@ struct App {
 
   void create_custom_with(const std::string &name, const std::string &path, const std::string &url, const std::string &label) {
     auto finish = [this, name, path] {
+      if (is_image_base(path)) return create_image_custom(name, path);
       std::string bad = untrainable(path);
       if (!bad.empty()) return notice(bad);
       CustomAI c;
       bool had = customs.get(name, c);
+      if (had && is_image_base(c.base)) c.samples = (int)load_samples(customs.path(name) + "/dataset.jsonl").size(), c.result.clear();
       c.name = name, c.base = path;
       customs.save(c);
       store.cfg.extra["custom"] = name;
@@ -5672,6 +5689,7 @@ struct App {
 
   // "<owner/repo> [rows]": adds the training file of a Hugging Face dataset.
   void add_dataset_repo(const CustomAI &c, const std::string &id, const std::string &rows) {
+    if (is_image_base(c.base)) return notice(c.name + " learns from pictures. Give a folder or a booru search link.");
     auto files = std::make_shared<std::vector<RepoFile>>();
     auto err = std::make_shared<std::string>();
     run_job("looking up " + id + "...", [files, err, id] { *files = hf_list("datasets/" + id, *err); }, [this, files, err, c, id, rows] {
@@ -5685,6 +5703,7 @@ struct App {
 
   // "<link> [stories]": finds stories or data files on a website and adds them.
   void scrape_dataset(const CustomAI &c, const std::string &given) {
+    if (is_image_base(c.base)) return add_pictures_command(c, given);
     size_t sp = given.find(' ');
     std::string url = given.substr(0, sp), pages = sp == std::string::npos ? "" : trim(given.substr(sp + 1));
     if (pages.size() > 3 || pages.find_first_not_of("0123456789") != std::string::npos || (lower(url).rfind("https://", 0) != 0 && lower(url).rfind("http://", 0) != 0))
@@ -5711,6 +5730,7 @@ struct App {
 
   // "<link>... [books]": downloads EPUB books from download links, or the ones a page links to, and adds them.
   void download_epubs(const CustomAI &c, const std::string &given) {
+    if (is_image_base(c.base)) return notice(c.name + " learns from pictures, not books.");
     std::vector<std::string> urls;
     int most = 20;
     bool bad = false;
@@ -5764,6 +5784,7 @@ struct App {
   }
 
   void add_dataset(CustomAI c, const std::string &given, size_t limit = 0) {
+    if (is_image_base(c.base)) return add_pictures(c, given);
     std::string path = real_path(expand_path(given));
     run_job("reading the dataset...", [this, path] { found_data = read_dataset(path); }, [this, c, path, limit]() mutable {
       if (!found_data.error.empty()) return notice(found_data.error);
@@ -5783,6 +5804,7 @@ struct App {
   }
 
   void offer_training(const CustomAI &c, const std::string &why, bool longer = false) {
+    if (is_image_base(c.base)) return offer_image_training(c, longer);
     if (c.samples == 0) return notice(c.name + " has no dataset yet. Add one with /custom data " + c.name + " <file or folder>.");
     if (!file_exists(c.base)) return notice("The base model " + c.base + " is missing.");
     std::string bad = untrainable(c.base);
@@ -5870,6 +5892,9 @@ struct App {
       auto local = known_models();
       for (size_t i = 0; i < local.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + base_name(local[i]) + "  (downloaded)";
       for (size_t i = 0; i < bs.size(); i++) o += "\n" + std::to_string(local.size() + i + 1) + ". " + bs[i].name + "  " + human_size(bs[i].mb * 1e6);
+      auto images = image_models(store.data_dir);
+      for (size_t i = 0; i < images.size(); i++)
+        o += "\n" + std::to_string(local.size() + bs.size() + i + 1) + ". " + base_name(images[i]) + "  (image model)";
       return notice(o + "\nType a number to pick one, choose it in the Models drawer, or /custom base <Hugging Face repo>.");
     }
     if (sub == "base") {
@@ -5904,6 +5929,7 @@ struct App {
       }
       if (lower(more).rfind("https://", 0) == 0) {
         if (!find_custom(name, c)) return;
+        if (is_image_base(c.base)) return add_pictures_command(c, more);
         if (lower(more).rfind("https://huggingface.co/", 0) == 0) return add_dataset_link(c, more);
         return scrape_dataset(c, more.find(' ') == std::string::npos ? more + " 1" : more);
       }
@@ -5913,7 +5939,7 @@ struct App {
       if (!name.empty() && (name[0] == '/' || name[0] == '~' || name.rfind("./", 0) == 0)) more = rest, name = ".";
       if (!find_custom(name, c)) return;
       if (more.empty())
-        return pick_file("Choose a dataset", "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html *.epub",
+        return pick_file("Choose a dataset", is_image_base(c.base) ? "Pictures | *.png *.jpg *.jpeg *.webp" : "Datasets | *.jsonl *.json *.ndjson *.csv *.tsv *.txt *.md *.pdf *.docx *.odt *.html *.epub",
                          "/custom data " + c.name + " ", [this, c](const std::string &p) { add_dataset(c, p); });
       return add_dataset(c, more);
     }
@@ -5923,6 +5949,16 @@ struct App {
     }
     if (sub == "clear") {
       if (!find_custom(name, c)) return;
+      if (is_image_base(c.base))
+        return ask_prompt("Clear these pictures?", "Remove the copies and descriptions saved for " + c.name + ". Your original files are untouched.",
+                          "[Y] Clear", [this, c]() mutable {
+                            std::error_code ec;
+                            std::filesystem::remove_all(picture_dir(c.name), ec);
+                            c.samples = 0;
+                            customs.save(c);
+                            drawer_customs = customs.list();
+                            notice("Cleared the pictures of " + c.name + ".");
+                          });
       return ask_prompt("Clear this dataset?", "Remove the formatted examples saved for " + c.name + ". Your original files are untouched.", "[Y] Clear", [this, c]() mutable {
         customs.clear(c.name);
         c.samples = 0, c.sources.clear();
@@ -5938,12 +5974,25 @@ struct App {
     }
     if (sub == "use") {
       if (!find_custom(name, c)) return;
+      if (is_image_base(c.base)) return use_image_custom(c);
       if (c.model.empty()) return notice(c.name + " is not trained yet. /custom train " + c.name + " trains it.");
       return switch_model(c.model);
     }
     if (sub == "delete" || sub == "remove") {
       if (name.empty()) return notice("Usage: /custom delete <name> [all]");
       if (!find_custom(name, c)) return;
+      if (is_image_base(c.base))
+        return ask_prompt("Delete " + c.name + "?", "Delete the custom image AI " + c.name + ", its picture copies, LoRA and trained model copy. The base image model is kept.",
+                          "[Y] Delete", [this, c] {
+                            std::error_code ec;
+                            std::filesystem::remove_all(picture_dir(c.name), ec);
+                            std::filesystem::remove(lora_path(c.name), ec);
+                            std::filesystem::remove_all(merged_dir(c.name), ec);
+                            customs.remove(c.name);
+                            datasets.forget_ai(c.name);
+                            drawer_customs = customs.list();
+                            notice("Deleted the custom AI " + c.name + ".");
+                          });
       bool all = lower(more) == "all";
       std::string body = "Delete the custom AI " + c.name + (c.model.empty() ? "" : " and its trained model") +
                          ". The base model is kept.";
@@ -5999,6 +6048,151 @@ struct App {
       return notice(custom_line(c) + (c.sources.empty() ? "" : "\nData from: " + c.sources) + (c.result.empty() ? "" : "\n" + c.result));
     }
     notice("Usage: /custom new|data|train|use|info|clear|delete");
+  }
+
+  // ---------- Custom image AIs: the same /custom commands, with pictures and an image model ----------
+
+  // Image checkpoints are .safetensors; chat bases are GGUF.
+  static bool is_image_base(const std::string &path) {
+    std::string e = lower(std::filesystem::path(path).extension().string());
+    return e == ".safetensors";
+  }
+  std::string picture_dir(const std::string &name) const { return store.data_dir + "/imagetrain/" + name; }
+  std::string lora_path(const std::string &name) const { return store.data_dir + "/loras/" + name + ".safetensors"; }
+  // The base with the LoRA merged in, which is what draws. It keeps the base's file name, which can tell the engine its kind.
+  std::string merged_dir(const std::string &name) const { return store.data_dir + "/image-custom/" + name; }
+  std::string merged_path(const CustomAI &c) const { return merged_dir(c.name) + "/" + base_name(c.base); }
+  bool is_merged_model(const std::string &path) const { return path.rfind(store.data_dir + "/image-custom/", 0) == 0; }
+
+  void draw_with(const std::string &name, const std::string &model) {
+    store.cfg.extra["image"] = model;
+    store.save_config();
+    notice("/draw now uses " + name + ". Put \"" + name + "\" in a description to call up what it learned; /draw use <number> switches back.");
+  }
+
+  void use_image_custom(const CustomAI &c) {
+    std::string name = c.name, base = c.base, lora = lora_path(name), out = merged_path(c);
+    if (c.result.empty() || !file_exists(lora)) return notice(name + " is not trained yet. /custom train " + name + " trains it.");
+    if (file_exists(out)) return draw_with(name, out);
+    if (!image_trainer_ready(store.data_dir)) return notice("The image trainer is not installed. /custom train " + name + " offers it.");
+    run_job("preparing " + name + "...  (Esc to stop)",
+            [this, base, lora, out] { media_err = merge_image_lora(store.data_dir, base, lora, out, &job_pid, job_cancel); },
+            [this, name, out] {
+              if (job_cancel) return notice("Stopped preparing " + name + ".");
+              if (!media_err.empty()) return notice(media_err);
+              draw_with(name, out);
+            },
+            true);
+  }
+
+  void create_image_custom(const std::string &name, const std::string &path) {
+    std::string why;
+    if (image_model_family(path, why).empty()) return notice(why);
+    CustomAI c;
+    customs.get(name, c);
+    c.name = name, c.base = path, c.model.clear(), c.result.clear();
+    c.samples = count_images(picture_dir(name));
+    customs.save(c);
+    store.cfg.extra["custom"] = name;
+    store.save_config();
+    drawer_customs = customs.list();
+    notice(name + " trains an image LoRA on " + base_name(path) + ".\nAdd pictures with /custom data " + name +
+           " <folder>, or /custom scrape " + name + " <booru search link>.");
+  }
+
+  // Adds a folder of tagged pictures, or up to `most` from a booru search link.
+  void add_pictures(const CustomAI &c, const std::string &from, int most = 100) {
+    bool web = lower(from).rfind("https://", 0) == 0;
+    std::string source = web ? from : real_path(expand_path(from)), name = c.name, dir = picture_dir(c.name);
+    auto found = std::make_shared<ImageImport>();
+    run_job(web ? "downloading tagged pictures...  (Esc to stop)" : "reading pictures...  (Esc to stop)",
+            [this, found, web, source, dir, name, most] {
+              *found = web ? scrape_images(source, dir, name, most, &job_pid, job_cancel) : add_images(source, dir, name, job_cancel);
+            },
+            [this, found, name, dir] {
+              CustomAI now;
+              if (customs.get(name, now)) {
+                now.samples = count_images(dir);
+                customs.save(now);
+                drawer_customs = customs.list();
+              }
+              if (!found->error.empty()) return notice(found->error);
+              std::string o = "Added " + std::to_string(found->added) + " pictures to " + name + ", which now has " +
+                              std::to_string(count_images(dir)) + ".";
+              if (found->untagged) o += " Skipped " + std::to_string(found->untagged) + " with no description.";
+              notice(o + "\nThe word \"" + name + "\" was added to each description to call up what is learned. /custom train " + name +
+                     " trains it.");
+            },
+            true);
+  }
+
+  // "<link> [pictures]" from /custom data or /custom scrape.
+  void add_pictures_command(const CustomAI &c, const std::string &given) {
+    if (lower(given).rfind("https://", 0) != 0) return add_pictures(c, given);
+    size_t sp = given.find(' ');
+    std::string count = sp == std::string::npos ? "" : trim(given.substr(sp + 1));
+    if (count.size() > 4 || count.find_first_not_of("0123456789") != std::string::npos)
+      return notice("Usage: /custom scrape " + c.name + " <booru search link> [pictures, 100 if left out]");
+    add_pictures(c, given.substr(0, sp), count.empty() ? 100 : std::clamp(std::atoi(count.c_str()), 1, 1000));
+  }
+
+  void setup_image_trainer(const CustomAI &c, bool longer) {
+    ask_prompt("Install the image trainer?",
+               "Image training first needs kohya-ss sd-scripts from GitHub, with PyTorch and other packages (several GB). "
+               "It needs an NVIDIA GPU, Git and Python 3.10 or newer.",
+               "[Y] Install", [this, c, longer] {
+                 run_job("installing the image trainer...  (Esc to stop)",
+                         [this] { media_err = install_image_trainer(store.data_dir, &job_pid, job_cancel); },
+                         [this, c, longer] {
+                           if (job_cancel) return notice("Stopped installing the image trainer.");
+                           if (!media_err.empty()) return notice(media_err);
+                           offer_image_training(c, longer);
+                         },
+                         true);
+               });
+  }
+
+  void offer_image_training(const CustomAI &c, bool longer) {
+    std::string why, dir = picture_dir(c.name), out = lora_path(c.name);
+    if (image_model_family(c.base, why).empty()) return notice(why);
+    int pictures = count_images(dir);
+    if (!pictures) return notice(c.name + " has no pictures yet. Add them with /custom data " + c.name + " <folder>.");
+    if (!image_trainer_ready(store.data_dir)) return setup_image_trainer(c, longer);
+    int steps = longer ? std::clamp(pictures * 120, 1200, 6000) : 0;  // twice the usual number
+    ask_prompt("Train " + c.name + "?",
+               "Train an image LoRA on " + std::to_string(pictures) + " pictures with " + base_name(c.base) +
+                   ". This can take hours. The model stays unchanged; a trained copy of it (" + file_size(c.base) + ") is saved for drawing.",
+               "[Y] Train", [this, c, dir, out, steps] {
+                 std::string name = c.name, model = c.base, merged = merged_path(c);
+                 auto trained = std::make_shared<bool>(false);
+                 gen_begin("training " + name, "eta_train_image", 3600.0f);
+                 run_job("training " + name + "...  (Esc to stop)",
+                         [this, trained, dir, model, out, merged, name, steps] {
+                           room_for_media();
+                           media_err = train_image_lora(store.data_dir, dir, model, out, steps, &job_pid, job_cancel, gen);
+                           if (!media_err.empty() || job_cancel) return;
+                           *trained = true;
+                           std::error_code ec;
+                           std::filesystem::remove_all(merged_dir(name), ec);  // made from the previous LoRA
+                           media_err = merge_image_lora(store.data_dir, model, out, merged, &job_pid, job_cancel);
+                         },
+                         [this, trained, name, out] {
+                           gen_end(!job_cancel && media_err.empty());
+                           if (!*trained) return notice(job_cancel ? "Stopped training " + name + "." : media_err);
+                           CustomAI now;
+                           if (customs.get(name, now)) {
+                             now.result = "LoRA saved as " + out;
+                             customs.save(now);
+                             drawer_customs = customs.list();
+                           }
+                           std::string o = name + " is trained. The LoRA is saved as " + out + ".";
+                           if (job_cancel || !media_err.empty())
+                             return notice(o + "\n" + (job_cancel ? "Stopped before the copy for drawing was made." : media_err) +
+                                           " /custom use " + name + " tries the copy again.");
+                           notice(o + "\n/custom use " + name + " draws with it.");
+                         },
+                         true);
+               });
   }
 
   void dataset_command(const std::string &arg) {
@@ -9200,14 +9394,20 @@ struct App {
           size_t n = drawer_models.size();
           for (size_t i = 0; i < n; i++) run(num(i) + ". " + base_name(drawer_models[i]), "/custom base " + num(i));
           for (size_t i = 0; i < base_models().size(); i++) run(num(n + i) + ". " + base_models()[i].name, "/custom base " + num(n + i));
+          auto images = image_models(store.data_dir);
+          n += base_models().size();
+          for (size_t i = 0; i < images.size(); i++) run(num(n + i) + ". " + base_name(images[i]) + " (image)", "/custom base " + num(n + i));
         }
         if (more("Custom AIs")) {
           fill("New custom AI", "/custom new ");
           for (auto &c : drawer_customs) {
-            head(c.name + (c.model.empty() ? " (untrained)" : ""));
-            if (!c.model.empty()) run("Use " + c.name, "/custom use " + c.name, c.model == model_path);
-            run("Files and training (" + std::to_string(c.samples) + ")", "/custom window " + c.name);
-            if (c.samples) run(c.model.empty() ? "Train" : "Train again", "/custom train " + c.name);
+            bool image = is_image_base(c.base), trained = !(image ? c.result : c.model).empty();
+            head(c.name + (trained ? "" : " (untrained)"));
+            if (image && trained) run("Use " + c.name, "/custom use " + c.name, store.cfg.get("image") == merged_path(c));
+            else if (!c.model.empty()) run("Use " + c.name, "/custom use " + c.name, c.model == model_path);
+            if (image) fill("Add pictures (" + std::to_string(c.samples) + ")", "/custom data " + c.name + " ");
+            else run("Files and training (" + std::to_string(c.samples) + ")", "/custom window " + c.name);
+            if (c.samples) run(trained ? "Train again" : "Train", "/custom train " + c.name);
             run("Delete", "/custom delete " + c.name);
           }
           fill("Datasets", "/dataset");
@@ -10401,6 +10601,8 @@ struct App {
   bool training_now() const { return working && job_status.rfind("training ", 0) == 0; }
 
   void open_train_win(const CustomAI &c) {
+    if (is_image_base(c.base))
+      return notice(custom_line(c) + "\nAdd pictures with /custom data " + c.name + " <folder>, then /custom train " + c.name + ".");
     if (c.name != tw_ai.name) tw_files.clear(), tw_msg.clear(), tw_scroll = 0;
     tw_ai = c;
     train_win = true;
@@ -11855,7 +12057,7 @@ struct App {
     if (!wf.empty() && flows.find(wf)) return run_flow(*flows.find(wf));
     std::string sk = attachment.empty() ? skill_request(line) : "";
     if (!sk.empty() && skills.find(sk)) return skill_command("use " + sk);
-    if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, known_models().size() + base_models().size()) >= 0) return create_custom(custom_new, line);
+    if (!custom_new.empty() && custom_chat == store.chat && index_arg(line, known_models().size() + base_models().size() + image_models(store.data_dir).size()) >= 0) return create_custom(custom_new, line);
     if (upgrade_chat >= 0) {
       int k = upgrade_chat == store.chat ? index_arg(line, upgrades.size()) : -1;
       upgrade_chat = -1;
