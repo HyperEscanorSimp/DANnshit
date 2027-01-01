@@ -1157,6 +1157,37 @@ path weakly_canonical(const path &p, error_code &ec) {
   return d.empty() ? a : path(to_unix(d)) / a.filename();
 }
 
+path relative(const path &p, const path &base, error_code &ec) {
+  ec.clear();
+  path a = weakly_canonical(p, ec);
+  if (ec) return path();
+  path b = weakly_canonical(base, ec);
+  if (ec) return path();
+
+  auto split = [](const string &s) {
+    vector<string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+      while (i < s.size() && s[i] == '/') i++;
+      size_t j = i;
+      while (j < s.size() && s[j] != '/') j++;
+      if (j > i) out.push_back(s.substr(i, j - i));
+      i = j;
+    }
+    return out;
+  };
+
+  vector<string> ap = split(a.string()), bp = split(b.string());
+  size_t common = 0;
+  while (common < ap.size() && common < bp.size() && ap[common] == bp[common]) common++;
+
+  string out;
+  for (size_t i = common; i < bp.size(); i++) out += (out.empty() ? "" : "/") + string("..");
+  for (size_t i = common; i < ap.size(); i++) out += (out.empty() ? "" : "/") + ap[i];
+
+  return path(out.empty() ? "." : out);
+}
+
 directory_iterator::directory_iterator(const path &p, error_code &ec) {
   auto names = list_dir(p.string(), ec);
   if (names.empty()) return;

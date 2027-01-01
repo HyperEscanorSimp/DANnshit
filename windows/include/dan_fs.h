@@ -18,6 +18,7 @@ class path {
   path(const std::string &s) : s_(s) {}
   path(const char *s) : s_(s) {}
   const std::string &string() const { return s_; }
+  const std::string &generic_string() const { return s_; }
   const std::string &native() const { return s_; }
   const char *c_str() const { return s_.c_str(); }
   operator const std::string &() const { return s_; }
@@ -70,6 +71,7 @@ inline path absolute(const path &p) {
   return absolute(p, ec);
 }
 path weakly_canonical(const path &p, std::error_code &ec);
+path relative(const path &p, const path &base, std::error_code &ec);
 
 // Throwing forms.
 inline void check(const std::error_code &ec) {
@@ -86,6 +88,12 @@ DAN_FS1(bool, create_directories)
 DAN_FS1(uintmax_t, remove_all)
 DAN_FS1(path, weakly_canonical)
 #undef DAN_FS1
+inline path relative(const path &p, const path &base) {
+  std::error_code ec;
+  path r = relative(p, base, ec);
+  check(ec);
+  return r;
+}
 inline void rename(const path &a, const path &b) { std::error_code ec; rename(a, b, ec); check(ec); }
 inline bool copy_file(const path &a, const path &b, copy_options o = copy_options::none) {
   std::error_code ec;
@@ -104,6 +112,7 @@ class directory_entry {
   bool is_directory(std::error_code &ec) const { return danfs::is_directory(p_, ec); }
   bool is_regular_file(std::error_code &ec) const { return danfs::is_regular_file(p_, ec); }
   bool is_symlink(std::error_code &ec) const { return danfs::is_symlink(p_, ec); }
+  uintmax_t file_size(std::error_code &ec) const { return danfs::file_size(p_, ec); }
 };
 
 std::vector<std::string> list_dir(const std::string &dir, std::error_code &ec);
