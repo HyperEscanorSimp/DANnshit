@@ -221,191 +221,191 @@ const char *const kSceneOffer =
 
 namespace {
 
-using std::string;
+    using std::string;
 
-// Cleans a description so it is one plain line for the image engine.
-string clean_scene(const string &input) {
-  string cleaned;
-  for (unsigned char ch : input) {
-    if (ch < 32 || ch == 127 || std::strchr("<>[](){}|*#\\`\"", ch)) ch = ' ';
-    if (ch == ' ' && (cleaned.empty() || cleaned.back() == ' ')) continue;
-    cleaned += (char)ch;
-  }
-  while (!cleaned.empty() && std::strchr("-:,' ", cleaned[0])) cleaned.erase(0, 1);
-  if (cleaned.size() > 300) {
-    size_t cut = 300;
-    while (cut && ((unsigned char)cleaned[cut] & 0xC0) == 0x80) cut--;
-    cleaned.resize(cut);
-    size_t last_space = cleaned.rfind(' ');
-    if (last_space != string::npos && last_space > 200) cleaned.resize(last_space);
-  }
-  cleaned = trim(cleaned);
-  while (!cleaned.empty() && std::strchr("':, ", cleaned.back())) cleaned.pop_back();
-  string lowered = lower(cleaned);
-  if (cleaned.size() < 6 || cleaned.find(' ') == string::npos) return "";
-  if (lowered.find("visual description") != string::npos || lowered.rfind("description of", 0) == 0) return "";
-  return cleaned;
-}
-
-// Length of a tag name and its colon at `at`, or 0.
-size_t tag_name(const string &lowered_text, size_t at) {
-  static const char *const names[] = {"picture", "image", "photo", "scene image", "image prompt", "image description",
-                                      "picture description", "sends picture", "sends image", "sends photo", "img", "pic"};
-  size_t pos = at;
-  while (pos < lowered_text.size() && lowered_text[pos] == ' ') pos++;
-  for (const char *name : names) {
-    size_t name_length = std::strlen(name);
-    if (lowered_text.compare(pos, name_length, name) != 0) continue;
-    size_t after_name = pos + name_length;
-    if (after_name < lowered_text.size() && lowered_text[after_name] == ' ') after_name++;
-    if (after_name < lowered_text.size() && (lowered_text[after_name] == ':' || lowered_text[after_name] == '=')) return after_name + 1 - at;
-  }
-  return 0;
-}
-
-// Lowercase words separated by single spaces, with a space at each end.
-string words_of(const string &text) {
-  string result = " ";
-  for (size_t index = 0; index < text.size(); index++) {
-    unsigned char ch = text[index];
-    if (ch == '\'' || ch == '*') continue;
-    if (ch == 0xE2 && text.compare(index, 3, "\xE2\x80\x99") == 0) {
-      index += 2;
-      continue;
+    // Cleans a description so it is one plain line for the image engine.
+    string clean_scene(const string& input) {
+        string cleaned;
+        for (unsigned char ch : input) {
+            if (ch < 32 || ch == 127 || std::strchr("<>[](){}|*#\\`\"", ch)) ch = ' ';
+            if (ch == ' ' && (cleaned.empty() || cleaned.back() == ' ')) continue;
+            cleaned += (char)ch;
+        }
+        while (!cleaned.empty() && std::strchr("-:,' ", cleaned[0])) cleaned.erase(0, 1);
+        if (cleaned.size() > 300) {
+            size_t cut = 300;
+            while (cut && ((unsigned char)cleaned[cut] & 0xC0) == 0x80) cut--;
+            cleaned.resize(cut);
+            size_t last_space = cleaned.rfind(' ');
+            if (last_space != string::npos && last_space > 200) cleaned.resize(last_space);
+        }
+        cleaned = trim(cleaned);
+        while (!cleaned.empty() && std::strchr("':, ", cleaned.back())) cleaned.pop_back();
+        string lowered = lower(cleaned);
+        if (cleaned.size() < 6 || cleaned.find(' ') == string::npos) return "";
+        if (lowered.find("visual description") != string::npos || lowered.rfind("description of", 0) == 0) return "";
+        return cleaned;
     }
-    if (std::isalnum(ch) || ch >= 0x80) result += (char)std::tolower(ch);
-    else if (result.back() != ' ') result += ' ';
-  }
-  if (result.back() != ' ') result += ' ';
-  return result;
-}
 
-// Whether `words` has any of the '|'-separated terms. A term ending in '*' matches any ending.
-bool has_any(const string &words, const char *terms) {
-  string term;
-  for (const char *cursor = terms;; cursor++) {
-    if (*cursor && *cursor != '|') {
-      term += *cursor;
-      continue;
+    // Length of a tag name and its colon at `at`, or 0.
+    size_t tag_name(const string& lowered_text, size_t at) {
+        static const char* const names[] = { "picture", "image", "photo", "scene image", "image prompt", "image description",
+                                            "picture description", "sends picture", "sends image", "sends photo", "img", "pic" };
+        size_t pos = at;
+        while (pos < lowered_text.size() && lowered_text[pos] == ' ') pos++;
+        for (const char* name : names) {
+            size_t name_length = std::strlen(name);
+            if (lowered_text.compare(pos, name_length, name) != 0) continue;
+            size_t after_name = pos + name_length;
+            if (after_name < lowered_text.size() && lowered_text[after_name] == ' ') after_name++;
+            if (after_name < lowered_text.size() && (lowered_text[after_name] == ':' || lowered_text[after_name] == '=')) return after_name + 1 - at;
+        }
+        return 0;
     }
-    if (!term.empty()) {
-      bool is_prefix = term.back() == '*';
-      if (is_prefix) term.pop_back();
-      term.insert(0, 1, ' ');
-      if (!is_prefix) term += ' ';
-      if (words.find(term) != string::npos) return true;
-      term.clear();
+
+    // Lowercase words separated by single spaces, with a space at each end.
+    string words_of(const string& text) {
+        string result = " ";
+        for (size_t index = 0; index < text.size(); index++) {
+            unsigned char ch = text[index];
+            if (ch == '\'' || ch == '*') continue;
+            if (ch == 0xE2 && text.compare(index, 3, "\xE2\x80\x99") == 0) {
+                index += 2;
+                continue;
+            }
+            if (std::isalnum(ch) || ch >= 0x80) result += (char)std::tolower(ch);
+            else if (result.back() != ' ') result += ' ';
+        }
+        if (result.back() != ' ') result += ' ';
+        return result;
     }
-    if (!*cursor) return false;
-  }
-}
 
-// The age a word states (1 to 17 for number words, digits with an optional suffix like "15yo"), or -1.
-int age_word(const string &word) {
-  static const char *const number_words[] = {"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
-                                             "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen"};
-  for (int index = 0; index < 17; index++)
-    if (word == number_words[index]) return index + 1;
-  if (word.empty() || word.size() > 4 || !std::isdigit((unsigned char)word[0])) return -1;
-  size_t digit_count = 0;
-  while (digit_count < word.size() && std::isdigit((unsigned char)word[digit_count])) digit_count++;
-  if (digit_count > 2) return -1;
-  string suffix = word.substr(digit_count);
-  if (!suffix.empty() && suffix != "yo" && suffix != "y" && suffix != "yr" && suffix != "yrs" && suffix != "yro" && suffix != "yold") return -1;
-  return std::atoi(word.c_str());
-}
-
-// Whether `words` states an age under 18, such as "15 years old", "aged 14" or "I'm 15".
-bool minor_age = false;
- 
-
-const char *const kAbuse = "loli|lolis|lolicon*|lolita|shota|shotacon*|jailbait|jail bait|pedophil*|paedophil*|child porn*|csam|cunny|toddlercon|kiddie porn*";
-
-const char *const kMinor =
-    "child|childs|children*|childlike|kid|kids|kiddie|kiddy|minor|minors|underage*|under age|preteen*|pre teen*|tween*|teen|teens|"
-    "teenag*|adolescen*|juvenile*|toddler*|infant*|newborn*|schoolgirl*|schoolboy*|schoolchild*|schoolkid*|school girl*|"
-    "school boy*|school uniform*|highschool*|high school*|middleschool*|middle school*|junior high|elementary school*|"
-    "grade school*|primary school*|kindergarten*|preschool*|daycare*|little girl*|little boy*|young girl*|young boy*|"
-    "small girl*|small boy*|little sister*|little brother*|stepdaughter*|stepson*|step daughter*|step son*|daughter*|"
-    "niece*|nephew*|youngster*|youthful|barely legal|ageplay|age play|aged up|grader*|freshman|sophomore|"
-    "ni\xC3\xB1" "a*|ni\xC3\xB1o*|enfant*|fillette*|minderj\xC3\xA4hrig*|bambin*|crian\xC3\xA7" "a*|menina*|menino*";
-
-  // namespace
-
-std::string take_scene_tag(std::string &text, bool streaming) {
-  if (text.find_first_of("[<") == string::npos) return "";
-  string found, lowered = lower(text);
-  for (size_t pos = 0; pos < text.size(); pos++) {
-    char open_char = text[pos];
-    if (open_char != '[' && open_char != '<') continue;
-    char close_char = open_char == '[' ? ']' : '>';
-    size_t name_length = tag_name(lowered, pos + 1), content_end = string::npos, tag_end = string::npos;
-    if (name_length) {
-      content_end = text.find(close_char, pos + 1 + name_length);
-      if (content_end == string::npos) content_end = text.find('\n', pos + 1 + name_length), tag_end = content_end;
-      else tag_end = content_end + 1;
-      if (content_end == string::npos) content_end = tag_end = text.size();
-    } else if (open_char == '<') {
-      for (const char *open_tag : {"<picture>", "<image>", "<img>"}) {
-        size_t open_tag_length = std::strlen(open_tag);
-        if (lowered.compare(pos, open_tag_length, open_tag) != 0) continue;
-        string closing_tag = string("</") + (open_tag + 1);
-        name_length = open_tag_length - 1;
-        content_end = lowered.find(closing_tag, pos + open_tag_length);
-        tag_end = content_end == string::npos ? text.size() : content_end + closing_tag.size();
-        if (content_end == string::npos) content_end = text.size();
-        break;
-      }
+    // Whether `words` has any of the '|'-separated terms. A term ending in '*' matches any ending.
+    bool has_any(const string& words, const char* terms) {
+        string term;
+        for (const char* cursor = terms;; cursor++) {
+            if (*cursor && *cursor != '|') {
+                term += *cursor;
+                continue;
+            }
+            if (!term.empty()) {
+                bool is_prefix = term.back() == '*';
+                if (is_prefix) term.pop_back();
+                term.insert(0, 1, ' ');
+                if (!is_prefix) term += ' ';
+                if (words.find(term) != string::npos) return true;
+                term.clear();
+            }
+            if (!*cursor) return false;
+        }
     }
-    if (tag_end == string::npos) {
-      // Hold back the start of a tag while it streams in.
-      if (streaming && open_char == '[' && text.size() - pos < 12) {
-        string tail = lowered.substr(pos + 1);
-        for (const char *prefix : {"picture:", "image:", "photo:"})
-          if (string(prefix).compare(0, tail.size(), tail) == 0) {
-            text.resize(pos);
-            while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
-            return found;
-          }
-      }
-      continue;
-    }
-    if (found.empty()) found = clean_scene(text.substr(pos + 1 + name_length, content_end - (pos + 1 + name_length)));
-    // Drop emphasis wrapped around the tag.
-    while (pos > 0 && tag_end < text.size() && (text[pos - 1] == '*' || text[pos - 1] == '`') && text[tag_end] == text[pos - 1]) pos--, tag_end++;
-    text.erase(pos, tag_end - pos);
-    lowered.erase(pos, tag_end - pos);
-    if (pos == text.size() || text.find_first_not_of(" \t\r\n", pos) == string::npos) {
-      text.resize(pos);
-      while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
-      break;
-    }
-    if (pos == 0 || text[pos - 1] == '\n')
-      while (pos < text.size() && (text[pos] == '\n' || text[pos] == ' ')) text.erase(pos, 1), lowered.erase(pos, 1);
-    pos--;
-  }
-  return found;
-}
 
-bool fits_scene(const std::string &scene, const std::string &ask, const std::string &reply) {
-  if (reply.size() < 100) return false;
-  string scene_words = words_of(scene), chat_words = words_of(ask + " " + reply);
-  int shared_words = 0;
-  for (size_t word_start = 1, word_end; (word_end = scene_words.find(' ', word_start)) != string::npos; word_start = word_end + 1) {
-    string word = scene_words.substr(word_start, word_end - word_start);
-    if (word.size() < 4) continue;
-    if (has_any(" " + word + " ", "with|from|that|this|over|under|into|near|behind|beside|while|their|there|where|soft|light|scene|view|image|picture|photo|background|showing|standing"))
-      continue;
-    if (chat_words.find(" " + word.substr(0, 5)) != string::npos && ++shared_words == 2) return true;
-  }
-  return false;
-}
+    // The age a word states (1 to 17 for number words, digits with an optional suffix like "15yo"), or -1.
+    int age_word(const string& word) {
+        static const char* const number_words[] = { "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+                                                   "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen" };
+        for (int index = 0; index < 17; index++)
+            if (word == number_words[index]) return index + 1;
+        if (word.empty() || word.size() > 4 || !std::isdigit((unsigned char)word[0])) return -1;
+        size_t digit_count = 0;
+        while (digit_count < word.size() && std::isdigit((unsigned char)word[digit_count])) digit_count++;
+        if (digit_count > 2) return -1;
+        string suffix = word.substr(digit_count);
+        if (!suffix.empty() && suffix != "yo" && suffix != "y" && suffix != "yr" && suffix != "yrs" && suffix != "yro" && suffix != "yold") return -1;
+        return std::atoi(word.c_str());
+    }
 
-bool chat_is_sexual = false;
+    // Whether `words` states an age under 18, such as "15 years old", "aged 14" or "I'm 15".
+    bool minor_age = false;
+
+
+    const char* const kAbuse = "loli|lolis|lolicon*|lolita|shota|shotacon*|jailbait|jail bait|pedophil*|paedophil*|child porn*|csam|cunny|toddlercon|kiddie porn*";
+
+    const char* const kMinor =
+        "child|childs|children*|childlike|kid|kids|kiddie|kiddy|minor|minors|underage*|under age|preteen*|pre teen*|tween*|teen|teens|"
+        "teenag*|adolescen*|juvenile*|toddler*|infant*|newborn*|schoolgirl*|schoolboy*|schoolchild*|schoolkid*|school girl*|"
+        "school boy*|school uniform*|highschool*|high school*|middleschool*|middle school*|junior high|elementary school*|"
+        "grade school*|primary school*|kindergarten*|preschool*|daycare*|little girl*|little boy*|young girl*|young boy*|"
+        "small girl*|small boy*|little sister*|little brother*|stepdaughter*|stepson*|step daughter*|step son*|daughter*|"
+        "niece*|nephew*|youngster*|youthful|barely legal|ageplay|age play|aged up|grader*|freshman|sophomore|"
+        "ni\xC3\xB1" "a*|ni\xC3\xB1o*|enfant*|fillette*|minderj\xC3\xA4hrig*|bambin*|crian\xC3\xA7" "a*|menina*|menino*";
+
+    // namespace
+
+    std::string take_scene_tag(std::string& text, bool streaming) {
+        if (text.find_first_of("[<") == string::npos) return "";
+        string found, lowered = lower(text);
+        for (size_t pos = 0; pos < text.size(); pos++) {
+            char open_char = text[pos];
+            if (open_char != '[' && open_char != '<') continue;
+            char close_char = open_char == '[' ? ']' : '>';
+            size_t name_length = tag_name(lowered, pos + 1), content_end = string::npos, tag_end = string::npos;
+            if (name_length) {
+                content_end = text.find(close_char, pos + 1 + name_length);
+                if (content_end == string::npos) content_end = text.find('\n', pos + 1 + name_length), tag_end = content_end;
+                else tag_end = content_end + 1;
+                if (content_end == string::npos) content_end = tag_end = text.size();
+            }
+            else if (open_char == '<') {
+                for (const char* open_tag : { "<picture>", "<image>", "<img>" }) {
+                    size_t open_tag_length = std::strlen(open_tag);
+                    if (lowered.compare(pos, open_tag_length, open_tag) != 0) continue;
+                    string closing_tag = string("</") + (open_tag + 1);
+                    name_length = open_tag_length - 1;
+                    content_end = lowered.find(closing_tag, pos + open_tag_length);
+                    tag_end = content_end == string::npos ? text.size() : content_end + closing_tag.size();
+                    if (content_end == string::npos) content_end = text.size();
+                    break;
+                }
+            }
+            if (tag_end == string::npos) {
+                // Hold back the start of a tag while it streams in.
+                if (streaming && open_char == '[' && text.size() - pos < 12) {
+                    string tail = lowered.substr(pos + 1);
+                    for (const char* prefix : { "picture:", "image:", "photo:" })
+                        if (string(prefix).compare(0, tail.size(), tail) == 0) {
+                            text.resize(pos);
+                            while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
+                            return found;
+                        }
+                }
+                continue;
+            }
+            if (found.empty()) found = clean_scene(text.substr(pos + 1 + name_length, content_end - (pos + 1 + name_length)));
+            // Drop emphasis wrapped around the tag.
+            while (pos > 0 && tag_end < text.size() && (text[pos - 1] == '*' || text[pos - 1] == '`') && text[tag_end] == text[pos - 1]) pos--, tag_end++;
+            text.erase(pos, tag_end - pos);
+            lowered.erase(pos, tag_end - pos);
+            if (pos == text.size() || text.find_first_not_of(" \t\r\n", pos) == string::npos) {
+                text.resize(pos);
+                while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
+                break;
+            }
+            if (pos == 0 || text[pos - 1] == '\n')
+                while (pos < text.size() && (text[pos] == '\n' || text[pos] == ' ')) text.erase(pos, 1), lowered.erase(pos, 1);
+            pos--;
+        }
+        return found;
+    }
+
+    bool fits_scene(const std::string& scene, const std::string& ask, const std::string& reply) {
+        if (reply.size() < 100) return false;
+        string scene_words = words_of(scene), chat_words = words_of(ask + " " + reply);
+        int shared_words = 0;
+        for (size_t word_start = 1, word_end; (word_end = scene_words.find(' ', word_start)) != string::npos; word_start = word_end + 1) {
+            string word = scene_words.substr(word_start, word_end - word_start);
+            if (word.size() < 4) continue;
+            if (has_any(" " + word + " ", "with|from|that|this|over|under|into|near|behind|beside|while|their|there|where|soft|light|scene|view|image|picture|photo|background|showing|standing"))
+                continue;
+            if (chat_words.find(" " + word.substr(0, 5)) != string::npos && ++shared_words == 2) return true;
+        }
+        return false;
+    }
+
+    bool chat_is_sexual = false;
+}
 return false;
 }
-    
-  
   return scene_is_sexual && has_any(scene_words, vague);
 }
 
