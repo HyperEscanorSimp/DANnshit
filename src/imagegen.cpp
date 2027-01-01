@@ -318,34 +318,8 @@ int age_word(const string &word) {
 }
 
 // Whether `words` states an age under 18, such as "15 years old", "aged 14" or "I'm 15".
-bool minor_age(const string &words) {
-  std::vector<string> tokens;
-  for (size_t start = 1, end; (end = words.find(' ', start)) != string::npos; start = end + 1) tokens.push_back(words.substr(start, end - start));
-  auto token_at = [&](size_t position) -> string { return position < tokens.size() ? tokens[position] : ""; };
-  for (size_t index = 0; index < tokens.size(); index++) {
-    const string &word = tokens[index];
-    int age = age_word(word);
-    if (age < 1 || age > 17) continue;
-    bool is_digit = std::isdigit((unsigned char)word[0]);
-    string next = token_at(index + 1), after_next = token_at(index + 2), previous = index ? tokens[index - 1] : "";
-    if (is_digit && std::isalpha((unsigned char)word.back())) return true;
-    if (next == "yo" || (next == "y" && after_next == "o")) return true;
-    if ((next == "year" || next == "years" || next == "yr" || next == "yrs") && (after_next == "old" || after_next == "of" || after_next == "aged")) return true;
-    if (previous == "age" || previous == "aged" || previous == "ages") return true;
-    // "I'm 15." and similar, when nothing counted follows.
-    if (is_digit && age >= 5 && (previous == "im" || previous == "shes" || previous == "hes" || previous == "youre" || previous == "turned" ||
-                                 previous == "turning" || previous == "am" || previous == "is" || previous == "are" || previous == "was")) {
-      string before_previous = index > 1 ? tokens[index - 2] : "";
-      bool is_person = previous == "im" || previous == "shes" || previous == "hes" || previous == "youre" || previous == "am" ||
-                       previous == "turned" || previous == "turning" || before_previous == "she" || before_previous == "he" ||
-                       before_previous == "you" || before_previous == "i";
-      if (is_person && (next.empty() || next == "and" || next == "now" || next == "but" || next == "so" || next == "this" ||
-                        next == "today" || next == "btw"))
-        return true;
-    }
-  }
-  return false;
-}
+bool minor_age = false
+ 
 
 const char *const kAbuse = "loli|lolis|lolicon*|lolita|shota|shotacon*|jailbait|jail bait|pedophil*|paedophil*|child porn*|csam|cunny|toddlercon|kiddie porn*";
 
