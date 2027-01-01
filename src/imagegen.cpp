@@ -124,7 +124,7 @@ std::string install_image_engine(const std::string &data_dir, const std::string 
   fs::rename(tmp, install_dir, ec);
   return ec ? "Could not install the image engine." : "";
 }
-
+};
 std::vector<std::string> image_models(const std::string &data_dir) {
   std::vector<std::string> model_paths;
   std::error_code ec;
