@@ -83,6 +83,7 @@ static void add_vc_runtime(const std::string &data_dir, const std::string &dir) 
       fs::remove_all(tmp, ec);
       return;
     }
+  }
   for (const char *dll : dlls) fs::copy_file(from + "/" + dll, dir + "/" + dll, fs::copy_options::overwrite_existing, ec);
   if (fetched) fs::remove_all(tmp, ec);
 }
