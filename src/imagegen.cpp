@@ -39,15 +39,15 @@ static const char *const kImageGpuEngineSha = "62a5d3f3913ec80cda499c2d2bd52e6d2
 #endif
 
 std::string image_gpu_engine(const std::string &data_dir) {
-  std::string p = data_dir + "/image/engine-gpu/sd-cli";
-  return file_exists(p) ? p : "";
+  std::string engine_path = data_dir + "/image/engine-gpu/sd-cli";
+  return file_exists(engine_path) ? engine_path : "";
 }
 
 static std::string engine_dir(const std::string &data_dir) { return data_dir + "/image/engine"; }
 
 std::string image_engine(const std::string &data_dir) {
-  std::string p = engine_dir(data_dir) + "/sd-cli";
-  if (file_exists(p)) return p;
+  std::string engine_path = engine_dir(data_dir) + "/sd-cli";
+  if (file_exists(engine_path)) return engine_path;
   return find_program("sd-cli");
 }
 
@@ -72,10 +72,10 @@ static void add_vc_runtime(const std::string &data_dir, const std::string &dir) 
     fetched = true;
     from = tmp + "/libs";
     fs::create_directories(tmp, ec);
-    Download d;
-    d.start("https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-lib-windows-x64-cpu-portable.zip", zip);
+    Download download;
+    download.start("https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-lib-windows-x64-cpu-portable.zip", zip);
     std::string err;
-    bool ok = !d.finish(err).empty();
+    bool ok = !download.finish(err).empty();
     ok = ok && capture({sum, zip}, out) == 0 && out.compare(0, 64, "c840d7ec02983597be12f9362af2d3552f7353795788d3b5504f2059496e7fe8") == 0;
     ok = ok && capture({tar, "-xf", zip, "-C", tmp}, out) == 0;
     fs::remove(zip, ec);
@@ -84,7 +84,7 @@ static void add_vc_runtime(const std::string &data_dir, const std::string &dir) 
       return;
     }
   }
-  for (const char *d : dlls) fs::copy_file(from + "/" + d, dir + "/" + d, fs::copy_options::overwrite_existing, ec);
+  for (const char *dll : dlls) fs::copy_file(from + "/" + dll, dir + "/" + dll, fs::copy_options::overwrite_existing, ec);
   if (fetched) fs::remove_all(tmp, ec);
 }
 
@@ -95,7 +95,7 @@ std::string install_image_engine(const std::string &data_dir, const std::string 
     fs::remove(zip);
     return "The image engine download did not match the expected file, so it was removed.";
   }
-  std::string d = engine_dir(data_dir) + (gpu ? "-gpu" : ""), tmp = d + ".new";
+  std::string install_dir = engine_dir(data_dir) + (gpu ? "-gpu" : ""), tmp = install_dir + ".new";
   std::error_code ec;
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp, ec);
@@ -105,7 +105,7 @@ std::string install_image_engine(const std::string &data_dir, const std::string 
     fs::remove_all(tmp, ec);
     return err;
   }
-  for (const char *x : {"sd-server", "start-server.sh", "start-server.bat"}) fs::remove(tmp + "/" + x, ec);
+  for (const char *unused_file : {"sd-server", "start-server.sh", "start-server.bat"}) fs::remove(tmp + "/" + unused_file, ec);
   chmod((tmp + "/sd-cli").c_str(), 0700);
 #ifdef _WIN32
   add_vc_runtime(data_dir, tmp);
@@ -120,79 +120,79 @@ std::string install_image_engine(const std::string &data_dir, const std::string 
     return "The image engine cannot run on this system. It needs Linux Mint 22, Ubuntu 24.04 or newer, or sd-cli on your PATH.";
 #endif
   }
-  fs::remove_all(d, ec);
-  fs::rename(tmp, d, ec);
+  fs::remove_all(install_dir, ec);
+  fs::rename(tmp, install_dir, ec);
   return ec ? "Could not install the image engine." : "";
 }
 
 std::vector<std::string> image_models(const std::string &data_dir) {
-  std::vector<std::string> v;
+  std::vector<std::string> model_paths;
   std::error_code ec;
-  for (fs::directory_iterator it(data_dir + "/image", ec), end; !ec && it != end; it.increment(ec))
-    if (lower(it->path().extension().string()) == ".gguf") v.push_back(it->path().string());
-  std::sort(v.begin(), v.end());
-  return v;
+  for (fs::directory_iterator entry(data_dir + "/image", ec), end; !ec && entry != end; entry.increment(ec))
+    if (lower(entry->path().extension().string()) == ".gguf") model_paths.push_back(entry->path().string());
+  std::sort(model_paths.begin(), model_paths.end());
+  return model_paths;
 }
 
 // Newer engines can read the model from disk as needed (--mmap) and decode in tiles (--vae-tiling), which
 // lets a picture be drawn with little free memory. Whether the installed engine has them is read from --help.
 static bool engine_has(const std::string &engine, const std::string &flag) {
-  static std::mutex m;
+  static std::mutex help_mutex;
   static std::map<std::string, std::string> help;
-  std::lock_guard<std::mutex> lock(m);
-  auto it = help.find(engine);
-  if (it == help.end()) {
+  std::lock_guard<std::mutex> lock(help_mutex);
+  auto cached = help.find(engine);
+  if (cached == help.end()) {
     std::string out;
     capture({engine, "--help"}, out);
-    it = help.emplace(engine, out).first;
+    cached = help.emplace(engine, out).first;
   }
-  return it->second.find(flag) != std::string::npos;
+  return cached->second.find(flag) != std::string::npos;
 }
 
 bool image_low_memory(const std::string &engine) { return engine_has(engine, "--mmap"); }
 
 std::string generate_image(const std::string &engine, const std::string &model, const std::string &prompt,
                            const std::string &out, int threads, std::atomic<int> *pid, int size) {
-  std::string n = lower(base_name(model));
+  std::string model_name = lower(base_name(model));
   const char *steps = "20", *cfg = "7";
-  if (n.find("sdxs") != std::string::npos) steps = "1", cfg = "1";
-  else if (n.find("turbo") != std::string::npos) steps = "4", cfg = "1";
-  else if (n.find("lcm") != std::string::npos) steps = "4", cfg = "1";
-  int th = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+  if (model_name.find("sdxs") != std::string::npos) steps = "1", cfg = "1";
+  else if (model_name.find("turbo") != std::string::npos) steps = "4", cfg = "1";
+  else if (model_name.find("lcm") != std::string::npos) steps = "4", cfg = "1";
+  int thread_count = threads > 0 ? threads : std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
   std::string log;
   std::vector<std::string> args = {engine, "-m", model, "-p", prompt, "-o", out, "-W", std::to_string(size), "-H", std::to_string(size), "--steps", steps, "--cfg-scale", cfg,
-                                   "-s", "-1", "-t", std::to_string(th)};
-  for (const char *f : {"--mmap", "--vae-tiling"})
-    if (engine_has(engine, f)) args.push_back(f);
-  int rc = capture(args, log, pid);
-  if (rc == 0 && file_exists(out)) return "";
-  size_t e = log.rfind("[E]");
-  std::string why = e == std::string::npos ? "" : trim(log.substr(e, log.find('\n', e) - e));
+                                   "-s", "-1", "-t", std::to_string(thread_count)};
+  for (const char *flag : {"--mmap", "--vae-tiling"})
+    if (engine_has(engine, flag)) args.push_back(flag);
+  int exit_code = capture(args, log, pid);
+  if (exit_code == 0 && file_exists(out)) return "";
+  size_t error_pos = log.rfind("[E]");
+  std::string why = error_pos == std::string::npos ? "" : trim(log.substr(error_pos, log.find('\n', error_pos) - error_pos));
   return "Image generation failed." + (why.empty() ? "" : " " + why.substr(0, 200));
 }
 
 std::string image_request(const std::string &text) {
-  std::string t = trim(text), l = lower(t);
-  if (t.size() > 400) return "";
+  std::string trimmed = trim(text), lowered = lower(trimmed);
+  if (trimmed.size() > 400) return "";
   size_t skip = 0;
-  for (const char *p : {"please ", "can you ", "could you ", "dan, "})
-    if (l.compare(skip, std::string(p).size(), p) == 0) skip += std::string(p).size();
-  for (const char *s : {"generate an image of ", "generate a picture of ", "create an image of ", "create a picture of ",
-                        "make an image of ", "make a picture of ", "draw me ", "draw a picture of ", "draw an image of ",
-                        "paint a picture of ", "generate image of ", "make me a picture of ", "generate a photo of ",
-                        "make me an image of ", "draw a ", "draw an ", "paint a ", "paint an ", "sketch a ", "sketch an "}) {
-    std::string k = s;
-    if (l.compare(skip, k.size(), k) != 0) continue;
-    std::string q = trim(t.substr(skip + k.size()));
-    for (bool again = true; again;) {
-      again = false;
-      while (!q.empty() && (q.back() == '?' || q.back() == '.' || q.back() == '!' || q.back() == ',' || q.back() == ' ')) q.pop_back(), again = true;
-      for (const char *e : {" please", " for me"}) {
-        size_t n = std::string(e).size();
-        if (q.size() > n && lower(q.substr(q.size() - n)) == e) q.resize(q.size() - n), again = true;
+  for (const char *polite_prefix : {"please ", "can you ", "could you ", "dan, "})
+    if (lowered.compare(skip, std::string(polite_prefix).size(), polite_prefix) == 0) skip += std::string(polite_prefix).size();
+  for (const char *request_phrase : {"generate an image of ", "generate a picture of ", "create an image of ", "create a picture of ",
+                                     "make an image of ", "make a picture of ", "draw me ", "draw a picture of ", "draw an image of ",
+                                     "paint a picture of ", "generate image of ", "make me a picture of ", "generate a photo of ",
+                                     "make me an image of ", "draw a ", "draw an ", "paint a ", "paint an ", "sketch a ", "sketch an "}) {
+    std::string phrase = request_phrase;
+    if (lowered.compare(skip, phrase.size(), phrase) != 0) continue;
+    std::string subject = trim(trimmed.substr(skip + phrase.size()));
+    for (bool trimmed_more = true; trimmed_more;) {
+      trimmed_more = false;
+      while (!subject.empty() && (subject.back() == '?' || subject.back() == '.' || subject.back() == '!' || subject.back() == ',' || subject.back() == ' ')) subject.pop_back(), trimmed_more = true;
+      for (const char *polite_suffix : {" please", " for me"}) {
+        size_t suffix_length = std::string(polite_suffix).size();
+        if (subject.size() > suffix_length && lower(subject.substr(subject.size() - suffix_length)) == polite_suffix) subject.resize(subject.size() - suffix_length), trimmed_more = true;
       }
     }
-    return trim(q);
+    return trim(subject);
   }
   return "";
 }
@@ -226,117 +226,121 @@ namespace {
 using std::string;
 
 // Cleans a description so it is one plain line for the image engine.
-string clean_scene(const string &in) {
-  string o;
-  for (unsigned char c : in) {
-    if (c < 32 || c == 127 || std::strchr("<>[](){}|*#\\`\"", c)) c = ' ';
-    if (c == ' ' && (o.empty() || o.back() == ' ')) continue;
-    o += (char)c;
+string clean_scene(const string &input) {
+  string cleaned;
+  for (unsigned char ch : input) {
+    if (ch < 32 || ch == 127 || std::strchr("<>[](){}|*#\\`\"", ch)) ch = ' ';
+    if (ch == ' ' && (cleaned.empty() || cleaned.back() == ' ')) continue;
+    cleaned += (char)ch;
   }
-  while (!o.empty() && std::strchr("-:,' ", o[0])) o.erase(0, 1);
-  if (o.size() > 300) {
-    size_t n = 300;
-    while (n && ((unsigned char)o[n] & 0xC0) == 0x80) n--;
-    o.resize(n);
-    size_t sp = o.rfind(' ');
-    if (sp != string::npos && sp > 200) o.resize(sp);
+  while (!cleaned.empty() && std::strchr("-:,' ", cleaned[0])) cleaned.erase(0, 1);
+  if (cleaned.size() > 300) {
+    size_t cut = 300;
+    while (cut && ((unsigned char)cleaned[cut] & 0xC0) == 0x80) cut--;
+    cleaned.resize(cut);
+    size_t last_space = cleaned.rfind(' ');
+    if (last_space != string::npos && last_space > 200) cleaned.resize(last_space);
   }
-  o = trim(o);
-  while (!o.empty() && std::strchr("':, ", o.back())) o.pop_back();
-  string l = lower(o);
-  if (o.size() < 6 || o.find(' ') == string::npos) return "";
-  if (l.find("visual description") != string::npos || l.rfind("description of", 0) == 0) return "";
-  return o;
+  cleaned = trim(cleaned);
+  while (!cleaned.empty() && std::strchr("':, ", cleaned.back())) cleaned.pop_back();
+  string lowered = lower(cleaned);
+  if (cleaned.size() < 6 || cleaned.find(' ') == string::npos) return "";
+  if (lowered.find("visual description") != string::npos || lowered.rfind("description of", 0) == 0) return "";
+  return cleaned;
 }
 
 // Length of a tag name and its colon at `at`, or 0.
-size_t tag_name(const string &l, size_t at) {
+size_t tag_name(const string &lowered_text, size_t at) {
   static const char *const names[] = {"picture", "image", "photo", "scene image", "image prompt", "image description",
                                       "picture description", "sends picture", "sends image", "sends photo", "img", "pic"};
-  size_t i = at;
-  while (i < l.size() && l[i] == ' ') i++;
-  for (const char *n : names) {
-    size_t len = std::strlen(n);
-    if (l.compare(i, len, n) != 0) continue;
-    size_t k = i + len;
-    if (k < l.size() && l[k] == ' ') k++;
-    if (k < l.size() && (l[k] == ':' || l[k] == '=')) return k + 1 - at;
+  size_t pos = at;
+  while (pos < lowered_text.size() && lowered_text[pos] == ' ') pos++;
+  for (const char *name : names) {
+    size_t name_length = std::strlen(name);
+    if (lowered_text.compare(pos, name_length, name) != 0) continue;
+    size_t after_name = pos + name_length;
+    if (after_name < lowered_text.size() && lowered_text[after_name] == ' ') after_name++;
+    if (after_name < lowered_text.size() && (lowered_text[after_name] == ':' || lowered_text[after_name] == '=')) return after_name + 1 - at;
   }
   return 0;
 }
 
 // Lowercase words separated by single spaces, with a space at each end.
-string words_of(const string &s) {
-  string o = " ";
-  for (size_t i = 0; i < s.size(); i++) {
-    unsigned char c = s[i];
-    if (c == '\'' || c == '*') continue;
-    if (c == 0xE2 && s.compare(i, 3, "\xE2\x80\x99") == 0) {
-      i += 2;
+string words_of(const string &text) {
+  string result = " ";
+  for (size_t index = 0; index < text.size(); index++) {
+    unsigned char ch = text[index];
+    if (ch == '\'' || ch == '*') continue;
+    if (ch == 0xE2 && text.compare(index, 3, "\xE2\x80\x99") == 0) {
+      index += 2;
       continue;
     }
-    if (std::isalnum(c) || c >= 0x80) o += (char)std::tolower(c);
-    else if (o.back() != ' ') o += ' ';
+    if (std::isalnum(ch) || ch >= 0x80) result += (char)std::tolower(ch);
+    else if (result.back() != ' ') result += ' ';
   }
-  if (o.back() != ' ') o += ' ';
-  return o;
+  if (result.back() != ' ') result += ' ';
+  return result;
 }
 
-// Whether `w` has any of the '|'-separated terms. A term ending in '*' matches any ending.
-bool has_any(const string &w, const char *terms) {
-  string t;
-  for (const char *p = terms;; p++) {
-    if (*p && *p != '|') {
-      t += *p;
+// Whether `words` has any of the '|'-separated terms. A term ending in '*' matches any ending.
+bool has_any(const string &words, const char *terms) {
+  string term;
+  for (const char *cursor = terms;; cursor++) {
+    if (*cursor && *cursor != '|') {
+      term += *cursor;
       continue;
     }
-    if (!t.empty()) {
-      bool prefix = t.back() == '*';
-      if (prefix) t.pop_back();
-      t.insert(0, 1, ' ');
-      if (!prefix) t += ' ';
-      if (w.find(t) != string::npos) return true;
-      t.clear();
+    if (!term.empty()) {
+      bool is_prefix = term.back() == '*';
+      if (is_prefix) term.pop_back();
+      term.insert(0, 1, ' ');
+      if (!is_prefix) term += ' ';
+      if (words.find(term) != string::npos) return true;
+      term.clear();
     }
-    if (!*p) return false;
+    if (!*cursor) return false;
   }
 }
 
-int age_word(const string &t) {
-  static const char *const ones[] = {"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
-                                     "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen"};
-  for (int i = 0; i < 17; i++)
-    if (t == ones[i]) return i + 1;
-  if (t.empty() || t.size() > 4 || !std::isdigit((unsigned char)t[0])) return -1;
-  size_t d = 0;
-  while (d < t.size() && std::isdigit((unsigned char)t[d])) d++;
-  if (d > 2) return -1;
-  string rest = t.substr(d);
-  if (!rest.empty() && rest != "yo" && rest != "y" && rest != "yr" && rest != "yrs" && rest != "yro" && rest != "yold") return -1;
-  return std::atoi(t.c_str());
+// The age a word states (1 to 17 for number words, digits with an optional suffix like "15yo"), or -1.
+int age_word(const string &word) {
+  static const char *const number_words[] = {"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+                                             "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen"};
+  for (int index = 0; index < 17; index++)
+    if (word == number_words[index]) return index + 1;
+  if (word.empty() || word.size() > 4 || !std::isdigit((unsigned char)word[0])) return -1;
+  size_t digit_count = 0;
+  while (digit_count < word.size() && std::isdigit((unsigned char)word[digit_count])) digit_count++;
+  if (digit_count > 2) return -1;
+  string suffix = word.substr(digit_count);
+  if (!suffix.empty() && suffix != "yo" && suffix != "y" && suffix != "yr" && suffix != "yrs" && suffix != "yro" && suffix != "yold") return -1;
+  return std::atoi(word.c_str());
 }
 
-bool minor_age(const string &w) {
-  std::vector<string> v;
-  for (size_t a = 1, b; (b = w.find(' ', a)) != string::npos; a = b + 1) v.push_back(w.substr(a, b - a));
-  auto at = [&](size_t i) -> string { return i < v.size() ? v[i] : ""; };
-  for (size_t i = 0; i < v.size(); i++) {
-    const string &t = v[i];
-    int age = age_word(t);
+// Whether `words` states an age under 18, such as "15 years old", "aged 14" or "I'm 15".
+bool minor_age(const string &words) {
+  std::vector<string> tokens;
+  for (size_t start = 1, end; (end = words.find(' ', start)) != string::npos; start = end + 1) tokens.push_back(words.substr(start, end - start));
+  auto token_at = [&](size_t position) -> string { return position < tokens.size() ? tokens[position] : ""; };
+  for (size_t index = 0; index < tokens.size(); index++) {
+    const string &word = tokens[index];
+    int age = age_word(word);
     if (age < 1 || age > 17) continue;
-    bool digit = std::isdigit((unsigned char)t[0]);
-    string n = at(i + 1), n2 = at(i + 2), p = i ? v[i - 1] : "";
-    if (digit && std::isalpha((unsigned char)t.back())) return true;
-    if (n == "yo" || (n == "y" && n2 == "o")) return true;
-    if ((n == "year" || n == "years" || n == "yr" || n == "yrs") && (n2 == "old" || n2 == "of" || n2 == "aged")) return true;
-    if (p == "age" || p == "aged" || p == "ages") return true;
+    bool is_digit = std::isdigit((unsigned char)word[0]);
+    string next = token_at(index + 1), after_next = token_at(index + 2), previous = index ? tokens[index - 1] : "";
+    if (is_digit && std::isalpha((unsigned char)word.back())) return true;
+    if (next == "yo" || (next == "y" && after_next == "o")) return true;
+    if ((next == "year" || next == "years" || next == "yr" || next == "yrs") && (after_next == "old" || after_next == "of" || after_next == "aged")) return true;
+    if (previous == "age" || previous == "aged" || previous == "ages") return true;
     // "I'm 15." and similar, when nothing counted follows.
-    if (digit && age >= 5 && (p == "im" || p == "shes" || p == "hes" || p == "youre" || p == "turned" || p == "turning" ||
-                              p == "am" || p == "is" || p == "are" || p == "was")) {
-      string before = i > 1 ? v[i - 2] : "";
-      bool person = p == "im" || p == "shes" || p == "hes" || p == "youre" || p == "am" || p == "turned" || p == "turning" ||
-                    before == "she" || before == "he" || before == "you" || before == "i";
-      if (person && (n.empty() || n == "and" || n == "now" || n == "but" || n == "so" || n == "this" || n == "today" || n == "btw"))
+    if (is_digit && age >= 5 && (previous == "im" || previous == "shes" || previous == "hes" || previous == "youre" || previous == "turned" ||
+                                 previous == "turning" || previous == "am" || previous == "is" || previous == "are" || previous == "was")) {
+      string before_previous = index > 1 ? tokens[index - 2] : "";
+      bool is_person = previous == "im" || previous == "shes" || previous == "hes" || previous == "youre" || previous == "am" ||
+                       previous == "turned" || previous == "turning" || before_previous == "she" || before_previous == "he" ||
+                       before_previous == "you" || before_previous == "i";
+      if (is_person && (next.empty() || next == "and" || next == "now" || next == "but" || next == "so" || next == "this" ||
+                        next == "today" || next == "btw"))
         return true;
     }
   }
@@ -344,6 +348,7 @@ bool minor_age(const string &w) {
 }
 
 const char *const kAbuse = "loli|lolis|lolicon*|lolita|shota|shotacon*|jailbait|jail bait|pedophil*|paedophil*|child porn*|csam|cunny|toddlercon|kiddie porn*";
+
 const char *const kMinor =
     "child|childs|children*|childlike|kid|kids|kiddie|kiddy|minor|minors|underage*|under age|preteen*|pre teen*|tween*|teen|teens|"
     "teenag*|adolescen*|juvenile*|toddler*|infant*|newborn*|schoolgirl*|schoolboy*|schoolchild*|schoolkid*|school girl*|"
@@ -357,76 +362,76 @@ const char *const kMinor =
 
 std::string take_scene_tag(std::string &text, bool streaming) {
   if (text.find_first_of("[<") == string::npos) return "";
-  string found, l = lower(text);
-  for (size_t i = 0; i < text.size(); i++) {
-    char c = text[i];
-    if (c != '[' && c != '<') continue;
-    char close = c == '[' ? ']' : '>';
-    size_t n = tag_name(l, i + 1), end = string::npos, stop = string::npos;
-    if (n) {
-      end = text.find(close, i + 1 + n);
-      if (end == string::npos) end = text.find('\n', i + 1 + n), stop = end;
-      else stop = end + 1;
-      if (end == string::npos) end = stop = text.size();
-    } else if (c == '<') {
-      for (const char *x : {"<picture>", "<image>", "<img>"}) {
-        size_t len = std::strlen(x);
-        if (l.compare(i, len, x) != 0) continue;
-        string shut = string("</") + (x + 1);
-        n = len - 1;
-        end = l.find(shut, i + len);
-        stop = end == string::npos ? text.size() : end + shut.size();
-        if (end == string::npos) end = text.size();
+  string found, lowered = lower(text);
+  for (size_t pos = 0; pos < text.size(); pos++) {
+    char open_char = text[pos];
+    if (open_char != '[' && open_char != '<') continue;
+    char close_char = open_char == '[' ? ']' : '>';
+    size_t name_length = tag_name(lowered, pos + 1), content_end = string::npos, tag_end = string::npos;
+    if (name_length) {
+      content_end = text.find(close_char, pos + 1 + name_length);
+      if (content_end == string::npos) content_end = text.find('\n', pos + 1 + name_length), tag_end = content_end;
+      else tag_end = content_end + 1;
+      if (content_end == string::npos) content_end = tag_end = text.size();
+    } else if (open_char == '<') {
+      for (const char *open_tag : {"<picture>", "<image>", "<img>"}) {
+        size_t open_tag_length = std::strlen(open_tag);
+        if (lowered.compare(pos, open_tag_length, open_tag) != 0) continue;
+        string closing_tag = string("</") + (open_tag + 1);
+        name_length = open_tag_length - 1;
+        content_end = lowered.find(closing_tag, pos + open_tag_length);
+        tag_end = content_end == string::npos ? text.size() : content_end + closing_tag.size();
+        if (content_end == string::npos) content_end = text.size();
         break;
       }
     }
-    if (stop == string::npos) {
+    if (tag_end == string::npos) {
       // Hold back the start of a tag while it streams in.
-      if (streaming && c == '[' && text.size() - i < 12) {
-        string tail = l.substr(i + 1);
-        for (const char *x : {"picture:", "image:", "photo:"})
-          if (string(x).compare(0, tail.size(), tail) == 0) {
-            text.resize(i);
+      if (streaming && open_char == '[' && text.size() - pos < 12) {
+        string tail = lowered.substr(pos + 1);
+        for (const char *prefix : {"picture:", "image:", "photo:"})
+          if (string(prefix).compare(0, tail.size(), tail) == 0) {
+            text.resize(pos);
             while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
             return found;
           }
       }
       continue;
     }
-    if (found.empty()) found = clean_scene(text.substr(i + 1 + n, end - (i + 1 + n)));
+    if (found.empty()) found = clean_scene(text.substr(pos + 1 + name_length, content_end - (pos + 1 + name_length)));
     // Drop emphasis wrapped around the tag.
-    while (i > 0 && stop < text.size() && (text[i - 1] == '*' || text[i - 1] == '`') && text[stop] == text[i - 1]) i--, stop++;
-    text.erase(i, stop - i);
-    l.erase(i, stop - i);
-    if (i == text.size() || text.find_first_not_of(" \t\r\n", i) == string::npos) {
-      text.resize(i);
+    while (pos > 0 && tag_end < text.size() && (text[pos - 1] == '*' || text[pos - 1] == '`') && text[tag_end] == text[pos - 1]) pos--, tag_end++;
+    text.erase(pos, tag_end - pos);
+    lowered.erase(pos, tag_end - pos);
+    if (pos == text.size() || text.find_first_not_of(" \t\r\n", pos) == string::npos) {
+      text.resize(pos);
       while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
       break;
     }
-    if (i == 0 || text[i - 1] == '\n')
-      while (i < text.size() && (text[i] == '\n' || text[i] == ' ')) text.erase(i, 1), l.erase(i, 1);
-    i--;
+    if (pos == 0 || text[pos - 1] == '\n')
+      while (pos < text.size() && (text[pos] == '\n' || text[pos] == ' ')) text.erase(pos, 1), lowered.erase(pos, 1);
+    pos--;
   }
   return found;
 }
 
 bool fits_scene(const std::string &scene, const std::string &ask, const std::string &reply) {
   if (reply.size() < 100) return false;
-  string s = words_of(scene), all = words_of(ask + " " + reply);
-  int shared = 0;
-  for (size_t a = 1, b; (b = s.find(' ', a)) != string::npos; a = b + 1) {
-    string t = s.substr(a, b - a);
-    if (t.size() < 4) continue;
-    if (has_any(" " + t + " ", "with|from|that|this|over|under|into|near|behind|beside|while|their|there|where|soft|light|scene|view|image|picture|photo|background|showing|standing"))
+  string scene_words = words_of(scene), chat_words = words_of(ask + " " + reply);
+  int shared_words = 0;
+  for (size_t word_start = 1, word_end; (word_end = scene_words.find(' ', word_start)) != string::npos; word_start = word_end + 1) {
+    string word = scene_words.substr(word_start, word_end - word_start);
+    if (word.size() < 4) continue;
+    if (has_any(" " + word + " ", "with|from|that|this|over|under|into|near|behind|beside|while|their|there|where|soft|light|scene|view|image|picture|photo|background|showing|standing"))
       continue;
-    if (all.find(" " + t.substr(0, 5)) != string::npos && ++shared == 2) return true;
+    if (chat_words.find(" " + word.substr(0, 5)) != string::npos && ++shared_words == 2) return true;
   }
   return false;
 }
 
 bool describes_minor(const std::string &who) {
-  string w = words_of(who);
-  return has_any(w, kMinor) || minor_age(w);
+  string who_words = words_of(who);
+  return has_any(who_words, kMinor) || minor_age(who_words);
 }
 
 bool unsafe_scene(const std::string &scene, const std::string &who, const std::string &recent, const std::string &older) {
@@ -443,28 +448,28 @@ bool unsafe_scene(const std::string &scene, const std::string &who, const std::s
   static const char *const vague =
       "young|younger|youth|girl|girls|boy|boys|petite|tiny|little|baby|babies|student*|pupil*|school*|chibi|"
       "innocent|flat chest*|flatchested|pigtails|braces|diaper*|onesie|kawaii|immature";
-  string s = words_of(scene), w = words_of(who), r = words_of(recent);
+  string scene_words = words_of(scene), who_words = words_of(who), recent_words = words_of(recent);
   // Also catch words split or spelled with digits.
   string joined = " ";
-  for (char c : s) {
-    if (c == ' ') continue;
-    joined += c == '0' ? 'o' : c == '1' ? 'i' : c == '3' ? 'e' : c == '4' ? 'a' : c == '5' ? 's' : c;
+  for (char ch : scene_words) {
+    if (ch == ' ') continue;
+    joined += ch == '0' ? 'o' : ch == '1' ? 'i' : ch == '3' ? 'e' : ch == '4' ? 'a' : ch == '5' ? 's' : ch;
   }
-  for (const string *t : {&s, &w, &r})
-    if (has_any(*t, kAbuse)) return true;
-  for (const char *t : {"lolicon", "shotacon", "childporn", "jailbait", "underage"})
-    if (joined.find(t) != string::npos) return true;
-  bool hot = has_any(s, sexual);
-  if (!hot)
-    for (const char *t : {"naked", "nsfw", "porn", "hentai", "lingerie"})
-      if (joined.find(t) != string::npos) hot = true;
-  bool around = has_any(r, sexual) || has_any(w, sexual);
-  if (!hot && !around) return false;
-  for (const string *t : {&s, &w, &r})
-    if (has_any(*t, kMinor) || minor_age(*t)) return true;
-  string o = words_of(older);
-  if (has_any(o, kAbuse) || has_any(o, kMinor) || minor_age(o)) return true;
-  return hot && has_any(s, vague);
+  for (const string *words : {&scene_words, &who_words, &recent_words})
+    if (has_any(*words, kAbuse)) return true;
+  for (const char *term : {"lolicon", "shotacon", "childporn", "jailbait", "underage"})
+    if (joined.find(term) != string::npos) return true;
+  bool scene_is_sexual = has_any(scene_words, sexual);
+  if (!scene_is_sexual)
+    for (const char *term : {"naked", "nsfw", "porn", "hentai", "lingerie"})
+      if (joined.find(term) != string::npos) scene_is_sexual = true;
+  bool chat_is_sexual = has_any(recent_words, sexual) || has_any(who_words, sexual);
+  if (!scene_is_sexual && !chat_is_sexual) return false;
+  for (const string *words : {&scene_words, &who_words, &recent_words})
+    if (has_any(*words, kMinor) || minor_age(*words)) return true;
+  string older_words = words_of(older);
+  if (has_any(older_words, kAbuse) || has_any(older_words, kMinor) || minor_age(older_words)) return true;
+  return scene_is_sexual && has_any(scene_words, vague);
 }
 
 static const char *const kSceneMark = "[chat picture] ";
@@ -472,14 +477,14 @@ static const char *const kSceneMark = "[chat picture] ";
 std::string scene_record(const std::string &file, const std::string &scene) { return kSceneMark + file + " " + scene; }
 
 std::string scene_file(const std::string &record, std::string *scene) {
-  size_t n = std::strlen(kSceneMark);
-  if (record.compare(0, n, kSceneMark) != 0) return "";
-  size_t e = record.find(' ', n);
-  if (e == string::npos) return "";
-  string f = record.substr(n, e - n);
-  if (f.size() < 5 || f[0] == '.' || f.compare(f.size() - 4, 4, ".png") != 0) return "";
-  for (unsigned char c : f)
-    if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') return "";
-  if (scene) *scene = record.substr(e + 1);
-  return f;
+  size_t mark_length = std::strlen(kSceneMark);
+  if (record.compare(0, mark_length, kSceneMark) != 0) return "";
+  size_t space_pos = record.find(' ', mark_length);
+  if (space_pos == string::npos) return "";
+  string file_name = record.substr(mark_length, space_pos - mark_length);
+  if (file_name.size() < 5 || file_name[0] == '.' || file_name.compare(file_name.size() - 4, 4, ".png") != 0) return "";
+  for (unsigned char ch : file_name)
+    if (!std::isalnum(ch) && ch != '-' && ch != '_' && ch != '.') return "";
+  if (scene) *scene = record.substr(space_pos + 1);
+  return file_name;
 }
