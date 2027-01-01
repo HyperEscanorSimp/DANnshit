@@ -2187,6 +2187,19 @@ struct App {
   bool job_stoppable = false;
   std::atomic<int> scraped{0};
   int scrape_most = 0;
+  double scrape_pace_s = -1;
+  int scrape_pace_done = 0;
+  const char *scrape_noun = "stories";
+
+  std::string scrape_status() {
+    int done = scraped.load();
+    double elapsed = std::max(0.0, (double)(time(nullptr) - job_since));
+    if (done > scrape_pace_done && done > 0 && elapsed > 0) {
+      scrape_pace_s = scrape_pace(scrape_pace_s, elapsed / done);
+      scrape_pace_done = done;
+    }
+    return scrape_progress(done, scrape_most, scrape_pace_s, scrape_noun);
+  }
 
   void cancel_job() {
     job_cancel = true;
@@ -5672,6 +5685,9 @@ struct App {
     auto found = std::make_shared<Scrape>();
     scraped = 0;
     scrape_most = most;
+    scrape_pace_s = -1;
+    scrape_pace_done = 0;
+    scrape_noun = "stories";
     run_job("finding up to " + std::to_string(most) + " stories...",
             [this, found, url, most, dir] {
               *found = scrape_site(url, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel, 1000, &scraped);
@@ -5679,6 +5695,7 @@ struct App {
             [this, found, name, dir] {
               if (!found->error.empty()) return notice(found->error);
               notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " story(ies).") +
+                     " in " + scrape_took(std::max(0.0, (double)(time(nullptr) - job_since))) + "." +
                      (found->skipped ? " Skipped " + std::to_string(found->skipped) + " whose story text could not be reached." : "") +
                      " Check the site's terms allow this use.");
               CustomAI now;
@@ -5701,11 +5718,17 @@ struct App {
     if (bad || urls.empty()) return notice("Usage: /custom epub " + c.name + " <download or page link>... [most books, 20 if left out]");
     std::string dir = store.data_dir + "/datasets/epub-" + random_hex(3), name = c.name;
     auto found = std::make_shared<Scrape>();
+    scraped = 0;
+    scrape_most = most;
+    scrape_pace_s = -1;
+    scrape_pace_done = 0;
+    scrape_noun = "books";
     run_job("downloading EPUB books...",
-            [this, found, urls, most, dir] { *found = scrape_epubs(urls, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel); },
+            [this, found, urls, most, dir] { *found = scrape_epubs(urls, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel, 1000, &scraped); },
             [this, found, name, dir] {
               if (!found->error.empty()) return notice(found->error);
-              notice("Downloaded " + std::to_string(found->data_files) + " book(s) to " + dir);
+              notice("Downloaded " + std::to_string(found->data_files) + " book(s) in " +
+                     scrape_took(std::max(0.0, (double)(time(nullptr) - job_since))) + " to " + dir);
               CustomAI now;
               if (customs.get(name, now)) add_dataset(now, dir);
             },
@@ -6809,6 +6832,7 @@ struct App {
       std::string status;
       LlmState st = llm->state();
       if (confirming) status = remote_confirming() ? "waiting for your confirmation" : "waiting for confirmation on the desktop";
+      else if (working && (job_status.rfind("finding", 0) == 0 || job_status.rfind("downloading EPUB", 0) == 0)) status = scrape_status();
       else if (working) status = "running action...";
       else if (task_id) status = "running task " + std::to_string(task_id) + " in the background" + (task_gen ? eta_text() : "");
       else if (active >= 0) {
@@ -8321,8 +8345,8 @@ struct App {
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
-    if (working && job_status.rfind("finding", 0) == 0)
-      status = "finding stories " + std::to_string(std::min(scraped.load(), scrape_most)) + "/" + std::to_string(scrape_most) + "...  (Esc to stop)";
+    if (working && (job_status.rfind("finding", 0) == 0 || job_status.rfind("downloading EPUB", 0) == 0))
+      status = scrape_status() + "  (Esc to stop)";
     if (working && job_status.rfind("drawing", 0) == 0) {
       long s = (long)(time(nullptr) - job_since);
       status += "  " + std::to_string(s / 60) + (s % 60 < 10 ? ":0" : ":") + std::to_string(s % 60);

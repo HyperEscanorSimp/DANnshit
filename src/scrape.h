@@ -33,8 +33,15 @@ Scrape scrape_site(const std::string &url, int max_stories, const std::string &d
 // Saves up to `max_files` EPUB books into `dir`, from direct download links or the EPUB links on pages.
 // Scrape::data_files counts the books.
 Scrape scrape_epubs(const std::vector<std::string> &urls, int max_files, const std::string &dir, const WebFetch &fetch,
-                    const std::atomic<bool> *cancel = nullptr, int delay_ms = 1000);
+                    const std::atomic<bool> *cancel = nullptr, int delay_ms = 1000, std::atomic<int> *saved = nullptr);
 
 // The https address a link on the page `base` points to, or "".
 std::string resolve_link(const std::string &base, std::string href);
 bool robots_allows(const std::string &robots, const std::string &path);
+
+// Mixes a new seconds-per-item sample into the running pace. `pace_s` is negative before the first sample.
+double scrape_pace(double pace_s, double sample_s);
+// Progress such as "Saved 4 of 20 stories, about 3 min left". `noun` is "stories" or "books".
+std::string scrape_progress(int done, int target, double pace_s, const char *noun);
+// A finished duration such as "45 s" or "2 min 10 s".
+std::string scrape_took(double seconds);
