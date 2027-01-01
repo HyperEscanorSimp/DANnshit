@@ -38,10 +38,10 @@ std::string take_scene_tag(std::string &text, bool streaming = false);
 // Whether an unasked picture fits: the reply describes enough and the picture shares something with the exchange.
 bool fits_scene(const std::string &scene, const std::string &ask, const std::string &reply);
 // Whether a description of someone says they are a child.
-bool describes_minor = false;
+bool describes_minor(const std::string &text);
 // Whether a picture must not be drawn because it could sexualize a minor.
 // `who` describes the people in the chat, `recent` is the latest exchange and `older` the chat before it.
-bool unsafe_scene = false;
+bool unsafe_scene(const std::string &scene, const std::string &who, const std::string &recent, const std::string &older = "");
 // The history text for a picture, and its parts. `file` is "" for any other text.
 std::string scene_record(const std::string &file, const std::string &scene);
 std::string scene_file(const std::string &record, std::string *scene = nullptr);

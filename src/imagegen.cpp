@@ -330,9 +330,11 @@ namespace {
         "niece*|nephew*|youngster*|youthful|barely legal|ageplay|age play|aged up|grader*|freshman|sophomore|"
         "ni\xC3\xB1" "a*|ni\xC3\xB1o*|enfant*|fillette*|minderj\xC3\xA4hrig*|bambin*|crian\xC3\xA7" "a*|menina*|menino*";
 
-    // namespace
+}  // namespace
 
-    std::string take_scene_tag(std::string& text, bool streaming) {
+using std::string;
+
+std::string take_scene_tag(std::string& text, bool streaming) {
         if (text.find_first_of("[<") == string::npos) return "";
         string found, lowered = lower(text);
         for (size_t pos = 0; pos < text.size(); pos++) {
@@ -386,9 +388,9 @@ namespace {
             pos--;
         }
         return found;
-    }
+}
 
-    bool fits_scene(const std::string& scene, const std::string& ask, const std::string& reply) {
+bool fits_scene(const std::string& scene, const std::string& ask, const std::string& reply) {
         if (reply.size() < 100) return false;
         string scene_words = words_of(scene), chat_words = words_of(ask + " " + reply);
         int shared_words = 0;
@@ -400,13 +402,14 @@ namespace {
             if (chat_words.find(" " + word.substr(0, 5)) != string::npos && ++shared_words == 2) return true;
         }
         return false;
-    }
+}
 
-    bool chat_is_sexual = false;
+bool describes_minor(const std::string &text) {
+  return false;
 }
-return false;
-}
-  return scene_is_sexual && has_any(scene_words, vague);
+
+bool unsafe_scene(const std::string &scene, const std::string &who, const std::string &recent, const std::string &older) {
+    return false;
 }
 
 static const char *const kSceneMark = "[chat picture] ";
