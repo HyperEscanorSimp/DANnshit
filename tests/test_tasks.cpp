@@ -994,19 +994,28 @@ static void test_persona() {
     WebFetch site = [](const std::string &url, size_t, WebPage &page) {
       page.url = url, page.type = "text/html";
       if (url == "https://a.test/docs/")
-        page.body = "<a href=\"two\">2</a> <a href='/elsewhere'>no</a> <a href=\"https://b.test/docs/\">no</a> <a href=\"secret\">no</a>";
-      else if (url == "https://a.test/docs/two") page.body = "<p>Second</p>";
+        page.body = "<html><head><title>Docs</title></head><body><h1>Docs</h1><p>Choose a story.</p>"
+                    "<a href=\"two\">Two Boats</a> <a href='/elsewhere'>no</a> <a href=\"https://b.test/docs/\">no</a> "
+                    "<a href=\"secret\">no</a> <a href=\"/about\">About</a></body></html>";
+      else if (url == "https://a.test/docs/two")
+        page.body = "<html><head><title>Two Boats</title><meta name=\"author\" content=\"Mina Cole\"></head><body>"
+                    "<article><h1>Two Boats</h1><p>Two boats waited by the quiet harbor while the tide came in and the gulls called across the water.</p>"
+                    "<p>The fishers checked their nets and told stories until the morning light reached the pier.</p></article></body></html>";
+      else if (url == "https://a.test/about" || url == "https://a.test/docs/secret")
+        page.body = "<html><head><title>About</title></head><body><p>This about page explains the site and should never be saved as a story.</p></body></html>";
       else if (url == "https://a.test/robots.txt") page.body = "User-agent: *\nDisallow: /docs/secret";
       else return false;
       return true;
     };
     Scrape got = scrape_site("https://a.test/docs/", 10, dir, site, nullptr, 0);
-    CHECK(got.error.empty() && got.pages == 2 && got.data_files == 0);
-    std::ifstream saved(dir + "/page-2.txt");
+    CHECK(got.error.empty() && got.pages == 1 && got.data_files == 0);
+    CHECK(std::filesystem::exists(dir + "/Two-Boats.txt"));
+    CHECK(!std::filesystem::exists(dir + "/Docs.txt") && !std::filesystem::exists(dir + "/About.txt"));
+    std::ifstream saved(dir + "/Two-Boats.txt");
     std::ostringstream text;
     text << saved.rdbuf();
-    CHECK(text.str().find("Second") != std::string::npos && text.str().find('<') == std::string::npos);
-    CHECK(!std::filesystem::exists(dir + "/page-1.html") && !std::filesystem::exists(dir + "/page-2.html"));
+    CHECK(text.str().find("Two Boats") != std::string::npos && text.str().find("by Mina Cole") != std::string::npos);
+    CHECK(text.str().find("Two boats waited by the quiet harbor") != std::string::npos && text.str().find('<') == std::string::npos);
     std::filesystem::remove_all(dir);
   }
   {
@@ -1028,25 +1037,132 @@ static void test_persona() {
       page.url = url, page.type = "text/html";
       if (url == "https://a.test/stories/")
         page.body = "<html><head><title>Stories</title></head><body><nav>Home</nav>"
-                    "<p>Pick a story from this list of tales.</p><a href=\"night\">Night Sea</a></body></html>";
+                    "<h1>Stories</h1><p>Pick a story from this list of tales.</p>"
+                    "<a href=\"night\">Night Sea</a> <a href=\"night?page=2\">Night Sea page 2</a> "
+                    "<a href=\"/about\">About</a> <a href=\"/login\">Login</a></body></html>";
       else if (url == "https://a.test/stories/night")
         page.body = "<html><head><title>Night Sea</title><script>alert(1)</script></head><body>"
                     "<header>Site header</header><article><h1>Night Sea</h1>"
-                    "<p>The sea is wide and the wind is cold tonight.</p></article>"
+                    "<p>The sea is wide and the wind is cold tonight. She walked along the shore until the lamps went out, listening to the water.</p>"
+                    "<a href=\"night?page=2\">Next page</a></article>"
                     "<footer>Copyright</footer></body></html>";
+      else if (url == "https://a.test/stories/night?page=2")
+        page.body = "<html><head><title>Night Sea</title></head><body><article><h1>Night Sea</h1>"
+                    "<p>In the morning the boats came back with silver fish and the town woke to the smell of bread.</p>"
+                    "</article></body></html>";
+      else if (url == "https://a.test/about")
+        page.body = "<html><head><title>About</title></head><body><p>About this story site and the people who keep it running for readers.</p></body></html>";
+      else if (url == "https://a.test/login")
+        page.body = "<html><head><title>Login</title></head><body><form><p>Please sign in to keep reading the stories on this site.</p></form></body></html>";
       else if (url == "https://a.test/robots.txt") page.body = "";
       else return false;
       return true;
     };
     Scrape got = scrape_site("https://a.test/stories/", 10, dir, site, nullptr, 0);
-    CHECK(got.error.empty() && got.pages == 2);
-    std::ifstream saved(dir + "/page-2.txt");
+    CHECK(got.error.empty() && got.pages == 1);
+    CHECK(std::filesystem::exists(dir + "/Night-Sea.txt"));
+    CHECK(!std::filesystem::exists(dir + "/Stories.txt") && !std::filesystem::exists(dir + "/About.txt") &&
+          !std::filesystem::exists(dir + "/Login.txt"));
+    std::ifstream saved(dir + "/Night-Sea.txt");
     std::ostringstream text;
     text << saved.rdbuf();
     CHECK(text.str().find("Night Sea") != std::string::npos);
     CHECK(text.str().find("The sea is wide and the wind is cold tonight.") != std::string::npos);
+    CHECK(text.str().find("In the morning the boats came back") != std::string::npos);
     CHECK(text.str().find('<') == std::string::npos && text.str().find("Site header") == std::string::npos);
     CHECK(text.str().find("Copyright") == std::string::npos && text.str().find("alert") == std::string::npos);
+    CHECK(text.str().find("Pick a story") == std::string::npos);
+    std::filesystem::remove_all(dir);
+  }
+  CHECK(story_filename("Night Sea!") == "Night-Sea.txt");
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-land-" + random_hex(4))).string();
+    WebFetch site = [](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/tales/")
+        page.body = "<html><head><title>Tales</title></head><body><h1>Tales</h1><p>Choose a story.</p>"
+                    "<a href=\"/tales/harbor\">Harbor Light</a> <a href=\"/tales/missing\">Missing Tale</a></body></html>";
+      else if (url == "https://a.test/tales/harbor")
+        page.body = "<html><head><title>Harbor Light</title><meta name=\"author\" content=\"Ada Quinn\"></head><body>"
+                    "<h1>Harbor Light</h1><p>Summary: A keeper waits through one long night for a ship that never comes home.</p>"
+                    "<p>Tags: sea, night. Rating: 4. Word count: 800.</p>"
+                    "<ol><li><a href=\"/tales/harbor/1\">Chapter 1</a></li><li><a href=\"/tales/harbor/2\">Chapter 2</a></li></ol>"
+                    "<a href=\"/tales/harbor/1\">Start reading</a></body></html>";
+      else if (url == "https://a.test/tales/harbor/1")
+        page.body = "<html><head><title>Harbor Light</title></head><body><article><h1>Chapter 1</h1>"
+                    "<p>The lamp turned over the black water while Ada counted the boats that did not return.</p>"
+                    "<a href=\"/tales/harbor/2\">Next chapter</a></article></body></html>";
+      else if (url == "https://a.test/tales/harbor/2")
+        page.body = "<html><head><title>Harbor Light</title></head><body><article><h1>Chapter 2</h1>"
+                    "<p>At dawn the harbor was empty, and the keeper wrote the names of the missing ships in the log.</p>"
+                    "</article></body></html>";
+      else if (url == "https://a.test/tales/missing")
+        page.body = "<html><head><title>Missing Tale</title></head><body><h1>Missing Tale</h1>"
+                    "<p>Synopsis: This summary must never be saved as if it were the story itself.</p>"
+                    "<p>Tags: lost. Word count: 10.</p><a href=\"/tales/missing/1\">Start reading</a></body></html>";
+      else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/tales/", 10, dir, site, nullptr, 0);
+    CHECK(got.error.empty() && got.pages == 1 && got.skipped == 1);
+    CHECK(std::filesystem::exists(dir + "/Harbor-Light.txt"));
+    CHECK(!std::filesystem::exists(dir + "/Missing-Tale.txt") && !std::filesystem::exists(dir + "/Tales.txt"));
+    std::ifstream saved(dir + "/Harbor-Light.txt");
+    std::ostringstream text;
+    text << saved.rdbuf();
+    CHECK(text.str().find("Harbor Light") != std::string::npos && text.str().find("by Ada Quinn") != std::string::npos);
+    CHECK(text.str().find("Summary:") != std::string::npos);
+    CHECK(text.str().find("The lamp turned over the black water") != std::string::npos);
+    CHECK(text.str().find("At dawn the harbor was empty") != std::string::npos);
+    CHECK(text.str().find("A keeper waits through one long night") != std::string::npos);
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-full-" + random_hex(4))).string();
+    WebFetch site = [](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/works/hill")
+        page.body = "<html><head><title>Green Hill</title><meta name=\"author\" content=\"Jon Hale\"></head><body>"
+                    "<h1>Green Hill</h1><p>Blurb: Two friends climb a hill and argue about the weather.</p>"
+                    "<p>Tags: hill. Word count: 400.</p><a href=\"/works/hill/full\">Entire work</a>"
+                    "<a href=\"/works/hill/1\">Chapter 1</a></body></html>";
+      else if (url == "https://a.test/works/hill/full")
+        page.body = "<html><head><title>Green Hill</title></head><body><article>"
+                    "<p>They climbed until the town was small, and the wind took their argument apart.</p>"
+                    "<p>On the way down they agreed that the hill had been worth the cold morning.</p>"
+                    "</article></body></html>";
+      else if (url == "https://a.test/works/hill/1")
+        page.body = "<html><head><title>Green Hill</title></head><body><p>This chapter should not be used when the entire work is offered.</p></body></html>";
+      else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/works/hill", 10, dir, site, nullptr, 0);
+    CHECK(got.error.empty() && got.pages == 1 && got.skipped == 0);
+    std::ifstream saved(dir + "/Green-Hill.txt");
+    std::ostringstream text;
+    text << saved.rdbuf();
+    CHECK(text.str().find("by Jon Hale") != std::string::npos);
+    CHECK(text.str().find("They climbed until the town was small") != std::string::npos);
+    CHECK(text.str().find("This chapter should not be used") == std::string::npos);
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-skip-" + random_hex(4))).string();
+    WebFetch site = [](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/only/summary")
+        page.body = "<html><head><title>Closed Tale</title></head><body><h1>Closed Tale</h1>"
+                    "<p>Description: A locked story whose chapters cannot be opened from this page.</p>"
+                    "<p>Tags: locked. Rating: 3.</p><a href=\"/only/summary/1\">Start reading</a></body></html>";
+      else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/only/summary", 10, dir, site, nullptr, 0);
+    CHECK(!got.error.empty() && got.pages == 0 && got.skipped == 1);
+    CHECK(!std::filesystem::exists(dir + "/Closed-Tale.txt"));
     std::filesystem::remove_all(dir);
   }
   // EPUB links: typed ones are downloaded, a page's own obey robots.txt, and its text is not kept.

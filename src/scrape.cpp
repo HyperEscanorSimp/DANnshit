@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -13,9 +14,13 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 using std::string;
 namespace fs = std::filesystem;
+
+// The https address a link on the page `base` points to, or "".
+string resolve_link(const string &base, string href);
 
 namespace {
 
@@ -263,6 +268,295 @@ string story_text(const string &html) {
   return out;
 }
 
+string story_filename(const string &title) {
+  string o;
+  for (unsigned char c : trim(title)) {
+    if (std::isalnum(c) || c >= 0x80) o += (char)c;
+    else if (!o.empty() && o.back() != '-') o += '-';
+  }
+  while (!o.empty() && o.back() == '-') o.pop_back();
+  if (o.size() > 80) o.resize(80);
+  while (!o.empty() && o.back() == '-') o.pop_back();
+  return (o.empty() ? "story" : o) + ".txt";
+}
+
+namespace {
+
+struct Anchor {
+  string href, text, rel;
+};
+
+std::vector<Anchor> page_anchors(const string &base, const string &html) {
+  std::vector<Anchor> out;
+  string low = lower(html);
+  for (size_t at = low.find("<a"); at != string::npos; at = low.find("<a", at + 2)) {
+    if (at + 2 >= low.size() || !std::isspace((unsigned char)low[at + 2])) continue;
+    size_t end = low.find('>', at);
+    if (end == string::npos) continue;
+    string href = attr_value(html, low, at, "href");
+    string link = resolve_link(base, href);
+    if (link.empty()) continue;
+    size_t close = low.find("</a", end);
+    string text = html_text(html.substr(end + 1, (close == string::npos ? html.size() : close) - end - 1));
+    out.push_back({link, text, lower(attr_value(html, low, at, "rel"))});
+  }
+  return out;
+}
+
+string path_only(const string &url) {
+  string p = path_of(url);
+  return p.substr(0, p.find('?'));
+}
+
+string query_of(const string &url) {
+  size_t q = url.find('?');
+  return q == string::npos ? "" : lower(url.substr(q + 1));
+}
+
+bool path_has(const string &path, const char *word) {
+  string p = lower(path), w = word;
+  for (size_t at = p.find(w); at != string::npos; at = p.find(w, at + 1)) {
+    bool left = at == 0 || p[at - 1] == '/' || p[at - 1] == '-' || p[at - 1] == '_' || p[at - 1] == '.';
+    size_t end = at + w.size();
+    bool right = end == p.size() || p[end] == '/' || p[end] == '-' || p[end] == '_' || p[end] == '.' || p[end] == '?';
+    if (left && right) return true;
+  }
+  return false;
+}
+
+bool nonstory_url(const string &url) {
+  string path = path_only(url), query = query_of(url);
+  if (path == "/" || path.empty()) return true;
+  for (const char *word : {"index", "home", "category", "categories", "tag", "tags", "topic", "topics", "search", "find",
+                           "author", "authors", "user", "users", "profile", "about", "contact", "login", "signin", "sign-in",
+                           "signup", "sign-up", "register", "privacy", "terms", "faq", "archive", "archives", "account"})
+    if (path_has(path, word)) return true;
+  return query.find("s=") == 0 || query.find("&s=") != string::npos || query.find("q=") == 0 || query.find("&q=") != string::npos ||
+         query.find("search=") != string::npos;
+}
+
+int query_number(const string &query, const char *key) {
+  string k = string(key) + "=";
+  size_t at = query.find(k);
+  if (at == string::npos || (at && query[at - 1] != '&')) return 0;
+  return std::atoi(query.c_str() + at + k.size());
+}
+
+// Later parts of a story, such as ?page=2 or /chapter-2, are not saved as their own stories.
+bool later_part_url(const string &url) {
+  string path = lower(path_only(url)), query = query_of(url);
+  int page = query_number(query, "page");
+  if (!page) page = query_number(query, "p");
+  if (page > 1) return true;
+  for (const char *mark : {"/page/", "/chapter/", "/chapter-", "/chap-"}) {
+    size_t at = path.rfind(mark);
+    if (at == string::npos) continue;
+    int n = std::atoi(path.c_str() + at + std::strlen(mark));
+    if (n > 1) return true;
+  }
+  return false;
+}
+
+string page_author(const string &html) {
+  string low = lower(html);
+  for (size_t at = low.find("<meta"); at != string::npos; at = low.find("<meta", at + 1)) {
+    string prop = lower(attr_value(html, low, at, "name"));
+    if (prop.empty()) prop = lower(attr_value(html, low, at, "property"));
+    if (prop == "author" || prop == "article:author" || prop == "og:article:author") {
+      string author = html_text(attr_value(html, low, at, "content"));
+      if (!author.empty() && author.find("http") != 0) return author;
+    }
+  }
+  for (size_t at = low.find("<a"); at != string::npos; at = low.find("<a", at + 2)) {
+    if (lower(attr_value(html, low, at, "rel")).find("author") == string::npos) continue;
+    size_t end = low.find('>', at), close = low.find("</a", end);
+    if (end == string::npos) break;
+    string author = html_text(html.substr(end + 1, (close == string::npos ? html.size() : close) - end - 1));
+    if (!author.empty()) return author;
+  }
+  for (const char *mark : {"class=\"author\"", "class='author'", "class=\"byline\"", "rel=\"author\""}) {
+    size_t at = low.find(mark);
+    if (at == string::npos) continue;
+    size_t tag = low.rfind('<', at), end = low.find('>', at);
+    if (tag == string::npos || end == string::npos) continue;
+    string name = tag_name(low, tag);
+    size_t close = low.find("</" + name, end);
+    string author = html_text(html.substr(end + 1, (close == string::npos ? html.size() : close) - end - 1));
+    if (author.size() > 3 && author.size() < 80) {
+      if (lower(author).rfind("by ", 0) == 0) author = trim(author.substr(3));
+      return author;
+    }
+  }
+  return "";
+}
+
+string story_body(const string &html) {
+  string text = story_text(html), low = lower(html), region, region_low;
+  content_region(html, low, region, region_low);
+  string title = page_title(html, low, region, region_low);
+  if (!title.empty() && lower(text).rfind(lower(title), 0) == 0) text = trim(text.substr(title.size()));
+  return text;
+}
+
+int link_count(const string &html) {
+  int n = 0;
+  string low = lower(html);
+  for (size_t at = low.find("<a"); at != string::npos; at = low.find("<a", at + 2))
+    if (at + 2 < low.size() && std::isspace((unsigned char)low[at + 2])) n++;
+  return n;
+}
+
+string plain_label(string s) {
+  s = lower(trim(s));
+  while (!s.empty() && (s.back() == '.' || s.back() == ':' || s.back() == '!')) s.pop_back();
+  return trim(s);
+}
+
+bool entry_label(const string &text) {
+  string t = plain_label(text);
+  for (const char *want : {"start reading", "read", "read story", "read now", "first chapter", "chapter 1", "chapter one",
+                           "begin", "entire work", "full work", "view full work", "read the story", "start story"})
+    if (t == want) return true;
+  return t.rfind("start reading", 0) == 0 || t.rfind("read story", 0) == 0;
+}
+
+bool full_work_label(const string &text) {
+  string t = plain_label(text);
+  return t.find("entire work") != string::npos || t.find("full work") != string::npos || t.find("view full work") != string::npos;
+}
+
+int chapter_number(const string &text, const string &url) {
+  string t = lower(text), path = lower(path_only(url));
+  for (const string *s : {&t, &path}) {
+    for (const char *mark : {"chapter ", "chapter-", "chapter/", "ch. ", "ch "}) {
+      size_t at = s->find(mark);
+      if (at == string::npos) continue;
+      int n = std::atoi(s->c_str() + at + std::strlen(mark));
+      if (n > 0) return n;
+    }
+  }
+  return 0;
+}
+
+bool chapter_link(const Anchor &a) {
+  return chapter_number(a.text, a.href) > 0 || lower(a.text).find("chapter") != string::npos;
+}
+
+bool landing_signals(const string &html) {
+  string low = lower(html);
+  for (const char *mark : {"summary", "synopsis", "description", "blurb", "word count", "words:", "rating", "tags:",
+                           "table of contents", "chapter list", "chapters"})
+    if (low.find(mark) != string::npos) return true;
+  return false;
+}
+
+int chapter_links(const string &base, const string &html) {
+  int n = 0;
+  for (auto &a : page_anchors(base, html)) n += chapter_link(a);
+  return n;
+}
+
+bool landing_page(const string &url, const string &html) {
+  if (nonstory_url(url) || later_part_url(url)) return false;
+  bool entry = false;
+  for (auto &a : page_anchors(url, html)) entry |= entry_label(a.text) || full_work_label(a.text);
+  int chapters = chapter_links(url, html);
+  if (!entry && chapters < 2) return false;
+  string body = story_body(html);
+  return landing_signals(html) || chapters >= 2 || body.size() < 500;
+}
+
+bool listing_page(const string &url, const string &html, const string &body) {
+  if (nonstory_url(url) || later_part_url(url)) return true;
+  if (landing_page(url, html)) return false;
+  int links = link_count(html);
+  if (links >= 3 && body.size() < 280) return true;
+  if (links >= 6 && body.size() < (size_t)links * 60) return true;
+  string path = path_only(url);
+  return path.size() > 1 && path.back() == '/' && links >= 2 && body.size() < 280;
+}
+
+bool story_page(const string &url, const string &html) {
+  if (landing_page(url, html)) return false;
+  string body = story_body(html);
+  if (body.size() < 100) return false;
+  return !listing_page(url, html, body);
+}
+
+string full_work_link(const string &base, const string &html) {
+  for (auto &a : page_anchors(base, html))
+    if (full_work_label(a.text) && origin(a.href) == origin(base)) return a.href;
+  return "";
+}
+
+string start_story_link(const string &base, const string &html) {
+  string first_chapter, numbered;
+  int best = 0;
+  for (auto &a : page_anchors(base, html)) {
+    if (origin(a.href) != origin(base) || full_work_label(a.text)) continue;
+    string t = plain_label(a.text);
+    if (t == "start reading" || t == "read story" || t == "read now" || t == "read" || t == "begin" || t == "first chapter" ||
+        t == "read the story" || t == "start story" || t.rfind("start reading", 0) == 0)
+      return a.href;
+    int n = chapter_number(a.text, a.href);
+    if (n == 1 && numbered.empty()) numbered = a.href;
+    if (chapter_link(a) && first_chapter.empty()) first_chapter = a.href;
+    if (n > 0 && (best == 0 || n < best)) best = n, numbered = a.href;
+  }
+  return !numbered.empty() ? numbered : first_chapter;
+}
+
+std::vector<string> chapter_list(const string &base, const string &html) {
+  std::vector<std::pair<int, string>> found;
+  int order = 1000;
+  std::set<string> seen;
+  for (auto &a : page_anchors(base, html)) {
+    if (origin(a.href) != origin(base) || !chapter_link(a) || !seen.insert(a.href).second) continue;
+    int n = chapter_number(a.text, a.href);
+    found.push_back({n > 0 ? n : order++, a.href});
+  }
+  std::sort(found.begin(), found.end());
+  std::vector<string> out;
+  for (auto &c : found) out.push_back(c.second);
+  return out;
+}
+
+string next_story_link(const string &base, const string &html) {
+  string best;
+  auto consider = [&](const string &href, const string &text, const string &rel) {
+    string link = href.find("://") == string::npos ? resolve_link(base, href) : href;
+    if (link.empty() || origin(link) != origin(base) || link == base) return;
+    string t = lower(trim(text)), r = lower(rel);
+    bool next = r.find("next") != string::npos || t == "next" || t == "next page" || t == "next chapter" || t == "continue" ||
+                t.rfind("next ", 0) == 0 || later_part_url(link);
+    if (next && best.empty()) best = link;
+  };
+  string low = lower(html);
+  for (size_t at = low.find("<link"); at != string::npos; at = low.find("<link", at + 1))
+    consider(attr_value(html, low, at, "href"), "", attr_value(html, low, at, "rel"));
+  for (auto &a : page_anchors(base, html)) consider(a.href, a.text, a.rel);
+  return best;
+}
+
+string story_document(const string &title, const string &author, const string &body, const string &summary = "") {
+  string out = title;
+  if (!author.empty()) out += "\nby " + author;
+  if (!summary.empty()) out += "\nSummary: " + summary;
+  if (!body.empty()) out += "\n\n" + body;
+  return out + "\n";
+}
+
+string short_summary(string text) {
+  text = collapse_ws(text);
+  if (text.size() > 300) {
+    size_t cut = text.rfind(' ', 300);
+    text = text.substr(0, cut == string::npos || cut < 80 ? 300 : cut) + "...";
+  }
+  return text;
+}
+
+}  // namespace
+
 string resolve_link(const string &base, string href) {
   href = trim(href);
   for (size_t a; (a = href.find("&amp;")) != string::npos;) href.erase(a + 1, 4);
@@ -417,12 +711,15 @@ Scrape scrape_epubs(const std::vector<string> &urls, int max_files, const string
   return s;
 }
 
-Scrape scrape_site(const string &url, int max_pages, const string &dir, const WebFetch &fetch, const std::atomic<bool> *cancel,
-                   int delay_ms) {
+Scrape scrape_site(const string &url, int max_stories, const string &dir, const WebFetch &fetch, const std::atomic<bool> *cancel,
+                   int delay_ms, std::atomic<int> *saved) {
   Scrape s;
   string start = resolve_link(url, url);
-  if (start.empty() || lower(url).rfind("http", 0) != 0) return s.error = "Give a full web address, such as https://example.com/articles/.", s;
+  if (start.empty() || lower(url).rfind("http", 0) != 0) return s.error = "Give a full web address, such as https://example.com/stories/.", s;
   auto stopped = [&] { return cancel && *cancel; };
+  auto note = [&] {
+    if (saved) *saved = s.pages;
+  };
   WebPage robots;
   if (!fetch(origin(start) + "/robots.txt", kPageBytes, robots)) robots.body.clear();
 
@@ -430,18 +727,33 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
   section = section.substr(0, section.find('?'));
   section = section.substr(0, section.find_last_of('/') + 1);
   std::deque<string> pages = {start}, data;
-  std::set<string> seen = {start};
+  std::set<string> seen = {start}, titles, prints, collected;
   std::error_code ec;
   fs::create_directories(dir, ec);
-  std::vector<string> saved_pages;
+  std::vector<string> saved_stories;
   auto save = [&](const string &name, const string &body) {
     std::ofstream f(dir + "/" + name, std::ios::binary);
     f << body;
     return f.good();
   };
+  auto pause = [&](bool &first) {
+    if (!first)
+      for (int waited = 0; waited < delay_ms && !stopped(); waited += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    first = false;
+  };
+  auto enqueue = [&](const string &from, const string &html) {
+    for (auto &link : page_links(from, html)) {
+      if (origin(link) != root || !seen.insert(link).second) continue;
+      string e = ext_of(link);
+      if (data_ext(e)) data.push_back(link);
+      else if (path_of(link).rfind(section, 0) == 0 && (e.empty() || e == "html" || e == "htm" || e == "php" || e == "aspx"))
+        pages.push_back(link);
+    }
+  };
   bool first = true, blocked = false, saw_html = false;
-  // Data files go ahead of further pages, and share the limit with them.
-  for (int tries = 0; !stopped() && s.pages + s.data_files < max_pages && tries < max_pages * 2 && (!pages.empty() || !data.empty()); ) {
+  int crawl_limit = std::max(40, max_stories * 12);
+  // Data files go ahead of further pages, and share the story limit with them.
+  for (int tries = 0; !stopped() && s.pages + s.data_files < max_stories && tries < crawl_limit && (!pages.empty() || !data.empty());) {
     bool is_data = !data.empty();
     auto &queue = is_data ? data : pages;
     string next = queue.front();
@@ -450,12 +762,13 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
       blocked = true;
       continue;
     }
-    if (!first)
-      for (int waited = 0; waited < delay_ms && !stopped(); waited += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    first = false;
+    if (collected.count(next)) continue;
+    pause(first);
     tries++;
     WebPage page;
     if (stopped() || !fetch(next, is_data ? kDataBytes : kPageBytes, page) || origin(page.url) != root) continue;
+    collected.insert(next);
+    collected.insert(page.url);
     string number = std::to_string(s.pages + s.data_files + 1), type = lower(page.type);
     if (is_data) {
       // A missing file is often answered with a web page.
@@ -464,19 +777,81 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
     }
     if (type.find("text/html") == string::npos) continue;
     saw_html = true;
-    // Keep crawling from the markup, but store only the readable story.
-    for (auto &link : page_links(page.url, page.body)) {
-      if (origin(link) != root || !seen.insert(link).second) continue;
-      string e = ext_of(link);
-      if (data_ext(e)) data.push_back(link);
-      else if (path_of(link).rfind(section, 0) == 0 && (e.empty() || e == "html" || e == "htm" || e == "php" || e == "aspx"))
-        pages.push_back(link);
+    enqueue(page.url, page.body);
+    bool landing = landing_page(page.url, page.body);
+    if (!landing && !story_page(page.url, page.body)) continue;
+
+    string low = lower(page.body), region, region_low;
+    content_region(page.body, low, region, region_low);
+    string title = page_title(page.body, low, region, region_low);
+    if (title.empty()) title = "Story " + number;
+    string author = page_author(page.body), summary, body;
+    auto take = [&](const string &from, const string &html) {
+      seen.insert(from);
+      collected.insert(from);
+      enqueue(from, html);
+    };
+    auto fetch_part = [&](const string &link, WebPage &more) {
+      if (link.empty() || origin(link) != root || !robots_allows(robots.body, path_of(link))) return false;
+      pause(first);
+      tries++;
+      return fetch(link, kPageBytes, more) && origin(more.url) == root;
+    };
+    auto append_body = [&](const string &extra) {
+      if (!extra.empty() && body.find(extra) == string::npos) body += (body.empty() ? "" : "\n\n") + extra;
+    };
+    if (landing) {
+      summary = short_summary(story_body(page.body));
+      string full = full_work_link(page.url, page.body);
+      string start_at = full.empty() ? start_story_link(page.url, page.body) : full;
+      std::vector<string> chapters = full.empty() ? chapter_list(page.url, page.body) : std::vector<string>{};
+      std::set<string> parts = {page.url};
+      string here = start_at, html;
+      size_t chapter_at = 0;
+      for (int n = 0; n < 40 && !stopped() && !here.empty(); n++) {
+        if (!parts.insert(here).second) break;
+        WebPage more;
+        if (!fetch_part(here, more)) break;
+        take(more.url, more.body);
+        if (landing_page(more.url, more.body)) break;
+        append_body(story_body(more.body));
+        if (author.empty()) author = page_author(more.body);
+        html = more.body, here = more.url;
+        string follow = next_story_link(here, html);
+        if (!follow.empty()) {
+          here = follow;
+          continue;
+        }
+        while (chapter_at < chapters.size() && parts.count(chapters[chapter_at])) chapter_at++;
+        here = chapter_at < chapters.size() ? chapters[chapter_at++] : "";
+      }
+      if (body.size() < 100) {
+        s.skipped++;
+        continue;
+      }
+    } else {
+      body = story_body(page.body);
+      string here = page.url, html = page.body;
+      std::set<string> parts = {here};
+      for (int n = 0; n < 40 && !stopped(); n++) {
+        string follow = next_story_link(here, html);
+        if (follow.empty() || !parts.insert(follow).second) break;
+        WebPage more;
+        if (!fetch_part(follow, more)) break;
+        take(more.url, more.body);
+        append_body(story_body(more.body));
+        if (author.empty()) author = page_author(more.body);
+        here = more.url, html = more.body;
+      }
+      if (body.size() < 100) continue;
     }
-    string story = story_text(page.body);
-    if (story.empty()) continue;
-    string name = "page-" + number + ".txt";
-    if (!save(name, story + "\n")) continue;
-    saved_pages.push_back(name), s.pages++;
+    string key = lower(title), print = lower(body.substr(0, std::min<size_t>(body.size(), 160)));
+    if (!titles.insert(key).second || !prints.insert(print).second) continue;
+    string name = story_filename(title), stem = name.substr(0, name.size() - 4);
+    for (int i = 2; fs::exists(dir + "/" + name); i++) name = stem + "-" + std::to_string(i) + ".txt";
+    if (!save(name, story_document(title, author, body, summary))) continue;
+    saved_stories.push_back(name), s.pages++;
+    note();
   }
   // A link straight to a data file.
   if (!s.pages && !s.data_files && data_ext(ext_of(start)) && !stopped() && robots_allows(robots.body, path_of(start))) {
@@ -486,13 +861,15 @@ Scrape scrape_site(const string &url, int max_pages, const string &dir, const We
       s.data_files = 1;
   }
   if (s.data_files)
-    for (auto &name : saved_pages) fs::remove(dir + "/" + name, ec);
+    for (auto &name : saved_stories) fs::remove(dir + "/" + name, ec);
   if (!s.pages && !s.data_files) {
     fs::remove(dir, ec);
     s.error = stopped()  ? "Stopped scraping."
               : blocked  ? "The site's robots.txt does not allow that page to be collected."
-              : saw_html ? "No readable story text was found on those pages."
+              : s.skipped ? "No story text could be reached from those pages."
+              : saw_html ? "No stories were found on that site."
                          : "Could not read that page. Check the link (it must work over https).";
   }
+  note();
   return s;
 }

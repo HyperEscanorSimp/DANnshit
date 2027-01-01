@@ -91,7 +91,7 @@ static const CommandHelp kCommands[] = {
     {"Training and datasets", "/custom", "", "/custom new <name> [base]", "Create a custom AI from a base model"},
     {"Training and datasets", "/custom", "", "/custom base <name> <model>", "Set or change a custom AI's base model"},
     {"Training and datasets", "/custom", "", "/custom data <name> <path|repo|link> [examples]", "Add a dataset from a file, folder, repo or link"},
-    {"Training and datasets", "/custom", "", "/custom scrape <name> <web link> [pages]", "Collect a dataset from a website"},
+    {"Training and datasets", "/custom", "", "/custom scrape <name> <web link> [stories]", "Find stories on a website and save their text"},
     {"Training and datasets", "/custom", "", "/custom epub <name> <link>... [books]", "Download EPUB books as training data"},
     {"Training and datasets", "/custom", "", "/custom window <name>", "Open the training window for a custom AI"},
     {"Training and datasets", "/custom", "", "/custom train <name> [long]", "Fine-tune a custom AI on its dataset"},

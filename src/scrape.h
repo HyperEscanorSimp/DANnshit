@@ -1,4 +1,4 @@
-// Collects a dataset from a website: the readable story text of pages under a link, or the data files they link to.
+// Finds stories on a website and saves each story's readable text, or the data files the pages link to.
 #pragma once
 #include <atomic>
 #include <functional>
@@ -15,15 +15,20 @@ WebFetch curl_fetch(std::atomic<int> *pid, const std::string &part);
 
 struct Scrape {
   std::string error;
-  int pages = 0, data_files = 0;
+  int pages = 0, data_files = 0;  // pages is the number of stories saved
+  int skipped = 0;                // landing pages whose story text could not be reached
 };
 // Title and readable story text from an HTML page, with tags, scripts, styles and page chrome removed.
 std::string story_text(const std::string &html);
+// A file name made from a story title.
+std::string story_filename(const std::string &title);
 
-// Saves up to `max_pages` pages from the same site and section as `url` into `dir` as readable story text.
-// When they link to JSON Lines, CSV or TSV files, those are saved instead of the page text. Obeys robots.txt.
-Scrape scrape_site(const std::string &url, int max_pages, const std::string &dir, const WebFetch &fetch,
-                   const std::atomic<bool> *cancel = nullptr, int delay_ms = 1000);
+// Finds up to `max_stories` stories on the same site and section as `url` and saves each as its own text file.
+// Listing pages and story summary pages are only used to find the real story text. Multi-page stories are combined.
+// When pages link to JSON Lines, CSV or TSV files, those are saved instead. Obeys robots.txt.
+// `saved` is updated with the number of stories written so far.
+Scrape scrape_site(const std::string &url, int max_stories, const std::string &dir, const WebFetch &fetch,
+                   const std::atomic<bool> *cancel = nullptr, int delay_ms = 1000, std::atomic<int> *saved = nullptr);
 
 // Saves up to `max_files` EPUB books into `dir`, from direct download links or the EPUB links on pages.
 // Scrape::data_files counts the books.
