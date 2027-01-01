@@ -5635,7 +5635,9 @@ struct App {
         url = "https://huggingface.co/" + id + "/resolve/main/" + file.substr(0, file.find_first_of("?#"));
       }
       if (url.empty()) return create_custom_from_repo(name, id);
-      return create_custom_with(name, store.data_dir + "/custom-bases/" + url_model_name(url), url, url_model_name(url));
+      std::string file = download_name(url);
+      if (file.empty()) return notice("The link has to end in .gguf, or .safetensors for an image model.");
+      return create_custom_with(name, store.data_dir + "/custom-bases/" + file, url, file);
     } else if (pick < 0) path = local;
     std::string label;
     if (i >= 0) {
@@ -5646,19 +5648,39 @@ struct App {
     create_custom_with(name, path, url, label);
   }
 
+  // The file name to save a model link as. url_model_name only knows GGUF, and image checkpoints are .safetensors.
+  std::string download_name(const std::string &url) const {
+    std::string path = url.substr(0, url.find_first_of("?#"));
+    return is_image_base(path) ? base_name(path) : url_model_name(url);
+  }
+
+  // The checkpoint of an image model's repo: the smallest whole one, which leaves out LoRAs, VAEs and shards.
+  static std::string image_checkpoint(const std::vector<RepoFile> &files) {
+    std::string best;
+    int64_t size = 0;
+    for (auto &f : files) {
+      std::string n = lower(f.path);
+      if (!is_image_base(n) || n.find('/') != std::string::npos || n == "model.safetensors" || n.find("-of-") != std::string::npos ||
+          n.find("lora") != std::string::npos || n.find("inpaint") != std::string::npos || (int64_t)f.size < 1500000000)
+        continue;
+      if (best.empty() || (int64_t)f.size < size) best = f.path, size = f.size;
+    }
+    return best;
+  }
+
   void create_custom_from_repo(const std::string &name, const std::string &id) {
     auto files = std::make_shared<std::vector<RepoFile>>();
     auto err = std::make_shared<std::string>();
     run_job("looking up " + id + "...", [files, err, id] { *files = hf_list(id, *err); }, [this, files, err, name, id] {
       if (!err->empty()) return notice(*err);
       std::string file = training_gguf(*files);
-      if (file.empty()) return notice(id + " has no single-file GGUF model to train. Try a GGUF version of it.");
+      if (file.empty()) file = image_checkpoint(*files);
+      if (file.empty()) return notice(id + " has no single-file GGUF model or image checkpoint to train. Try a GGUF version of it.");
       int64_t size = 0;
       for (auto &f : *files)
         if (f.path == file) size = f.size;
-      std::string url = hf_file_url(id, file);
-      create_custom_with(name, store.data_dir + "/custom-bases/" + url_model_name(url), url,
-                         url_model_name(url) + "  (" + human_size((double)size) + ") from " + id);
+      std::string url = hf_file_url(id, file), saved = download_name(url);
+      create_custom_with(name, store.data_dir + "/custom-bases/" + saved, url, saved + "  (" + human_size((double)size) + ") from " + id);
     });
   }
 
