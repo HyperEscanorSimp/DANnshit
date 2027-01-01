@@ -21,6 +21,7 @@
 #include "imagegen.h"
 #include "mediagen.h"
 #include "custom.h"
+#include "datasets.h"
 #include "scrape.h"
 #include "persona.h"
 #include "brave.h"
@@ -1245,7 +1246,7 @@ static void test_persona() {
     std::string dir = (std::filesystem::temp_directory_path() / ("dan-epub-" + random_hex(4))).string();
     Scrape got = scrape_epubs({"https://a.com/private/x.epub", "https://a.com/books"}, 10, dir, fake, nullptr, 0);
     CHECK(got.error.empty() && got.data_files == 2 && fetched_about == 0);
-    CHECK(std::filesystem::file_size(dir + "/book-2.epub") == 5);
+    CHECK(std::filesystem::exists(dir + "/book-2.epub") && std::filesystem::file_size(dir + "/book-2.epub") == 5);
     std::filesystem::remove_all(dir);
   }
 
@@ -1386,6 +1387,73 @@ static void test_custom() {
   CHECK(cs.rate("chef", {"", "hi", "hello"}, true) == 2 && cs.rate("chef", {"", "hi", "hello"}, true) == 2);
   CHECK(cs.rate("chef", {"", "hi", "hello"}, false) == 1);
   std::filesystem::remove_all(dir);
+}
+
+static void test_datasets() {
+  std::string root = "/tmp/dan-datasets-" + std::to_string(getpid());
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root + "/datasets/web-aaa111");
+  std::filesystem::create_directories(root + "/datasets/epub-bbb222");
+  std::ofstream(root + "/datasets/web-aaa111/story.txt") << "Once upon a time a fox crossed the river.\n";
+  std::ofstream(root + "/datasets/epub-bbb222/book.txt") << "Chapter one. The ship left at dawn.\n";
+  std::ofstream(root + "/outside.jsonl") << "{\"prompt\":\"Hi\",\"answer\":\"Hello\"}\n";
+
+  CustomAIs cs{root + "/custom"};
+  CustomAI chef, baker;
+  chef.name = "chef", chef.base = "/b.gguf", chef.sources = "web-aaa111", chef.samples = 1;
+  baker.name = "baker", baker.base = "/b.gguf", baker.sources = "epub-bbb222", baker.samples = 1;
+  cs.save(chef);
+  cs.save(baker);
+  CHECK(cs.add("chef", {{"", "", "fox"}}));
+  CHECK(cs.add("baker", {{"", "", "ship"}}));
+
+  Datasets ds;
+  ds.dir = root + "/datasets";
+  ds.customs = &cs;
+  ds.note(root + "/datasets/web-aaa111", "chef");
+  ds.note(root + "/datasets/epub-bbb222", "baker");
+  ds.note(root + "/outside.jsonl", "chef");
+
+  auto all = ds.list();
+  CHECK(all.size() >= 4);
+  DatasetInfo web, epub, formatted, outside;
+  CHECK(ds.find("web-aaa111", web) && web.used_by.size() == 1 && web.used_by[0] == "chef" && web.items == 1 && web.bytes > 0);
+  CHECK(ds.find("epub-bbb222", epub) && epub.used_by[0] == "baker");
+  CHECK(ds.find("formatted-chef", formatted) && formatted.formatted && formatted.used_by[0] == "chef" && formatted.items == 1);
+  CHECK(ds.find("1", web));
+  CHECK(ds.find("outside.jsonl", outside) && !outside.owned);
+
+  CHECK(ds.rename("web-aaa111", "Cooking Stories").empty());
+  CHECK(ds.find("cooking-stories", web) && web.name == "cooking-stories");
+  CHECK(std::filesystem::exists(root + "/datasets/cooking-stories/story.txt"));
+  CHECK(!std::filesystem::exists(root + "/datasets/web-aaa111"));
+  CustomAI got;
+  CHECK(cs.get("chef", got) && got.sources.find("cooking-stories") != std::string::npos);
+  CHECK(got.sources.find("web-aaa111") == std::string::npos);
+
+  std::string kept = ds.keep_formatted("chef");
+  CHECK(!kept.empty() && std::filesystem::exists(kept + "/dataset.jsonl"));
+  CHECK(cs.remove("chef"));
+  ds.forget_ai("chef");
+  CHECK(ds.find("cooking-stories", web) && web.unused());
+  CHECK(ds.find("chef-formatted", formatted) && formatted.unused() && formatted.formatted);
+  CHECK(ds.find("epub-bbb222", epub) && !epub.unused() && epub.used_by[0] == "baker");
+
+  CHECK(ds.remove("cooking-stories").empty());
+  CHECK(!std::filesystem::exists(root + "/datasets/cooking-stories"));
+  CHECK(ds.remove("outside.jsonl").empty());
+  CHECK(std::filesystem::exists(root + "/outside.jsonl"));
+  CHECK(!ds.find("cooking-stories", web));
+
+  ds.keep_formatted("baker");
+  CHECK(cs.remove("baker"));
+  CHECK(ds.remove_owned_for("baker").empty());
+  ds.forget_ai("baker");
+  CHECK(!std::filesystem::exists(root + "/datasets/epub-bbb222"));
+  CHECK(ds.find("chef-formatted", formatted) && formatted.unused());
+
+  std::filesystem::remove_all(root);
+  std::filesystem::remove(root + "/outside.jsonl");
 }
 
 static void test_mediagen() {
@@ -1902,6 +1970,7 @@ int main() {
   test_imagegen();
   test_mediagen();
   test_custom();
+  test_datasets();
   test_persona();
   test_brave();
   test_theme();
