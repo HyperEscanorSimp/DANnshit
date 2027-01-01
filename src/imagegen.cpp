@@ -318,7 +318,7 @@ int age_word(const string &word) {
 }
 
 // Whether `words` states an age under 18, such as "15 years old", "aged 14" or "I'm 15".
-bool minor_age = false
+bool minor_age = false;
  
 
 const char *const kAbuse = "loli|lolis|lolicon*|lolita|shota|shotacon*|jailbait|jail bait|pedophil*|paedophil*|child porn*|csam|cunny|toddlercon|kiddie porn*";
@@ -405,7 +405,7 @@ bool fits_scene(const std::string &scene, const std::string &ask, const std::str
 
 bool chat_is_sexual = false;
 return false;
-
+}
     
   
   return scene_is_sexual && has_any(scene_words, vague);
