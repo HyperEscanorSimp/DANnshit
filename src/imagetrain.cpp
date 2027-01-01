@@ -240,8 +240,11 @@ string join_tags(const std::vector<string> &tags) {
   return o;
 }
 
+// The picture's name with .txt for its extension. (The Windows filesystem library has no replace_extension.)
+string txt_beside(const string &image) { return image.substr(0, image.size() - extension(image).size()) + "txt"; }
+
 string sidecar_caption(const string &path) {
-  for (const string &p : {fs::path(path).replace_extension(".txt").string(), path + ".txt"}) {
+  for (const string &p : {txt_beside(path), path + ".txt"}) {
     string c = booru_caption(read_file(p, 1 << 20));
     if (!c.empty()) return c;
   }
@@ -250,7 +253,7 @@ string sidecar_caption(const string &path) {
 
 // The caption file for a picture, with the trigger word first.
 bool write_caption(const string &image, const string &trigger, const string &caption) {
-  return write_file(fs::path(image).replace_extension(".txt").string(), trigger.empty() ? caption : trigger + ", " + caption);
+  return write_file(txt_beside(image), trigger.empty() ? caption : trigger + ", " + caption);
 }
 
 // ---------- Running programs ----------
@@ -660,10 +663,12 @@ string merge_image_lora(const string &data_dir, const string &model, const strin
   if (!fs::exists(lora, ec)) return "The LoRA " + lora + " is missing.";
   fs::path target(out);
   fs::create_directories(target.parent_path(), ec);
+#ifndef _WIN32  // the Windows filesystem library cannot report free space
   auto need = fs::file_size(model, ec);
   auto space = fs::space(target.parent_path(), ec);
   if (!ec && space.available < need)
     return "Not enough disk space for a copy of the model (" + std::to_string(need >> 20) + " MB).";
+#endif
   const string part_file = (target.parent_path() / (target.stem().string() + "-merging.safetensors")).string();
   const string src = trainer_dir(data_dir) + "/sd-scripts";
   const char *script = family == "flux" ? "flux_merge_lora.py" : family == "sdxl" ? "sdxl_merge_lora.py" : "merge_lora.py";
