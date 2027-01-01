@@ -332,7 +332,7 @@ const char *const kMinor =
     "niece*|nephew*|youngster*|youthful|barely legal|ageplay|age play|aged up|grader*|freshman|sophomore|"
     "ni\xC3\xB1" "a*|ni\xC3\xB1o*|enfant*|fillette*|minderj\xC3\xA4hrig*|bambin*|crian\xC3\xA7" "a*|menina*|menino*";
 
-}  // namespace
+  // namespace
 
 std::string take_scene_tag(std::string &text, bool streaming) {
   if (text.find_first_of("[<") == string::npos) return "";
