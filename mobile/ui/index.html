@@ -597,7 +597,7 @@ if(P.name||P.desc){if(l=='new')enterRp(true);else enterRp();return tell('Rolepla
 tell('Choose a character, or write your own with /persona name and /persona desc.',[...presetOpts(),['Custom','/persona edit']])}
 
 // Commands that exist only in the desktop app; used to give a clearer "unavailable here" message.
-const DESKTOP='addon addons attach audio background backup backups brave click code custom doubleclick edit exit files find foreground forget gpu listen memory music notify now optimize peer peers permission permissions profile queue quit remember remote save sfx skill skills sound speak split suggest task tasks tools upgrade upload video vision voice web workflow workflows'.split(' ');
+const DESKTOP='addon addons attach audio background backup backups brave click code custom dataset datasets doubleclick edit exit files find foreground forget gpu listen memory music notify now optimize peer peers permission permissions profile queue quit remember remote save sfx skill skills sound speak split suggest task tasks tools upgrade upload video vision voice web workflow workflows'.split(' ');
 // Slash-command dispatcher: splits "/name args" into c (name) and a (args), runs the matching
 // branch, reports errors as notices. /retry removes the last exchange and returns its user text
 // in `again`, which is re-asked after the command finishes.
