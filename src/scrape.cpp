@@ -199,6 +199,78 @@ string page_title(const string &html, const string &low, const string &region, c
   return html_text(inner_html(region, region_low, "<h1", "</h1"));
 }
 
+bool preface_mark(const string &open_low) {
+  for (const char *mark : {"work meta", "preface", "summary", "notes", "endnote", "end notes", "kudos", "comment",
+                           "feedback", "landmark", "chapter index", "chapter_index"})
+    if (open_low.find(mark) != string::npos) return true;
+  return false;
+}
+
+string inner_from(const string &html, const string &low, size_t tag_at) {
+  string name = tag_name(low, tag_at);
+  size_t gt = low.find('>', tag_at);
+  if (name.empty() || gt == string::npos) return "";
+  size_t end = skip_element(low, tag_at, name);
+  size_t close = low.rfind("</" + name, end);
+  if (close == string::npos || close < gt) close = end;
+  return html.substr(gt + 1, close - gt - 1);
+}
+
+string inner_id(const string &html, const string &low, const string &id) {
+  for (const char *quote : {"id=\"", "id='"}) {
+    string key = string(quote) + id + quote[3];
+    size_t at = low.find(key);
+    if (at == string::npos) continue;
+    size_t tag = low.rfind('<', at);
+    if (tag != string::npos) return inner_from(html, low, tag);
+  }
+  return "";
+}
+
+string region_text(const string &region) {
+  string low = lower(region), out, part;
+  auto flush = [&] {
+    string t = collapse_ws(html_text(part));
+    part.clear();
+    if (t.empty()) return;
+    if (!out.empty()) out += "\n\n";
+    out += t;
+  };
+  for (size_t i = 0; i < region.size();) {
+    if (region[i] != '<') {
+      part += region[i++];
+      continue;
+    }
+    if (low.compare(i, 4, "<!--") == 0) {
+      size_t end = low.find("-->", i + 4);
+      i = end == string::npos ? region.size() : end + 3;
+      continue;
+    }
+    string name = tag_name(low, i);
+    size_t gt = low.find('>', i);
+    string open = gt == string::npos ? low.substr(i) : low.substr(i, gt - i + 1);
+    bool closing = i + 1 < low.size() && low[i + 1] == '/';
+    if (!closing && (chrome_tag(name) || chrome_attrs(open) || preface_mark(open) || name == "dl")) {
+      i = skip_element(low, i, name);
+      flush();
+      continue;
+    }
+    if (block_tag(name) || name == "br") flush();
+    i = gt == string::npos ? region.size() : gt + 1;
+  }
+  flush();
+  return out;
+}
+
+string summary_text(const string &html) {
+  string low = lower(html);
+  size_t at = low.find("summary");
+  if (at == string::npos) return "";
+  size_t tag = low.rfind('<', at);
+  if (tag == string::npos) return "";
+  return collapse_ws(html_text(inner_from(html, low, tag)));
+}
+
 // Prefer the story container, then the page body.
 void content_region(const string &html, const string &low, string &region, string &region_low) {
   for (const char *open : {"<article", "<main"}) {
@@ -357,45 +429,34 @@ bool later_part_url(const string &url) {
   return false;
 }
 
-string page_author(const string &html) {
+string work_title(const string &html) {
   string low = lower(html);
-  for (size_t at = low.find("<meta"); at != string::npos; at = low.find("<meta", at + 1)) {
-    string prop = lower(attr_value(html, low, at, "name"));
-    if (prop.empty()) prop = lower(attr_value(html, low, at, "property"));
-    if (prop == "author" || prop == "article:author" || prop == "og:article:author") {
-      string author = html_text(attr_value(html, low, at, "content"));
-      if (!author.empty() && author.find("http") != 0) return author;
-    }
+  for (size_t at = low.find("<h2"); at != string::npos; at = low.find("<h2", at + 1)) {
+    string open = low.substr(at, std::min(low.find('>', at), low.size()) - at);
+    if (open.find("title") == string::npos) continue;
+    string title = collapse_ws(html_text(inner_from(html, low, at)));
+    if (!title.empty()) return title;
   }
-  for (size_t at = low.find("<a"); at != string::npos; at = low.find("<a", at + 2)) {
-    if (lower(attr_value(html, low, at, "rel")).find("author") == string::npos) continue;
-    size_t end = low.find('>', at), close = low.find("</a", end);
-    if (end == string::npos) break;
-    string author = html_text(html.substr(end + 1, (close == string::npos ? html.size() : close) - end - 1));
-    if (!author.empty()) return author;
-  }
-  for (const char *mark : {"class=\"author\"", "class='author'", "class=\"byline\"", "rel=\"author\""}) {
-    size_t at = low.find(mark);
-    if (at == string::npos) continue;
-    size_t tag = low.rfind('<', at), end = low.find('>', at);
-    if (tag == string::npos || end == string::npos) continue;
-    string name = tag_name(low, tag);
-    size_t close = low.find("</" + name, end);
-    string author = html_text(html.substr(end + 1, (close == string::npos ? html.size() : close) - end - 1));
-    if (author.size() > 3 && author.size() < 80) {
-      if (lower(author).rfind("by ", 0) == 0) author = trim(author.substr(3));
-      return author;
-    }
-  }
-  return "";
+  string region, region_low;
+  content_region(html, low, region, region_low);
+  string title = page_title(html, low, region, region_low);
+  size_t cut = title.find(" - ");
+  if (cut != string::npos && title.find("Archive of Our Own") != string::npos) title.resize(cut);
+  return title;
 }
 
 string story_body(const string &html) {
-  string text = story_text(html), low = lower(html), region, region_low;
-  content_region(html, low, region, region_low);
-  string title = page_title(html, low, region, region_low);
-  if (!title.empty() && lower(text).rfind(lower(title), 0) == 0) text = trim(text.substr(title.size()));
-  return text;
+  string low = lower(html), body = region_text(inner_id(html, low, "chapters"));
+  if (body.size() < 100) {
+    string region, region_low;
+    content_region(html, low, region, region_low);
+    body = region_text(region);
+  }
+  string summary = summary_text(html);
+  if (!summary.empty() && body.find(summary.substr(0, std::min<size_t>(summary.size(), 48))) != string::npos &&
+      body.size() < summary.size() + 120)
+    return "";
+  return body;
 }
 
 int link_count(const string &html) {
@@ -458,6 +519,7 @@ int chapter_links(const string &base, const string &html) {
 
 bool landing_page(const string &url, const string &html) {
   if (nonstory_url(url) || later_part_url(url)) return false;
+  if (story_body(html).size() >= 400) return false;
   bool entry = false;
   for (auto &a : page_anchors(url, html)) entry |= entry_label(a.text) || full_work_label(a.text);
   int chapters = chapter_links(url, html);
@@ -538,21 +600,37 @@ string next_story_link(const string &base, const string &html) {
   return best;
 }
 
-string story_document(const string &title, const string &author, const string &body, const string &summary = "") {
-  string out = title;
-  if (!author.empty()) out += "\nby " + author;
-  if (!summary.empty()) out += "\nSummary: " + summary;
-  if (!body.empty()) out += "\n\n" + body;
-  return out + "\n";
+string story_document(const string &body) { return body + "\n"; }
+
+bool ao3_host(const string &url) {
+  string host = lower(origin(url));
+  return host.find("archiveofourown.org") != string::npos;
 }
 
-string short_summary(string text) {
-  text = collapse_ws(text);
-  if (text.size() > 300) {
-    size_t cut = text.rfind(' ', 300);
-    text = text.substr(0, cut == string::npos || cut < 80 ? 300 : cut) + "...";
-  }
-  return text;
+string ao3_work_id(const string &url) {
+  string path = path_only(url);
+  size_t at = lower(path).find("/works/");
+  if (at == string::npos) return "";
+  at += 7;
+  size_t end = at;
+  while (end < path.size() && std::isdigit((unsigned char)path[end])) end++;
+  return end > at ? path.substr(at, end - at) : "";
+}
+
+string ao3_full_url(const string &url) {
+  string id = ao3_work_id(url);
+  return id.empty() ? "" : "https://archiveofourown.org/works/" + id + "?view_adult=true&view_full_work=true";
+}
+
+bool adult_gate(const string &html) {
+  string low = lower(html);
+  return low.find("view_adult=true") != string::npos &&
+         (low.find("adult content") != string::npos || low.find("proceed") != string::npos) && low.find("id=\"chapters\"") == string::npos;
+}
+
+string with_adult(string url) {
+  if (url.find("view_adult=true") != string::npos) return url;
+  return url + (url.find('?') == string::npos ? "?" : "&") + "view_adult=true";
 }
 
 }  // namespace
@@ -777,15 +855,33 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
     }
     if (type.find("text/html") == string::npos) continue;
     saw_html = true;
+    if (adult_gate(page.body)) {
+      string open = with_adult(page.url);
+      if (open != page.url && robots_allows(robots.body, path_of(open))) {
+        pause(first);
+        tries++;
+        WebPage adult;
+        if (fetch(open, kPageBytes, adult) && origin(adult.url) == root) page = std::move(adult);
+      }
+    }
+    if (ao3_host(page.url) && !ao3_work_id(page.url).empty() && page.url.find("view_full_work=true") == string::npos) {
+      string full = ao3_full_url(page.url);
+      if (!full.empty() && robots_allows(robots.body, path_of(full))) {
+        pause(first);
+        tries++;
+        WebPage whole;
+        if (fetch(full, kPageBytes, whole) && origin(whole.url) == root) page = std::move(whole), collected.insert(full);
+      }
+    }
     enqueue(page.url, page.body);
     bool landing = landing_page(page.url, page.body);
     if (!landing && !story_page(page.url, page.body)) continue;
 
     string low = lower(page.body), region, region_low;
     content_region(page.body, low, region, region_low);
-    string title = page_title(page.body, low, region, region_low);
+    string title = work_title(page.body);
     if (title.empty()) title = "Story " + number;
-    string author = page_author(page.body), summary, body;
+    string body;
     auto take = [&](const string &from, const string &html) {
       seen.insert(from);
       collected.insert(from);
@@ -801,7 +897,6 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
       if (!extra.empty() && body.find(extra) == string::npos) body += (body.empty() ? "" : "\n\n") + extra;
     };
     if (landing) {
-      summary = short_summary(story_body(page.body));
       string full = full_work_link(page.url, page.body);
       string start_at = full.empty() ? start_story_link(page.url, page.body) : full;
       std::vector<string> chapters = full.empty() ? chapter_list(page.url, page.body) : std::vector<string>{};
@@ -815,7 +910,6 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         take(more.url, more.body);
         if (landing_page(more.url, more.body)) break;
         append_body(story_body(more.body));
-        if (author.empty()) author = page_author(more.body);
         html = more.body, here = more.url;
         string follow = next_story_link(here, html);
         if (!follow.empty()) {
@@ -840,7 +934,6 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         if (!fetch_part(follow, more)) break;
         take(more.url, more.body);
         append_body(story_body(more.body));
-        if (author.empty()) author = page_author(more.body);
         here = more.url, html = more.body;
       }
       if (body.size() < 100) continue;
@@ -849,7 +942,7 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
     if (!titles.insert(key).second || !prints.insert(print).second) continue;
     string name = story_filename(title), stem = name.substr(0, name.size() - 4);
     for (int i = 2; fs::exists(dir + "/" + name); i++) name = stem + "-" + std::to_string(i) + ".txt";
-    if (!save(name, story_document(title, author, body, summary))) continue;
+    if (body.size() < 100 || !save(name, story_document(body))) continue;
     saved_stories.push_back(name), s.pages++;
     note();
   }
