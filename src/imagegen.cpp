@@ -429,10 +429,6 @@ bool fits_scene(const std::string &scene, const std::string &ask, const std::str
   return false;
 }
 
-bool describes_minor = false;
-
-bool unsafe_scene = false;
-
 bool chat_is_sexual = false;
 return false;
 
