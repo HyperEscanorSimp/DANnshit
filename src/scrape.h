@@ -16,6 +16,7 @@ WebFetch curl_fetch(std::atomic<int> *pid, const std::string &part);
 struct Scrape {
   std::string error;
   int pages = 0, data_files = 0;  // pages is the number of stories saved
+  int skipped = 0;                // landing pages whose story text could not be reached
 };
 // Title and readable story text from an HTML page, with tags, scripts, styles and page chrome removed.
 std::string story_text(const std::string &html);
@@ -23,7 +24,7 @@ std::string story_text(const std::string &html);
 std::string story_filename(const std::string &title);
 
 // Finds up to `max_stories` stories on the same site and section as `url` and saves each as its own text file.
-// Listing and other non-story pages are only used to find story links. Multi-page stories are combined.
+// Listing pages and story summary pages are only used to find the real story text. Multi-page stories are combined.
 // When pages link to JSON Lines, CSV or TSV files, those are saved instead. Obeys robots.txt.
 // `saved` is updated with the number of stories written so far.
 Scrape scrape_site(const std::string &url, int max_stories, const std::string &dir, const WebFetch &fetch,

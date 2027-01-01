@@ -5679,6 +5679,7 @@ struct App {
             [this, found, name, dir] {
               if (!found->error.empty()) return notice(found->error);
               notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " story(ies).") +
+                     (found->skipped ? " Skipped " + std::to_string(found->skipped) + " whose story text could not be reached." : "") +
                      " Check the site's terms allow this use.");
               CustomAI now;
               if (customs.get(name, now)) add_dataset(now, dir);
