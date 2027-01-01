@@ -1060,7 +1060,7 @@ public class MainActivity extends Activity {
               try {
                 imageNet.download(im.url, file(im), im.sha256, (done, total) -> {
                   try {
-                    Keep.progress(this, done, total);
+                    Keep.progress(MainActivity.this, done, total);
                     event("imageDownload", new JSONObject().put("done", done).put("total", total));
                   } catch (Exception ignored) {
                     // Progress is best-effort.
