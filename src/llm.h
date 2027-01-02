@@ -38,11 +38,11 @@ class Llm {
   ~Llm();
   void load(const std::string &path, const std::string &format = "auto");
   void unload_model();
-  // `budget` overrides the reply length in tokens when nonzero. `unloop` pushes harder against repeated lines.
+  // `budget` overrides reply tokens; `unloop` discourages repeated lines; `direct` skips reasoning for this request.
   void generate(const std::string &system, const std::vector<Message> &history, bool tools = false, int budget = 0,
-                int chat_tools = 0, bool unloop = false);
+                int chat_tools = 0, bool unloop = false, bool direct = false);
   // Prefills the system prompt and any earlier turns in the background so the next reply starts sooner.
-  void warm(const std::string &system, bool tools, const std::vector<Message> &history = {});
+  void warm(const std::string &system, bool tools, const std::vector<Message> &history = {}, bool direct = false);
   // Stops a background warmup so other work gets the CPU.
   void stop_warm();
   void stop() { cancel_ = true; }
@@ -71,8 +71,8 @@ class Llm {
   void run();
   void do_load(const std::string &path, const std::string &format);
   void do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget,
-                   int chat_tools);
-  void do_warm(const std::string &system, bool tools, std::vector<Message> history);
+                   int chat_tools, bool direct);
+  void do_warm(const std::string &system, bool tools, std::vector<Message> history, bool direct);
   bool warming_ = false;
   void unload();
   void emit(LlmEvent::Kind k, std::string t = "");
@@ -90,6 +90,7 @@ class Llm {
   std::vector<Message> pending_history_;
   bool has_warm_ = false, has_gen_ = false, quit_ = false, pending_tools_ = false, pending_unload_ = false;
   std::atomic<bool> cancel_{false}, finish_step_{false};
+  std::atomic<bool> warm_stop_{false};
   int wake_r_ = -1, wake_w_ = -1;
   std::atomic<LlmState> state_{LlmState::Empty};
   std::atomic<double> eta_end_{-1};  // when the current reply should finish, or -1
@@ -98,6 +99,7 @@ class Llm {
   int pending_budget_ = 0;
   int pending_chat_tools_ = 0;
   bool pending_unloop_ = false, unloop_ = false;
+  bool pending_direct_ = false;
   void make_sampler();
   double prompt_rate_ = 0, gen_rate_ = 0;  // tokens per second
   double typical_ = 0;                     // usual reply length in tokens

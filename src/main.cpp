@@ -1668,9 +1668,17 @@ struct App {
     if (scene_turn) judge_system = plain_prompt(), judge_history = history;
     note_prompt(history, src);
     eye.drop_ahead();
-    llm->generate(plain ? plain_prompt() : system_prompt(), history, store.cfg.tools && !plain, 0,
+    cancel_stream_speech();
+    speech_for_turn = quick_reply() && speaking_on();
+    speech_canceled = false;
+    speech_from = 0;
+    speech_model = speech_for_turn ? voice_for(false) : VisionModel{};
+    if (speech_model.path.empty()) speech_for_turn = false;
+    if (quick_reply() && overlay_turn_at == std::chrono::steady_clock::time_point{})
+      overlay_turn_at = std::chrono::steady_clock::now();
+    llm->generate(reply_prompt(plain), history, store.cfg.tools && !plain, 0,
                   (task_tool_on ? kTaskToolOn : 0) | (model_tool_on ? kModelToolOn : 0) | extra_tools,
-                  plain && has_persona());
+                  plain && has_persona(), quick_reply());
     msgs.push_back({Role::Assistant, "", 0, ""});
     active = (int)msgs.size() - 1;
     dirty = true;
@@ -1682,6 +1690,7 @@ struct App {
     if (!job) stop_flow();
     stopped = true;
     llm->stop();
+    cancel_stream_speech();
   }
 
   // Chat-only mode applies to the open chat, not to peer jobs or subtasks.
@@ -1719,10 +1728,19 @@ struct App {
   }
 
   std::string warm_key;
+  bool quick_reply() { return overlay.active() && !job && !chat_remote; }
+
+  std::string reply_prompt(bool plain) {
+    std::string sys = plain ? plain_prompt() : system_prompt();
+    if (quick_reply()) sys += "\nThis is a live gaming voice conversation. Answer directly in one to three short sentences, "
+                              "unless the user asks for detail. Put the useful answer first. Do not narrate your reasoning.";
+    return sys;
+  }
+
   void warm_chat(bool always = true) {
     if (llm->state() != LlmState::Ready || task_id || busy() || !waiting.empty() || job) return;
     bool p = plain_mode();
-    std::string sys = p ? plain_prompt() : system_prompt();
+    std::string sys = reply_prompt(p);
     bool tools = store.cfg.tools && !p;
     size_t n = chat_len();
     fit_model_from(n);
@@ -1745,7 +1763,7 @@ struct App {
     std::string key = std::to_string(store.chat) + (tools ? "t" : "n") + (history.empty() ? "0" : "1") + ":" + sys;
     if (!always && key == warm_key) return;
     warm_key = key;
-    llm->warm(sys, tools, history);
+    llm->warm(sys, tools, history, quick_reply());
   }
 
   void handle_tool_call(const std::string &raw) {
@@ -2200,8 +2218,9 @@ struct App {
     if (p > 0) kill(p, SIGTERM);
   }
 
-  void run_job(const std::string &status, std::function<void()> work, std::function<void()> done, bool stoppable = false) {
-    llm->stop_warm();
+  void run_job(const std::string &status, std::function<void()> work, std::function<void()> done, bool stoppable = false,
+               bool keep_warm = false) {
+    if (!keep_warm) llm->stop_warm();
     if (!look_next) eye.drop_ahead();
     look_next = false;
     job_cancel = false;
@@ -3843,6 +3862,18 @@ struct App {
   // ---------- Voice ----------
 
   VisionEngine ear;
+  VisionEngine speaker;
+  SpeechJob speech_job;
+  Player speech_player;
+  std::deque<std::string> speech_chunks;
+  std::string speech_ready;
+  VisionModel speech_model;
+  size_t speech_from = 0;
+  unsigned speech_file = 0;
+  bool speech_for_turn = false, speech_canceled = true, speech_resident = false, overlay_ear_resident = false;
+  std::chrono::steady_clock::time_point overlay_turn_at{};
+  double overlay_text_delay = -1, overlay_audio_delay = -1;
+  std::atomic<int> overlay_asr_ms{-1};
   Player player;
   Overlay overlay;
   bool overlay_always = true, overlay_mic = false, overlay_text = false, overlay_voice = false;
@@ -3865,6 +3896,79 @@ struct App {
   uint64_t heard_sum = 0;
 
   bool speaking_on() const { return store.cfg.get("speak") == "on" || (overlay.active() && overlay_voice); }
+
+  bool stream_speech_busy() const {
+    return speech_job.busy() || speech_player.playing() || !speech_ready.empty() || !speech_chunks.empty();
+  }
+
+  void cancel_stream_speech(bool wait = false) {
+    speech_canceled = true;
+    speech_chunks.clear();
+    speech_job.cancel();
+    if (wait) speech_job.stop();
+    speech_player.stop();
+    if (!speech_ready.empty()) std::remove(speech_ready.c_str());
+    speech_ready.clear();
+  }
+
+  void queue_stream_speech(const std::string &raw, bool finished) {
+    if (!speech_for_turn || speech_canceled) return;
+    std::string text = raw;
+    if (scene_tags) strip_notes(text), take_scene_tag(text);
+    if (speaker_rp) strip_speakers(text, speaker_them, speaker_you);
+    for (;;) {
+      size_t before = speech_from;
+      std::string chunk = speech_chunk(text, speech_from, finished);
+      if (!chunk.empty()) speech_chunks.push_back(std::move(chunk));
+      if (before == speech_from) break;
+    }
+  }
+
+  void update_stream_speech() {
+    if (overlay_ear_resident && !overlay.active() && !working) {
+      ear.unload();
+      overlay_ear_resident = false;
+    }
+    SpeechClip clip;
+    if (speech_job.poll(clip)) {
+      if (clip.canceled || !clip.error.empty()) {
+        std::remove(clip.path.c_str());
+        if (!clip.canceled) {
+          cancel_stream_speech();
+          notice(clip.error);
+        }
+      } else {
+        speech_ready = std::move(clip.path);
+      }
+    }
+    if (speech_resident && !speech_job.busy() && (!overlay.active() || !speaking_on())) {
+      speaker.unload();
+      speech_resident = false;
+    }
+    if (!speech_ready.empty() && !speech_player.playing() && !player.playing()) {
+      std::string err = speech_player.play(speech_ready);
+      speech_ready.clear();
+      if (!err.empty()) cancel_stream_speech(), notice(err);
+      else if (overlay_audio_delay < 0)
+        overlay_audio_delay = std::chrono::duration<double>(std::chrono::steady_clock::now() - overlay_turn_at).count();
+    }
+    if (!speech_canceled && !speech_job.busy() && speech_ready.empty() && !speech_chunks.empty()) {
+      std::string text = std::move(speech_chunks.front());
+      speech_chunks.pop_front();
+      std::string wav = store.data_dir + "/voice-stream-" + std::to_string(speech_file++ % 2) + ".wav";
+      VisionModel model = speech_model;
+      std::string who = store.cfg.get("voice_name");
+      int threads = store.cfg.threads;
+      speaker.cancel = false;
+      speech_resident = true;
+      speech_job.start(wav, [this, model, text, who, wav, threads] {
+        std::string err;
+        if (!speaker.speak(model.path, model.mmproj, text, who, wav, threads, err, nullptr, true) && err.empty())
+          err = "Could not generate speech.";
+        return err;
+      }, [this] { speaker.cancel = true; });
+    }
+  }
 
   void download_overlay_models(const std::string &mode, bool speech_only = false) {
     if (overlay_setup) {
@@ -3940,6 +4044,7 @@ struct App {
     std::string sm = url_model_name(s.url), sr = url_model_name(s.proj);
     std::string vd = vision.dir() + "/" + vm.substr(0, vm.size() - 5);
     std::string sd = store.data_dir + "/voice/" + sm.substr(0, sm.size() - 5);
+    cancel_stream_speech();
     if (overlay_recording) cancel_job();
     overlay_setup = true;
     overlay_setup_mode = "fast";
@@ -3970,12 +4075,17 @@ struct App {
       if (!overlay.active()) return notice(status + "\nGlobal hotkeys are inactive until the overlay starts.");
       status += std::string("\nMicrophone is ") + (overlay_mic ? "enabled" : "muted") +
                 (overlay_always ? " (always-on mode)." : " (hotkey mode).");
+      status += "\nLow-latency replies: reasoning off, speech starts sentence-by-sentence.";
+      if (overlay_asr_ms >= 0) status += "\nLast transcription: " + std::to_string(overlay_asr_ms.load()) + " ms.";
+      if (overlay_text_delay >= 0) status += "\nFirst text after question: " + std::to_string((int)(overlay_text_delay * 1000)) + " ms.";
+      if (overlay_audio_delay >= 0) status += "\nSpeech playback requested after question: " + std::to_string((int)(overlay_audio_delay * 1000)) + " ms.";
       if (overlay.hotkey(Overlay::Talk).empty()) return notice(status + "\n" + overlay.warning());
       return notice(status + "\n" + overlay.hotkey(Overlay::Talk) + ": start/finish hotkey recording. " +
                     overlay.hotkey(Overlay::Mute) + ": mute/unmute. " + overlay.hotkey(Overlay::Text) + ": text/circle.");
     }
     if (a == "fast") return fast_overlay();
     if (a == "off") {
+      cancel_stream_speech();
       overlay_mic = false;
       if (overlay_setup) {
         overlay_setup = false;
@@ -4003,7 +4113,7 @@ struct App {
     if (a == "voice" || a == "silent") {
       if (a == "voice" && voice_for(false).path.empty()) return download_overlay_models("voice", true);
       overlay_voice = a == "voice";
-      if (!overlay_voice) player.stop(), to_speak.clear();
+      if (!overlay_voice) cancel_stream_speech(), player.stop(), to_speak.clear();
       return notice(overlay_voice ? "DAN will speak overlay replies." : "Overlay speech is off. /overlay text shows replies.");
     }
     if (a != "on" && a != "always" && a != "hotkey")
@@ -4093,7 +4203,7 @@ struct App {
 
   bool overlay_can_listen() {
     return overlay.active() && overlay_mic && !busy() && !task_id && !job && !confirming && !picking && !listing &&
-           !dl.active() && !player.playing() && to_speak.empty() && input.empty() && attachment.empty() &&
+           !dl.active() && !player.playing() && !stream_speech_busy() && to_speak.empty() && input.empty() && attachment.empty() &&
            waiting.empty() && urgent.empty() && !editing && !building && llm->state() == LlmState::Ready;
   }
 
@@ -4114,7 +4224,8 @@ struct App {
     if (overlay_always && time_s >= overlay_resume_at && overlay_can_listen()) listen("", true);
     std::string status = !overlay_mic ? "Mic muted" : confirming ? "Confirm the action in DAN" :
                          recording ? "Listening..." : overlay_recording ? "Transcribing..." :
-                         player.playing() ? "Speaking..." : busy() || task_id ? "Working..." :
+                         player.playing() || speech_player.playing() ? "Speaking..." : busy() || task_id ? "Working..." :
+                         stream_speech_busy() ? "Preparing speech..." :
                          overlay_always ? "Mic ready" : overlay.hotkey(Overlay::Talk) + " to talk";
     overlay.draw(status, overlay_message.empty() ? last_reply() : overlay_message, overlay_text, recording && overlay_mic);
   }
@@ -4149,6 +4260,7 @@ struct App {
   void listen(const std::string &file, bool overlay_input = false) {
     VisionModel m = voice_for(true);
     if (m.path.empty()) return offer_voice("Voice input needs a voice model that can listen.");
+    cancel_stream_speech();
     player.stop();
     stop_rec = false;
     heard.clear();
@@ -4168,16 +4280,22 @@ struct App {
         return;
       }
     }
+    if (overlay_input && rec) warm_chat();
+    if (overlay_input) overlay_ear_resident = true;
     recording = rec;
     run_job(rec ? "listening...  (Enter when done, Esc cancels)" : "transcribing...  (Esc to stop)", [=] {
       if (rec) {
         // Load the voice model while the user is speaking.
         ear.preload(m.path, m.mmproj, threads);
-        voice_err = record_audio(wav, stop_rec, &voice_no_speech);
+        voice_err = record_audio(wav, stop_rec, &voice_no_speech, overlay_input ? 800 : 1500);
         recording = false;
         if (!voice_err.empty() || job_cancel) return;
       }
-      ear.listen(m.path, m.mmproj, wav, threads, heard, voice_err);
+      llm->stop_warm();
+      auto began = std::chrono::steady_clock::now();
+      ear.listen(m.path, m.mmproj, wav, threads, heard, voice_err, overlay_input);
+      if (overlay_input)
+        overlay_asr_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
       if (rec) std::remove(wav.c_str());
     }, [=] {
       recording = false;
@@ -4227,10 +4345,11 @@ struct App {
       }
       edit_in_input(t);
       notice("Heard: " + t + "\nPress Enter to send it.");
-    }, true);
+    }, true, overlay_input && rec);
   }
 
   void speak(const std::string &text) {
+    cancel_stream_speech();
     VisionModel m = voice_for(false);
     if (m.path.empty()) return offer_voice("Spoken replies need a voice model.");
     std::string t = speakable(text);
@@ -4289,12 +4408,15 @@ struct App {
       if (a == "on" && voice_for(false).path.empty()) return offer_voice("Spoken replies need a voice model.");
       store.cfg.extra["speak"] = a;
       store.save_config();
-      if (a == "off") player.stop();
+      if (a == "off") overlay_voice = false, cancel_stream_speech(), player.stop(), to_speak.clear();
       return notice(a == "on" ? "DAN will speak its replies." : "Spoken replies are off.");
     }
     if (a == "download") return offer_voice("");
-    if (a == "stop") return player.stop();
+    if (a == "stop") return cancel_stream_speech(), player.stop(), to_speak.clear();
     if (a == "unload") {
+      cancel_stream_speech(true);
+      speaker.unload();
+      speech_resident = false;
       ear.unload();
       return notice("Unloaded the voice model.");
     }
@@ -6619,6 +6741,7 @@ struct App {
   }
 
   void play_media(const std::string &path) {
+    cancel_stream_speech();
     std::string e = player.play(path);
     playing_media = e.empty();
     if (!e.empty()) notice(e);
@@ -6679,7 +6802,7 @@ struct App {
       if (v.empty()) return notice("No audio has been made yet.");
       return a == "play" ? play_media(v) : open_media(v);
     }
-    if (a == "stop") return player.stop();
+    if (a == "stop") return cancel_stream_speech(), player.stop();
     if (a.rfind("use ", 0) == 0 && index_arg(trim(a.substr(4)), list.size()) >= 0) {
       store.cfg.extra["audio"] = list[index_arg(trim(a.substr(4)), list.size())];
       store.save_config();
@@ -6769,6 +6892,9 @@ struct App {
         vision.model.clear(), vision.mmproj.clear();
         vision.save();
       } else if (kind == "voice") {
+        cancel_stream_speech(true);
+        speaker.unload();
+        speech_resident = false;
         player.stop();
         ear.unload();
         clear_addons();
@@ -7306,6 +7432,11 @@ struct App {
 
   // Starts the reply to a message the user just sent.
   void chat_request(const std::string &line, bool remote_req) {
+    if (!remote_req && overlay.active() && !job) {
+      cancel_stream_speech();
+      overlay_turn_at = std::chrono::steady_clock::now();
+      overlay_text_delay = overlay_audio_delay = -1;
+    }
     if (!remote_req && overlay.active() && !job && asks_screen(line)) return overlay_screen_request(line);
     if (plain_mode()) {
       if (!remote_req && has_persona() && !avatar.rgb.empty() && persona.look.empty() && !persona.drawn && persona_tried != store.chat && vision_ready()) {
@@ -8542,6 +8673,9 @@ struct App {
             }
             m.text += e.text;
             refresh_view(m, true);
+            if (quick_reply() && overlay_text_delay < 0 && !m.view.empty())
+              overlay_text_delay = std::chrono::duration<double>(std::chrono::steady_clock::now() - overlay_turn_at).count();
+            queue_stream_speech(m.text, false);
             dirty = true;
             // Anything from the user's turn on is hidden, so there is no point writing it.
             if (speaker_rp) {
@@ -8616,11 +8750,13 @@ struct App {
             dirty = true;
             note_model_window();
             if (!raw.empty()) finish_replace();
-            if (!e.text.empty()) notice(e.text);
+            if (!e.text.empty()) cancel_stream_speech(), notice(e.text);
             else if (!stopped) {
+              bool streamed = speech_for_turn;
+              queue_stream_speech(raw, true);
               handle_tool_call(raw);
               scene_after(raw);
-              if (speaking_on() && !busy() && !job && !chat_remote) {
+              if (!streamed && speaking_on() && !busy() && !job && !chat_remote) {
                 to_speak = visible_text(raw, false);
                 if (scene_tags) strip_notes(to_speak), take_scene_tag(to_speak);
                 if (speaker_rp) strip_speakers(to_speak, speaker_them, speaker_you);
@@ -8671,6 +8807,7 @@ struct App {
       }
     }
 
+    update_stream_speech();
     if (!to_speak.empty() && !busy() && !task_id && llm->state() == LlmState::Ready) {
       std::string t;
       t.swap(to_speak);
@@ -12556,6 +12693,7 @@ struct App {
         else if (active >= 0) stop_reply();
         else if (looking) eye.cancel = true;
         else if (working && job_done && job_stoppable) cancel_job();
+        else if (stream_speech_busy()) cancel_stream_speech();
         else if (player.playing()) player.stop();
         else if (task_id) abort_task();
         else if (dl.active()) dl.cancel();
@@ -12919,7 +13057,10 @@ struct App {
       if (!m.text.empty()) store.append_history(m);
     }
     player.stop();
-    eye.unload(), ear.unload();
+    cancel_stream_speech(true);
+    std::remove((store.data_dir + "/voice-stream-0.wav").c_str());
+    std::remove((store.data_dir + "/voice-stream-1.wav").c_str());
+    eye.unload(), ear.unload(), speaker.unload();
     clear_addons();
     release_instance();
     remote.stop();

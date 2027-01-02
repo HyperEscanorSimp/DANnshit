@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -751,6 +752,64 @@ static void test_voice() {
   CHECK(select_voice_model(models, models[2].path, models[0].path, true).path == models[2].path);
   CHECK(select_voice_model(models, models[1].path, "", false).path == models[1].path);
   CHECK(select_voice_model({models[0]}, models[0].path, models[0].path, true).path.empty());
+  size_t from = 0;
+  CHECK(speech_chunk("Use the bow. Then dodge", from, false) == "Use the bow.");
+  CHECK(speech_chunk("Use the bow. Then dodge", from, false).empty());
+  CHECK(speech_chunk("Use the bow. Then dodge left.", from, true) == "Then dodge left.");
+  CHECK(speech_chunk("Use the bow. Then dodge left.", from, true).empty());
+  from = 0;
+  CHECK(speech_chunk("It costs 3.", from, false).empty() && from == 0);
+  CHECK(speech_chunk("It costs 3.5 gold. Go", from, false) == "It costs 3.5 gold.");
+  from = 0;
+  CHECK(speech_chunk("<think>Secret reasoning. More", from, false).empty() && from == 0);
+  CHECK(speech_chunk("<think>Secret reasoning.</think>Run away. Now", from, false) == "Run away.");
+  from = 0;
+  CHECK(speech_chunk("<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo hi.\"}}", from, false).empty());
+  CHECK(speech_chunk("{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo hi.\"}}", from, false).empty());
+  CHECK(speech_chunk("[{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo hi.\"}}]", from, false).empty());
+  CHECK(from == 0);
+  CHECK(speech_chunk("Short unfinished answer", from, false).empty());
+  CHECK(speech_chunk("Short unfinished answer", from, true) == "Short unfinished answer");
+  from = 0;
+  CHECK(speech_chunk("[DAN] Run away.", from, true) == "[DAN] Run away.");
+  from = 0;
+  std::string long_reply;
+  for (int i = 0; i < 40; i++) long_reply += "word ";
+  CHECK(speech_chunk(long_reply, from, false).size() <= 160 && from > 0);
+  from = 0;
+  CHECK(speech_chunk(long_reply + ".", from, true).size() <= 160 && from > 0);
+  {
+    SpeechJob job;
+    std::promise<void> started, canceled;
+    auto released = canceled.get_future();
+    job.start("", [&] {
+      started.set_value();
+      released.wait();
+      return "Stopped.";
+    }, [&] { canceled.set_value(); });
+    started.get_future().wait();
+    SpeechClip clip;
+    CHECK(job.busy() && !job.poll(clip));
+    job.cancel();
+    job.cancel();
+    for (int i = 0; i < 2000 && job.busy(); i++) {
+      if (job.poll(clip)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(!job.busy() && clip.canceled && clip.error == "Stopped.");
+    job.start("", [] { return "Speech failed."; }, [] {});
+    for (int i = 0; i < 2000 && job.busy(); i++) {
+      if (job.poll(clip)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(!job.busy() && !clip.canceled && clip.error == "Speech failed.");
+    job.start("", [] { return std::string(); }, [] {});
+    for (int i = 0; i < 2000 && job.busy(); i++) {
+      if (job.poll(clip)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(!job.busy() && !clip.canceled && clip.error.empty());
+  }
 #ifndef _WIN32
   namespace fs = std::filesystem;
   char tmpl[] = "/tmp/dan-record-XXXXXX";
@@ -775,6 +834,8 @@ static void test_voice() {
   recorder("/bin/cat '" + dir + "/speech.raw' > \"$raw\"\nexec /bin/sleep 5\n");
   CHECK(record_audio(wav, stop, &silent).empty() && !silent);
   CHECK(fs::file_size(wav) == pcm.size() + 44 && !fs::exists(wav + ".raw"));
+  CHECK(record_audio(wav, stop, &silent, 800).empty() && !silent);
+  CHECK(fs::file_size(wav) == 25600 + 44 && !fs::exists(wav + ".raw"));
   setenv("PATH", path.c_str(), 1);
   fs::remove_all(dir);
 #endif

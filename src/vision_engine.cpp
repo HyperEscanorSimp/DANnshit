@@ -38,6 +38,8 @@ struct VisionEngine::Impl {
   std::unique_ptr<ChatTemplate> chat;
   std::string tmpl, bos, eos;
   std::shared_ptr<common_tts_dicts> dicts;
+  std::string tts_source;
+  std::unique_ptr<jinja::program> tts_program;
   double used = 0;
   int64_t bytes = 0;
   int gpu = 0;
@@ -692,9 +694,9 @@ bool VisionEngine::run(void *bitmap, const std::string &prompt, bool think, int 
 }
 
 bool VisionEngine::listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads,
-                          std::string &text, std::string &error) {
-  Parker done_with{[this] { park(); }};
-  Parker drop{[this] { drop_file_pages(impl_.get()); }};
+                          std::string &text, std::string &error, bool keep_loaded) {
+  Parker done_with{[this, keep_loaded] { if (!keep_loaded) park(); }};
+  Parker drop{[this, keep_loaded] { if (!keep_loaded) drop_file_pages(impl_.get()); }};
   text.clear();
   if (!load(model, mmproj, threads, error)) return false;
   Impl &v = *impl_;
@@ -748,9 +750,9 @@ bool VisionEngine::listen(const std::string &model, const std::string &mmproj, c
 
 bool VisionEngine::speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
                          const std::string &out, int threads, std::string &error,
-                         const std::function<void(const std::string &, int)> &live) {
-  Parker done_with{[this] { park(); }};
-  Parker drop{[this] { drop_file_pages(impl_.get()); }};
+                         const std::function<void(const std::string &, int)> &live, bool keep_loaded) {
+  Parker done_with{[this, keep_loaded] { if (!keep_loaded) park(); }};
+  Parker drop{[this, keep_loaded] { if (!keep_loaded) drop_file_pages(impl_.get()); }};
   if (!load(model, mmproj, threads, error)) return false;
   Impl &v = *impl_;
   auto info = mtmd_gen_audio_get_info(v.mctx);
@@ -785,10 +787,13 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
       }
     }
     try {
-      jinja::lexer lexer;
-      auto res = lexer.tokenize(src);
-      jinja::program prog = jinja::parse_from_tokens(res);
-      jinja::context ctx(res.source);
+      if (!v.tts_program) {
+        jinja::lexer lexer;
+        auto res = lexer.tokenize(src);
+        v.tts_program = std::make_unique<jinja::program>(jinja::parse_from_tokens(res));
+        v.tts_source = res.source;
+      }
+      jinja::context ctx(v.tts_source);
       mtmd_context *mc = v.mctx;
       common_chat_tts_norm_add_builtins(ctx, v.dicts, [mc](const std::string &word) {
         char buf[512];
@@ -802,7 +807,7 @@ bool VisionEngine::speak(const std::string &model, const std::string &mmproj, co
       ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(v.bos));
       ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(v.eos));
       jinja::runtime rt(ctx);
-      prompt = jinja::runtime::gather_string_parts(rt.execute(prog))->as_string().str();
+      prompt = jinja::runtime::gather_string_parts(rt.execute(*v.tts_program))->as_string().str();
     } catch (const std::exception &e) {
       if (ref) mtmd_bitmap_free(ref);
       error = std::string("Could not prepare the text to speak: ") + e.what();

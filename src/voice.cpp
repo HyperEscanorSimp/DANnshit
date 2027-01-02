@@ -2,6 +2,7 @@
 
 #include "models.h"
 #include "store.h"
+#include "tools.h"
 
 #include <algorithm>
 #include <cctype>
@@ -77,7 +78,7 @@ static void write_wav(const std::string &path, const std::string &pcm, uint32_t 
   f.write(pcm.data(), (std::streamsize)pcm.size());
 }
 
-std::string record_audio(const std::string &out, const std::atomic<bool> &stop, bool *no_speech) {
+std::string record_audio(const std::string &out, const std::atomic<bool> &stop, bool *no_speech, int silence_ms) {
   if (no_speech) *no_speech = false;
   const int rate = 16000;
   std::string raw = out + ".raw";
@@ -104,6 +105,7 @@ std::string record_audio(const std::string &out, const std::atomic<bool> &stop, 
   int windows = 0, quiet = 0;
   bool heard = false;
   const size_t win = rate / 10 * 2;  // 100 ms
+  const int end_quiet = std::max(3, (silence_ms + 99) / 100);
   for (int ticks = 0; !stop && !ended && ticks < 600; ticks++) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     std::ifstream f(raw, std::ios::binary);
@@ -128,7 +130,7 @@ std::string record_audio(const std::string &out, const std::atomic<bool> &stop, 
       if (rms > floor) heard = true, quiet = 0;
       else if (heard) quiet++;
     }
-    if (heard && quiet >= 15) break;
+    if (heard && quiet >= end_quiet) break;
     if (!heard && windows >= 100) break;
   }
   bool early = ended;
@@ -149,6 +151,8 @@ std::string record_audio(const std::string &out, const std::atomic<bool> &stop, 
     return "No speech was heard.";
   }
   pcm.resize(pcm.size() & ~(size_t)1);
+  if (silence_ms < 1500 && heard && quiet >= end_quiet && quiet > 2)
+    pcm.resize(std::min(pcm.size(), seen - (size_t)(quiet - 2) * win));
   write_wav(out, pcm, rate);
   return "";
 }
@@ -215,6 +219,72 @@ std::string speakable(const std::string &text) {
     o.resize(cut + 1);
   }
   return trim(o);
+}
+
+std::string speech_chunk(const std::string &raw, size_t &from, bool finished) {
+  std::string visible = visible_text(raw, !finished);
+  size_t first = visible.find_first_not_of(" \n\t\r");
+  if (first != std::string::npos && visible[first] == '{') return "";
+  if (first != std::string::npos && visible[first] == '[') {
+    size_t next = visible.find_first_not_of(" \n\t\r", first + 1);
+    if (next == std::string::npos || visible[next] == '{' || visible[next] == '"') return "";
+  }
+  std::string text = speakable(visible);
+  if (from >= text.size()) return "";
+  size_t end = std::string::npos;
+  for (size_t i = from; i < std::min(text.size(), from + 160); i++) {
+    if (std::string(".!?").find(text[i]) != std::string::npos &&
+        ((i + 1 < text.size() && std::isspace((unsigned char)text[i + 1])) || (finished && i + 1 == text.size()))) {
+      end = i + 1;
+      break;
+    }
+  }
+  if (end == std::string::npos && text.size() - from >= 160) {
+    end = text.rfind(' ', from + 160);
+    if (end == std::string::npos || end <= from) end = std::string::npos;
+  }
+  if (end == std::string::npos && finished) end = text.size();
+  if (end == std::string::npos) return "";
+  std::string chunk = trim(text.substr(from, end - from));
+  from = end;
+  return chunk;
+}
+
+SpeechJob::~SpeechJob() {
+  stop();
+}
+
+void SpeechJob::stop() {
+  cancel();
+  if (thread_.joinable()) thread_.join();
+  if (!clip_.path.empty()) std::remove(clip_.path.c_str());
+  clip_ = {};
+  cancel_ = nullptr;
+}
+
+void SpeechJob::start(const std::string &path, std::function<std::string()> synthesize, std::function<void()> cancel) {
+  clip_ = {path, "", false};
+  cancel_ = std::move(cancel);
+  done_ = false;
+  thread_ = std::thread([this, synthesize = std::move(synthesize)] {
+    clip_.error = synthesize();
+    done_ = true;
+  });
+}
+
+void SpeechJob::cancel() {
+  if (!thread_.joinable() || clip_.canceled) return;
+  clip_.canceled = true;
+  cancel_();
+}
+
+bool SpeechJob::poll(SpeechClip &clip) {
+  if (!thread_.joinable() || !done_) return false;
+  thread_.join();
+  clip = std::move(clip_);
+  clip_ = {};
+  cancel_ = nullptr;
+  return true;
 }
 
 std::string Player::play(const std::string &file) {

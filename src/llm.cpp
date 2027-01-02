@@ -86,12 +86,13 @@ void Llm::unload_model() {
   cv_.wait(l, [this] { return !pending_unload_; });
 }
 
-void Llm::warm(const std::string &system, bool tools, const std::vector<Message> &history) {
+void Llm::warm(const std::string &system, bool tools, const std::vector<Message> &history, bool direct) {
   std::lock_guard<std::mutex> l(mu_);
   if (has_gen_ || !pending_load_.empty() || state_ != LlmState::Ready) return;
   pending_system_ = system;
   pending_history_ = history;
   pending_tools_ = tools;
+  pending_direct_ = direct;
   has_warm_ = true;
   cancel_ = false;
   cv_.notify_one();
@@ -123,13 +124,15 @@ void Llm::make_sampler() {
 void Llm::stop_warm() {
   std::lock_guard<std::mutex> l(mu_);
   has_warm_ = false;
+  warm_stop_ = true;
   if (state_ == LlmState::Ready) cancel_ = true;
 }
 
 void Llm::generate(const std::string &system, const std::vector<Message> &history, bool tools, int budget,
-                   int chat_tools, bool unloop) {
+                   int chat_tools, bool unloop, bool direct) {
   std::lock_guard<std::mutex> l(mu_);
   pending_unloop_ = unloop;
+  pending_direct_ = direct;
   pending_system_ = system;
   pending_history_ = history;
   pending_tools_ = tools;
@@ -137,6 +140,7 @@ void Llm::generate(const std::string &system, const std::vector<Message> &histor
   pending_chat_tools_ = chat_tools;
   has_gen_ = true;
   has_warm_ = false;
+  warm_stop_ = true;
   cancel_ = false;
   eta_end_ = -1;
   state_ = LlmState::Busy;
@@ -195,9 +199,13 @@ void Llm::run() {
       std::string sys = std::move(pending_system_);
       std::vector<Message> h = std::move(pending_history_);
       bool tools = pending_tools_;
+      bool direct = pending_direct_;
+      warming_ = true;
+      warm_stop_ = false;
       l.unlock();
-      do_warm(sys, tools, std::move(h));
-      if (warmed_ && fresh_) write_kept();
+      do_warm(sys, tools, std::move(h), direct);
+      warming_ = false;
+      if (warmed_ && fresh_ && !warm_stop_) write_kept();
       warmed_ = fresh_ = false;
       if (model_ && repacked_) release_mapped_pages(loaded_path_);
       if (cores_ > 1) use_ = cpu_use();
@@ -208,10 +216,11 @@ void Llm::run() {
       int budget = pending_budget_;
       int chat_tools = pending_chat_tools_;
       unloop_ = pending_unloop_;
+      bool direct = pending_direct_;
       has_gen_ = false;
       l.unlock();
       fresh_ = false;
-      do_generate(sys, h, tools, budget, chat_tools);
+      do_generate(sys, h, tools, budget, chat_tools, direct);
       if (model_ && repacked_) release_mapped_pages(loaded_path_);
       if (cores_ > 1) use_ = cpu_use();
     }
@@ -469,7 +478,7 @@ void Llm::do_load(const std::string &path, const std::string &format) {
   tuner_ = ThreadTuner(mp.n_gpu_layers > 0 ? 1 : th);
   cp.abort_callback = [](void *d) {
     auto *l = static_cast<Llm *>(d);
-    return l->cancel_ && !l->finish_step_;
+    return (l->cancel_ || (l->warming_ && l->warm_stop_)) && !l->finish_step_;
   };
   cp.abort_callback_data = this;
   cp.offload_kqv = cp.op_offload = mp.n_gpu_layers > 0;
@@ -779,7 +788,7 @@ void Llm::write_kept() {
   else std::remove(tmp.c_str());
 }
 
-void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> history) {
+void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> history, bool direct) {
   if (!ctx_) return;
   warm_drops_ = drops_;
   read_kept();
@@ -789,14 +798,12 @@ void Llm::do_warm(const std::string &system, bool tools, std::vector<Message> hi
   if (earlier) {
     // Prepare everything before the user's next message.
     history.push_back({Role::User, "A", 0, ""});
-    warming_ = true;
-    do_generate(system, history, tools, 0, 0);
-    warming_ = false;
+    do_generate(system, history, tools, 0, 0, direct);
     return;
   }
   Message a{Role::User, "A", 0, ""}, b{Role::User, "z", 0, ""};
-  auto pa = tokenize_prompt(vocab, chat_->render(system, {&a}, tools, cfg_.think));
-  auto pb = tokenize_prompt(vocab, chat_->render(system, {&b}, tools, cfg_.think));
+  auto pa = tokenize_prompt(vocab, chat_->render(system, {&a}, tools, cfg_.think && !direct));
+  auto pb = tokenize_prompt(vocab, chat_->render(system, {&b}, tools, cfg_.think && !direct));
   size_t n = 0;
   while (n < pa.size() && n < pb.size() && pa[n] == pb[n]) n++;
   if (n < 64 || (int)n > (int)llama_n_ctx(ctx_) / 2) return;
@@ -855,11 +862,12 @@ void Llm::checkpoint(Snap &s) {
 }
 
 void Llm::do_generate(const std::string &system, const std::vector<Message> &history, bool tools, int reply_budget,
-                      int chat_tools) {
+                      int chat_tools, bool direct) {
   read_kept();
   const llama_vocab *vocab = llama_model_get_vocab(model_);
   int n_ctx = (int)llama_n_ctx(ctx_);
-  int limit = std::min(cfg_.think ? cfg_.max_tokens * 2 : cfg_.max_tokens, n_ctx / 2);
+  bool think = cfg_.think && !direct;
+  int limit = std::min(think ? cfg_.max_tokens * 2 : cfg_.max_tokens, n_ctx / 2);
   // File writes carry their whole content in the reply, so they get a larger budget.
   int write_limit = tools ? std::max(limit, std::min(2048, n_ctx / 2)) : limit;
   if (reply_budget > 0) {
@@ -906,7 +914,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
   for (;;) {
     while (start < request && turns[start]->role != Role::User) start++;
     std::vector<const Message *> window(turns.begin() + start, turns.end());
-    auto parts = chat_->render(system, window, tools, cfg_.think, chat_tools);
+    auto parts = chat_->render(system, window, tools, think, chat_tools);
     std::vector<size_t> ends;
     auto shared = [&](const std::vector<PromptPart> &saved) {
       size_t n = 0;
@@ -972,21 +980,21 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       if (warming_ && !window.empty()) {
         Message probe{Role::User, "z", 0, ""};
         window.back() = &probe;
-        auto other = tokenize_prompt(vocab, chat_->render(system, window, tools, cfg_.think, chat_tools));
+        auto other = tokenize_prompt(vocab, chat_->render(system, window, tools, think, chat_tools));
         size_t same_n = 0;
         while (same_n < other.size() && same_n < prompt.size() && other[same_n] == prompt[same_n]) same_n++;
         mark = same_n ? same_n - 1 : 0;
         window.back() = turns.back();
       }
       if (hybrid_ && !window.empty()) {
-        std::string key = system + (tools ? "|t" : "|n") + (cfg_.think ? "|k" : "|p") + "|" + std::to_string(chat_tools);
+        std::string key = system + (tools ? "|t" : "|n") + (think ? "|k" : "|p") + "|" + std::to_string(chat_tools);
         if (head_n_ && head_key_ == key && head_toks_.size() == head_n_ && prompt.size() >= head_n_ &&
             std::equal(head_toks_.begin(), head_toks_.end(), prompt.begin())) {
           head_n = head_n_;
         } else {
           // Locate the end of the shared system prompt by rendering a different first turn.
           Message probe{Role::User, window[0]->text == "z" ? "A" : "z", 0, ""};
-          auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, cfg_.think, chat_tools));
+          auto other = tokenize_prompt(vocab, chat_->render(system, {&probe}, tools, think, chat_tools));
           while (head_n < other.size() && head_n < prompt.size() && other[head_n] == prompt[head_n]) head_n++;
           if (head_n) head_n--;
           head_n_ = head_n;
@@ -1056,7 +1064,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
     for (size_t i = prompt.size() > 2048 ? prompt.size() - 2048 : 0; i < prompt.size(); i++) llama_sampler_accept(smpl_, prompt[i]);
 
   auto fail = [&] {
-    if (cancel_) {
+    if (cancel_ || (warming_ && warm_stop_)) {
       // The stopped batch is not in cached_. Keep the batches that finished so the next reply
       // can reuse this prompt. Hybrid models cannot always drop a partial batch, so restore the
       // rollback snapshot of the finished tokens. If that snapshot is missing, restore the latest
@@ -1103,7 +1111,7 @@ void Llm::do_generate(const std::string &system, const std::vector<Message> &his
       emit(LlmEvent::Done, "");
       return;
     }
-    if (on_gpu_ && !cancel_) {
+    if (on_gpu_ && !cancel_ && !(warming_ && warm_stop_)) {
       gpu_failed(loaded_path_);
       gpu_failure_ = true;
       if (!warming_) {

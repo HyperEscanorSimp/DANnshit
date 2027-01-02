@@ -17,14 +17,14 @@ class VisionEngine {
   // Answers `prompt` about an image or audio file.
   bool ask_file(const std::string &model, const std::string &mmproj, const std::string &file, const std::string &prompt,
                 bool think, int threads, int limit, std::string &answer, std::string &error);
-  // Transcribes speech in an audio file.
+  // Transcribes speech. `keep_loaded` retains the model and its file pages for the next utterance.
   bool listen(const std::string &model, const std::string &mmproj, const std::string &file, int threads, std::string &text,
-              std::string &error);
+              std::string &error, bool keep_loaded = false);
   // Speaks `text` into a WAV file. With `live`, a model that can stream also hands over the same mono 16-bit
-  // audio while it is generated, starting once playback will not run out.
+  // audio while it is generated, starting once playback will not run out. `keep_loaded` avoids unloading between clips.
   bool speak(const std::string &model, const std::string &mmproj, const std::string &text, const std::string &voice,
              const std::string &out, int threads, std::string &error,
-             const std::function<void(const std::string &, int)> &live = nullptr);
+             const std::function<void(const std::string &, int)> &live = nullptr, bool keep_loaded = false);
   // Starts loading the model in the background ahead of use. With an image `file`, also reads that image
   // so a later ask_file about it only has to read the question.
   void preload(const std::string &model, const std::string &mmproj, int threads, const std::string &file = "",
