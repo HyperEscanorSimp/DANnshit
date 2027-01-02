@@ -1193,6 +1193,12 @@ static void test_persona() {
     std::filesystem::remove_all(dir);
   }
   CHECK(story_filename("Night Sea!") == "Night-Sea.txt");
+  CHECK(scrape_progress(0, 20, -1, "stories") == "Saved 0 of 20 stories, estimating...");
+  CHECK(scrape_progress(4, 20, 12, "stories") == "Saved 4 of 20 stories, about 3 min left");
+  CHECK(scrape_progress(19, 20, 10, "stories") == "Saved 19 of 20 stories, under a minute left");
+  CHECK(scrape_progress(3, 3, 8, "books") == "Saved 3 of 3 books");
+  CHECK(scrape_pace(-1, 10) == 10 && scrape_pace(10, 20) == 13);
+  CHECK(scrape_took(45) == "45 s" && scrape_took(130) == "2 min 10 s");
   {
     std::string dir = (std::filesystem::temp_directory_path() / ("dan-land-" + random_hex(4))).string();
     WebFetch site = [](const std::string &url, size_t, WebPage &page) {

@@ -635,6 +635,28 @@ string with_adult(string url) {
 
 }  // namespace
 
+double scrape_pace(double pace_s, double sample_s) {
+  if (sample_s <= 0) return pace_s;
+  if (pace_s < 0) return sample_s;
+  return 0.7 * pace_s + 0.3 * sample_s;
+}
+
+string scrape_progress(int done, int target, double pace_s, const char *noun) {
+  string s = "Saved " + std::to_string(std::max(0, done)) + " of " + std::to_string(std::max(0, target)) + " " + noun;
+  if (done <= 0 || pace_s <= 0) return s + ", estimating...";
+  if (done >= target) return s;
+  double left = pace_s * (target - done);
+  if (left < 45) return s + ", under a minute left";
+  int mins = std::max(1, (int)(left / 60.0 + 0.5));
+  return s + ", about " + std::to_string(mins) + " min left";
+}
+
+string scrape_took(double seconds) {
+  int s = std::max(0, (int)(seconds + 0.5));
+  if (s < 60) return std::to_string(s) + " s";
+  return std::to_string(s / 60) + " min " + std::to_string(s % 60) + " s";
+}
+
 string resolve_link(const string &base, string href) {
   href = trim(href);
   for (size_t a; (a = href.find("&amp;")) != string::npos;) href.erase(a + 1, 4);
@@ -733,7 +755,7 @@ WebFetch curl_fetch(std::atomic<int> *pid, const string &part) {
 }
 
 Scrape scrape_epubs(const std::vector<string> &urls, int max_files, const string &dir, const WebFetch &fetch,
-                    const std::atomic<bool> *cancel, int delay_ms) {
+                    const std::atomic<bool> *cancel, int delay_ms, std::atomic<int> *saved) {
   Scrape s;
   auto stopped = [&] { return cancel && *cancel; };
   auto is_epub_link = [](const string &url) { return lower(path_of(url)).find(".epub") != string::npos; };
@@ -772,7 +794,10 @@ Scrape scrape_epubs(const std::vector<string> &urls, int max_files, const string
     if (page.body.compare(0, 4, "PK\x03\x04") == 0) {
       std::ofstream f(dir + "/book-" + std::to_string(s.data_files + 1) + ".epub", std::ios::binary);
       f << page.body;
-      if (f.good()) s.data_files++;
+      if (f.good()) {
+        s.data_files++;
+        if (saved) *saved = s.data_files;
+      }
     } else if (typed && lower(page.type).find("text/html") != string::npos) {
       s.pages++;
       for (auto &link : page_links(page.url, page.body))
