@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -14,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 using std::string;
@@ -350,6 +353,202 @@ string story_filename(const string &title) {
   if (o.size() > 80) o.resize(80);
   while (!o.empty() && o.back() == '-') o.pop_back();
   return (o.empty() ? "story" : o) + ".txt";
+}
+
+namespace {
+
+string hash_bytes(const string &s) {
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+  char out[17];
+  std::snprintf(out, sizeof out, "%016llx", (unsigned long long)h);
+  return out;
+}
+
+string hash_file(const string &path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return "";
+  uint64_t h = 14695981039346656037ull;
+  char buf[8192];
+  while (f) {
+    f.read(buf, sizeof buf);
+    for (std::streamsize i = 0; i < f.gcount(); i++) h = (h ^ (unsigned char)buf[i]) * 1099511628211ull;
+  }
+  char out[17];
+  std::snprintf(out, sizeof out, "%016llx", (unsigned long long)h);
+  return out;
+}
+
+string strip_fragment(string url) {
+  size_t h = url.find('#');
+  return h == string::npos ? url : url.substr(0, h);
+}
+
+string work_id_of(const string &url) {
+  string path = url;
+  size_t scheme = path.find("://");
+  if (scheme != string::npos) path = path.substr(scheme + 3);
+  size_t slash = path.find('/');
+  path = slash == string::npos ? "/" : path.substr(slash);
+  path = path.substr(0, path.find_first_of("?#"));
+  string low;
+  for (unsigned char c : path) low += (char)std::tolower(c);
+  size_t at = low.find("/works/");
+  if (at == string::npos) return "";
+  at += 7;
+  size_t end = at;
+  while (end < path.size() && std::isdigit((unsigned char)path[end])) end++;
+  return end > at ? path.substr(at, end - at) : "";
+}
+
+bool ao3_url(const string &url) {
+  string low;
+  for (unsigned char c : url) low += (char)std::tolower(c);
+  return low.find("archiveofourown.org") != string::npos;
+}
+
+string index_escape(const string &s) {
+  string o;
+  for (char c : s) {
+    if (c == '\\' || c == '\t' || c == '\n' || c == '\r') o += '\\', o += c == '\t' ? 't' : c == '\n' ? 'n' : c == '\r' ? 'r' : '\\';
+    else o += c;
+  }
+  return o;
+}
+
+string index_unescape(const string &s) {
+  string o;
+  for (size_t i = 0; i < s.size(); i++) {
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      char n = s[++i];
+      o += n == 't' ? '\t' : n == 'n' ? '\n' : n == 'r' ? '\r' : n;
+    } else o += s[i];
+  }
+  return o;
+}
+
+std::vector<string> split_tabs(const string &line) {
+  std::vector<string> out;
+  string cur;
+  for (size_t i = 0; i < line.size(); i++) {
+    if (line[i] == '\\' && i + 1 < line.size()) cur += line[i], cur += line[++i];
+    else if (line[i] == '\t') out.push_back(index_unescape(cur)), cur.clear();
+    else cur += line[i];
+  }
+  out.push_back(index_unescape(cur));
+  return out;
+}
+
+bool story_file_name(const string &n) {
+  if (n.empty() || n[0] == '.') return false;
+  string low;
+  for (unsigned char c : n) low += (char)std::tolower(c);
+  return low.size() > 4 && low.compare(low.size() - 4, 4, ".txt") == 0;
+}
+
+void scan_story_files(const string &dir, StoryIndex &index) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) return;
+  std::set<string> named;
+  for (auto &r : index.stories)
+    if (!r.file.empty()) named.insert(r.file);
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    string name = it->path().filename().string();
+    if (!story_file_name(name) || !it->is_regular_file(ec) || named.count(name)) continue;
+    StoryRecord rec;
+    rec.file = name;
+    rec.hash = hash_file(it->path().string());
+    if (!rec.hash.empty()) index.add(std::move(rec));
+  }
+}
+
+void read_index_file(const string &dir, StoryIndex &index) {
+  std::ifstream f(dir + "/" + kScrapeIndex);
+  string line;
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    auto cols = split_tabs(line);
+    if (cols.size() < 3) continue;
+    StoryRecord rec;
+    rec.key = cols[0], rec.file = cols[1], rec.hash = cols[2];
+    if (cols.size() > 3) rec.url = cols[3];
+    if (rec.file.empty()) continue;
+    std::error_code ec;
+    if (!fs::exists(dir + "/" + rec.file, ec)) continue;
+    if (rec.hash.empty()) rec.hash = hash_file(dir + "/" + rec.file);
+    index.add(std::move(rec));
+  }
+}
+
+}  // namespace
+
+string story_key(const string &url) {
+  string clean = strip_fragment(url);
+  if (ao3_url(clean)) {
+    string id = work_id_of(clean);
+    if (!id.empty()) return "ao3:" + id;
+  }
+  string resolved = resolve_link(clean, clean);
+  if (resolved.empty()) resolved = clean;
+  size_t q = resolved.find('?');
+  if (q != string::npos) resolved.resize(q);
+  while (resolved.size() > 8 && resolved.back() == '/') resolved.pop_back();
+  return resolved;
+}
+
+bool StoryIndex::has_key(const string &key) const {
+  if (key.empty()) return false;
+  for (auto &r : stories)
+    if (r.key == key) return true;
+  return false;
+}
+
+bool StoryIndex::has_hash(const string &hash) const {
+  if (hash.empty()) return false;
+  for (auto &r : stories)
+    if (r.hash == hash) return true;
+  return false;
+}
+
+void StoryIndex::add(StoryRecord rec) {
+  auto merge = [&](StoryRecord &r) {
+    if (r.key.empty()) r.key = rec.key;
+    if (r.file.empty()) r.file = rec.file;
+    if (r.hash.empty()) r.hash = rec.hash;
+    if (r.url.empty()) r.url = rec.url;
+  };
+  if (!rec.key.empty())
+    for (auto &r : stories)
+      if (r.key == rec.key) return merge(r);
+  if (!rec.hash.empty())
+    for (auto &r : stories)
+      if (r.hash == rec.hash) return merge(r);
+  stories.push_back(std::move(rec));
+}
+
+void load_story_indexes(const std::vector<string> &dirs, StoryIndex &index) {
+  for (auto &dir : dirs) {
+    if (dir.empty()) continue;
+    read_index_file(dir, index);
+    scan_story_files(dir, index);
+  }
+}
+
+void save_story_index(const string &dir, const StoryIndex &index) {
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  string path = dir + "/" + kScrapeIndex, tmp = path + ".tmp";
+  std::ofstream f(tmp, std::ios::binary);
+  f << "# DAN scrape index: key, file, hash, url\n";
+  std::set<string> wrote;
+  for (auto &r : index.stories) {
+    if (r.file.empty() || !fs::exists(dir + "/" + r.file, ec)) continue;
+    string id = r.key + "\t" + r.file + "\t" + r.hash;
+    if (!wrote.insert(id).second) continue;
+    f << index_escape(r.key) << '\t' << index_escape(r.file) << '\t' << index_escape(r.hash) << '\t' << index_escape(r.url) << '\n';
+  }
+  f.close();
+  fs::rename(tmp, path, ec);
 }
 
 namespace {
@@ -706,29 +905,52 @@ bool robots_allows(const string &robots, const string &path) {
   return true;
 }
 
+int retry_after_seconds(const string &headers) {
+  std::istringstream in(headers);
+  for (string line; std::getline(in, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    string low = lower(line);
+    if (low.rfind("retry-after:", 0) != 0) continue;
+    string value = trim(line.substr(12));
+    if (value.empty() || value.find_first_not_of("0123456789") != string::npos) return 0;
+    int n = std::atoi(value.c_str());
+    return n < 0 ? 0 : std::min(n, 300);
+  }
+  return 0;
+}
+
 WebFetch curl_fetch(std::atomic<int> *pid, const string &part) {
   return [pid, part](const string &url, size_t limit, WebPage &page) {
-    string curl = find_program("curl"), out;
+    string curl = find_program("curl"), out, headers_path = part + ".hdr";
     if (curl.empty()) return false;
-    // To a file, because captured output is cut off at a few megabytes.
-    int rc = capture({curl, "-q", "-fsSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
+    page = {};
+    // To a file, because captured output is cut off at a few megabytes. HTTP errors stay visible so 429/503 can be retried.
+    int rc = capture({curl, "-q", "-sSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
                       "--max-time", limit > kPageBytes ? "300" : "20", "--max-filesize", std::to_string(limit), "-A",
-                      "DANScraper/1.0", "--create-dirs", "-o", part, "-w", "\nDANPAGE %{url_effective} %{content_type}", "--", url},
+                      "DANScraper/1.0", "--create-dirs", "-D", headers_path, "-o", part, "-w",
+                      "\nDANPAGE %{url_effective} %{http_code} %{content_type}", "--", url},
                      out, pid);
     size_t mark = out.rfind("\nDANPAGE ");
     std::error_code ec;
-    bool ok = !rc && mark != string::npos && fs::file_size(part, ec) <= limit && !ec;
-    if (ok) {
+    bool got = !rc && mark != string::npos;
+    if (got) {
       std::istringstream info(out.substr(mark + 9));
-      info >> page.url;
+      info >> page.url >> page.status;
       std::getline(info, page.type);
-      std::ifstream f(part, std::ios::binary);
-      std::ostringstream body;
-      body << f.rdbuf();
-      page.body = body.str();
+      std::ifstream hf(headers_path);
+      std::ostringstream headers;
+      headers << hf.rdbuf();
+      page.retry_after = retry_after_seconds(headers.str());
+      if (page.status >= 200 && page.status < 300 && fs::file_size(part, ec) <= limit && !ec) {
+        std::ifstream f(part, std::ios::binary);
+        std::ostringstream body;
+        body << f.rdbuf();
+        page.body = body.str();
+      } else got = false;
     }
     fs::remove(part, ec);
-    return ok;
+    fs::remove(headers_path, ec);
+    return got && page.status >= 200 && page.status < 300;
   };
 }
 
@@ -790,52 +1012,119 @@ Scrape scrape_epubs(const std::vector<string> &urls, int max_files, const string
 }
 
 Scrape scrape_site(const string &url, int max_stories, const string &dir, const WebFetch &fetch, const std::atomic<bool> *cancel,
-                   int delay_ms, std::atomic<int> *saved) {
+                   int delay_ms, std::atomic<int> *saved, const StoryIndex *known, std::atomic<int> *duplicates) {
   Scrape s;
   string start = resolve_link(url, url);
   if (start.empty() || lower(url).rfind("http", 0) != 0) return s.error = "Give a full web address, such as https://example.com/stories/.", s;
   auto stopped = [&] { return cancel && *cancel; };
   auto note = [&] {
     if (saved) *saved = s.pages;
+    if (duplicates) *duplicates = s.duplicates;
+  };
+  auto wait_ms = [&](int ms) {
+    for (int waited = 0; waited < ms && !stopped(); waited += 100)
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min(100, ms - waited)));
+  };
+  auto get = [&](const string &want, size_t limit, WebPage &page) {
+    for (int attempt = 0; !stopped(); attempt++) {
+      page = {};
+      if (fetch(want, limit, page) && origin(page.url.empty() ? want : page.url) == origin(want)) return true;
+      if (page.status != 429 && page.status != 503) return false;
+      if (attempt >= 12) return false;
+      int pause = page.retry_after > 0 ? page.retry_after * 1000 : (delay_ms > 0 ? std::min(60000, delay_ms * (1 << std::min(attempt, 6))) : 0);
+      wait_ms(pause);
+    }
+    return false;
   };
   WebPage robots;
-  if (!fetch(origin(start) + "/robots.txt", kPageBytes, robots)) robots.body.clear();
+  if (!get(origin(start) + "/robots.txt", kPageBytes, robots)) robots.body.clear();
 
   string root = origin(start), section = path_of(start);
   section = section.substr(0, section.find('?'));
   section = section.substr(0, section.find_last_of('/') + 1);
   std::deque<string> pages = {start}, data;
-  std::set<string> seen = {start}, titles, prints, collected;
+  std::unordered_set<string> seen = {start}, titles, prints, collected, dup_keys;
   std::error_code ec;
+  bool kept_dir = false;
+  if (fs::exists(dir, ec)) {
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+      if (story_file_name(it->path().filename().string())) kept_dir = true;
+  }
   fs::create_directories(dir, ec);
+  StoryIndex index;
+  if (known) index = *known;
+  load_story_indexes({dir}, index);
   std::vector<string> saved_stories;
+  const size_t kMemQueue = 512;
+  string spill = dir + "/.scrape-queue";
+  auto spill_queue = [&] {
+    if (pages.size() <= kMemQueue) return;
+    std::ofstream f(spill, std::ios::app);
+    while (pages.size() > kMemQueue / 2) {
+      f << pages.back() << '\n';
+      pages.pop_back();
+    }
+  };
+  auto refill_queue = [&] {
+    if (!pages.empty() || !fs::exists(spill, ec)) return;
+    std::ifstream f(spill);
+    for (string line; std::getline(f, line);)
+      if (!line.empty()) pages.push_back(line);
+    f.close();
+    fs::remove(spill, ec);
+  };
   auto save = [&](const string &name, const string &body) {
     std::ofstream f(dir + "/" + name, std::ios::binary);
     f << body;
     return f.good();
   };
   auto pause = [&](bool &first) {
-    if (!first)
-      for (int waited = 0; waited < delay_ms && !stopped(); waited += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!first) wait_ms(delay_ms);
     first = false;
+  };
+  auto already = [&](const string &link) {
+    string key = story_key(link);
+    return !key.empty() && index.has_key(key);
+  };
+  auto mark_dup = [&](const string &link) {
+    string key = story_key(link);
+    if (key.empty()) key = link;
+    if (!dup_keys.insert(key).second) return;
+    s.duplicates++;
+    note();
   };
   auto enqueue = [&](const string &from, const string &html) {
     for (auto &link : page_links(from, html)) {
       if (origin(link) != root || !seen.insert(link).second) continue;
       string e = ext_of(link);
       if (data_ext(e)) data.push_back(link);
-      else if (path_of(link).rfind(section, 0) == 0 && (e.empty() || e == "html" || e == "htm" || e == "php" || e == "aspx"))
+      else if (path_of(link).rfind(section, 0) == 0 && (e.empty() || e == "html" || e == "htm" || e == "php" || e == "aspx")) {
+        if (already(link)) {
+          mark_dup(link);
+          continue;
+        }
         pages.push_back(link);
+      }
     }
+    spill_queue();
   };
   bool first = true, blocked = false, saw_html = false;
-  int crawl_limit = std::max(40, max_stories * 12);
+  bool unlimited = max_stories <= 0;
+  int crawl_limit = unlimited ? 1000000000 : std::max(40, max_stories * 12);
+  auto under_limit = [&] { return unlimited || s.pages + s.data_files < max_stories; };
+  if (already(start) && !ao3_work_id(start).empty()) mark_dup(start);
   // Data files go ahead of further pages, and share the story limit with them.
-  for (int tries = 0; !stopped() && s.pages + s.data_files < max_stories && tries < crawl_limit && (!pages.empty() || !data.empty());) {
+  for (int tries = 0; !stopped() && under_limit() && tries < crawl_limit;) {
+    refill_queue();
+    if (pages.empty() && data.empty()) break;
     bool is_data = !data.empty();
     auto &queue = is_data ? data : pages;
     string next = queue.front();
     queue.pop_front();
+    if (!is_data && already(next)) {
+      mark_dup(next);
+      continue;
+    }
     if (!robots_allows(robots.body, path_of(next))) {
       blocked = true;
       continue;
@@ -844,13 +1133,14 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
     pause(first);
     tries++;
     WebPage page;
-    if (stopped() || !fetch(next, is_data ? kDataBytes : kPageBytes, page) || origin(page.url) != root) continue;
+    if (stopped() || !get(next, is_data ? kDataBytes : kPageBytes, page) || origin(page.url) != root) continue;
     collected.insert(next);
     collected.insert(page.url);
     string number = std::to_string(s.pages + s.data_files + 1), type = lower(page.type);
     if (is_data) {
       // A missing file is often answered with a web page.
       if (type.find("text/html") == string::npos && save("data-" + number + "." + ext_of(next), page.body)) s.data_files++;
+      page.body.clear();
       continue;
     }
     if (type.find("text/html") == string::npos) continue;
@@ -861,7 +1151,7 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         pause(first);
         tries++;
         WebPage adult;
-        if (fetch(open, kPageBytes, adult) && origin(adult.url) == root) page = std::move(adult);
+        if (get(open, kPageBytes, adult) && origin(adult.url) == root) page = std::move(adult);
       }
     }
     if (ao3_host(page.url) && !ao3_work_id(page.url).empty() && page.url.find("view_full_work=true") == string::npos) {
@@ -870,15 +1160,22 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         pause(first);
         tries++;
         WebPage whole;
-        if (fetch(full, kPageBytes, whole) && origin(whole.url) == root) page = std::move(whole), collected.insert(full);
+        if (get(full, kPageBytes, whole) && origin(whole.url) == root) page = std::move(whole), collected.insert(full);
       }
+    }
+    if (already(page.url)) {
+      mark_dup(page.url);
+      enqueue(page.url, page.body);
+      page.body.clear();
+      continue;
     }
     enqueue(page.url, page.body);
     bool landing = landing_page(page.url, page.body);
-    if (!landing && !story_page(page.url, page.body)) continue;
+    if (!landing && !story_page(page.url, page.body)) {
+      page.body.clear();
+      continue;
+    }
 
-    string low = lower(page.body), region, region_low;
-    content_region(page.body, low, region, region_low);
     string title = work_title(page.body);
     if (title.empty()) title = "Story " + number;
     string body;
@@ -891,7 +1188,7 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
       if (link.empty() || origin(link) != root || !robots_allows(robots.body, path_of(link))) return false;
       pause(first);
       tries++;
-      return fetch(link, kPageBytes, more) && origin(more.url) == root;
+      return get(link, kPageBytes, more) && origin(more.url) == root;
     };
     auto append_body = [&](const string &extra) {
       if (!extra.empty() && body.find(extra) == string::npos) body += (body.empty() ? "" : "\n\n") + extra;
@@ -910,7 +1207,7 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         take(more.url, more.body);
         if (landing_page(more.url, more.body)) break;
         append_body(story_body(more.body));
-        html = more.body, here = more.url;
+        html = std::move(more.body), here = more.url;
         string follow = next_story_link(here, html);
         if (!follow.empty()) {
           here = follow;
@@ -919,13 +1216,14 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         while (chapter_at < chapters.size() && parts.count(chapters[chapter_at])) chapter_at++;
         here = chapter_at < chapters.size() ? chapters[chapter_at++] : "";
       }
+      page.body.clear();
       if (body.size() < 100) {
         s.skipped++;
         continue;
       }
     } else {
       body = story_body(page.body);
-      string here = page.url, html = page.body;
+      string here = page.url, html = std::move(page.body);
       std::set<string> parts = {here};
       for (int n = 0; n < 40 && !stopped(); n++) {
         string follow = next_story_link(here, html);
@@ -934,34 +1232,50 @@ Scrape scrape_site(const string &url, int max_stories, const string &dir, const 
         if (!fetch_part(follow, more)) break;
         take(more.url, more.body);
         append_body(story_body(more.body));
-        here = more.url, html = more.body;
+        here = more.url, html = std::move(more.body);
       }
       if (body.size() < 100) continue;
     }
     string key = lower(title), print = lower(body.substr(0, std::min<size_t>(body.size(), 160)));
+    string doc = story_document(body), hash = hash_bytes(doc);
+    body.clear();
+    if (index.has_hash(hash)) {
+      mark_dup(page.url.empty() ? next : page.url);
+      index.add({story_key(page.url.empty() ? next : page.url), "", hash, page.url});
+      save_story_index(dir, index);
+      continue;
+    }
     if (!titles.insert(key).second || !prints.insert(print).second) continue;
     string name = story_filename(title), stem = name.substr(0, name.size() - 4);
     for (int i = 2; fs::exists(dir + "/" + name); i++) name = stem + "-" + std::to_string(i) + ".txt";
-    if (body.size() < 100 || !save(name, story_document(body))) continue;
+    if (doc.size() < 100 || !save(name, doc)) continue;
+    index.add({story_key(page.url.empty() ? next : page.url), name, hash, page.url.empty() ? next : page.url});
+    save_story_index(dir, index);
     saved_stories.push_back(name), s.pages++;
+    kept_dir = true;
     note();
   }
   // A link straight to a data file.
   if (!s.pages && !s.data_files && data_ext(ext_of(start)) && !stopped() && robots_allows(robots.body, path_of(start))) {
     WebPage page;
-    if (fetch(start, kDataBytes, page) && lower(page.type).find("text/html") == string::npos &&
+    if (get(start, kDataBytes, page) && lower(page.type).find("text/html") == string::npos &&
         save("data-1." + ext_of(start), page.body))
       s.data_files = 1;
   }
   if (s.data_files)
     for (auto &name : saved_stories) fs::remove(dir + "/" + name, ec);
+  fs::remove(spill, ec);
+  s.stopped = stopped();
+  if (s.pages || s.data_files || s.duplicates || kept_dir) save_story_index(dir, index);
   if (!s.pages && !s.data_files) {
-    fs::remove(dir, ec);
-    s.error = stopped()  ? "Stopped scraping."
-              : blocked  ? "The site's robots.txt does not allow that page to be collected."
-              : s.skipped ? "No story text could be reached from those pages."
-              : saw_html ? "No stories were found on that site."
-                         : "Could not read that page. Check the link (it must work over https).";
+    if (!kept_dir && !s.duplicates) fs::remove_all(dir, ec);
+    if (s.duplicates) s.error.clear();
+    else
+      s.error = stopped()  ? "Stopped scraping."
+                : blocked  ? "The site's robots.txt does not allow that page to be collected."
+                : s.skipped ? "No story text could be reached from those pages."
+                : saw_html ? "No stories were found on that site."
+                           : "Could not read that page. Check the link (it must work over https).";
   }
   note();
   return s;

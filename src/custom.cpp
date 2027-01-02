@@ -425,7 +425,7 @@ static Dataset read_raw(const string &path) {
   std::vector<string> files;
   for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
     string n = it->path().filename().string();
-    if (n.empty() || n[0] == '.' || it->is_symlink(ec)) {
+    if (n.empty() || n[0] == '.' || n == "scrape-index" || n == ".scrape-index" || it->is_symlink(ec)) {
       if (it->is_directory(ec)) it.disable_recursion_pending();
       continue;
     }
@@ -433,7 +433,6 @@ static Dataset read_raw(const string &path) {
     string e = ext_of(n);
     for (const char *ok : {"txt", "md", "json", "jsonl", "ndjson", "csv", "tsv", "pdf", "docx", "odt", "html", "htm", "epub"})
       if (e == ok && it->is_regular_file(ec)) files.push_back(it->path().string());
-    if (files.size() >= 500) break;
   }
   std::sort(files.begin(), files.end());
   std::vector<string> kinds;

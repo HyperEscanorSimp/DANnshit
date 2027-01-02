@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <set>
 #include <random>
 #include <regex>
 #include <clocale>
@@ -2187,7 +2188,7 @@ struct App {
   std::atomic<int> job_pid{0};
   std::atomic<bool> job_cancel{false};
   bool job_stoppable = false;
-  std::atomic<int> scraped{0};
+  std::atomic<int> scraped{0}, scrape_dups{0};
   int scrape_most = 0;
 
   void cancel_job() {
@@ -5723,29 +5724,87 @@ struct App {
     });
   }
 
+  bool scrape_running() const {
+    return working && job_status.rfind("finding stories", 0) == 0;
+  }
+
+  void stop_scrape() {
+    if (!scrape_running()) return notice("Nothing is being scraped.");
+    cancel_job();
+    notice("Stopping the scrape. Stories saved so far will be kept.");
+  }
+
+  // Picks this AI's scrape folder, including one renamed with /dataset rename, and the folders whose indexes to consult.
+  void scrape_places(const CustomAI &c, std::string &dir, std::vector<std::string> &known) {
+    known.clear();
+    dir.clear();
+    std::error_code ec;
+    for (auto &d : datasets.list()) {
+      bool mine = false;
+      for (auto &u : d.used_by)
+        if (u == c.name) mine = true;
+      if (!mine || d.path.empty() || !std::filesystem::is_directory(d.path, ec)) continue;
+      known.push_back(d.path);
+      bool indexed = std::filesystem::exists(d.path + "/" + kScrapeIndex, ec);
+      bool web = d.kind == "web" || d.id.rfind("web-", 0) == 0;
+      if (dir.empty() && (indexed || web)) dir = d.path;
+    }
+    if (dir.empty()) {
+      for (auto &path : known) {
+        bool txt = false;
+        for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+          std::string n = it->path().filename().string();
+          if (n.size() > 4 && n[0] != '.' && lower(n.substr(n.size() - 4)) == ".txt") txt = true;
+        }
+        if (txt) {
+          dir = path;
+          break;
+        }
+      }
+    }
+    if (dir.empty()) dir = store.data_dir + "/datasets/web-" + random_hex(3);
+  }
+
   // "<link> [stories]": finds stories or data files on a website and adds them.
   void scrape_dataset(const CustomAI &c, const std::string &given) {
     if (is_image_base(c.base)) return add_pictures_command(c, given);
+    if (lower(trim(given)) == "stop") return stop_scrape();
     size_t sp = given.find(' ');
     std::string url = given.substr(0, sp), pages = sp == std::string::npos ? "" : trim(given.substr(sp + 1));
-    if (pages.size() > 3 || pages.find_first_not_of("0123456789") != std::string::npos || (lower(url).rfind("https://", 0) != 0 && lower(url).rfind("http://", 0) != 0))
-      return notice("Usage: /custom scrape " + c.name + " <web link> [stories, 20 if left out]");
-    int most = pages.empty() ? 20 : std::clamp(std::atoi(pages.c_str()), 1, 200);
-    std::string dir = store.data_dir + "/datasets/web-" + random_hex(3), name = c.name;
+    std::string want = lower(pages);
+    bool unlimited = pages.empty() || want == "all" || pages == "0";
+    bool numbered = !pages.empty() && pages.size() <= 9 && pages.find_first_not_of("0123456789") == std::string::npos && std::atoi(pages.c_str()) > 0;
+    if ((!unlimited && !numbered) || (lower(url).rfind("https://", 0) != 0 && lower(url).rfind("http://", 0) != 0))
+      return notice("Usage: /custom scrape " + c.name + " <web link> [stories, all if left out]");
+    int most = unlimited ? 0 : std::atoi(pages.c_str());
+    std::string dir, name = c.name;
+    std::vector<std::string> known_dirs;
+    scrape_places(c, dir, known_dirs);
     auto found = std::make_shared<Scrape>();
+    auto index = std::make_shared<StoryIndex>();
+    load_story_indexes(known_dirs, *index);
     scraped = 0;
+    scrape_dups = 0;
     scrape_most = most;
-    run_job("finding up to " + std::to_string(most) + " stories...",
-            [this, found, url, most, dir] {
-              *found = scrape_site(url, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel, 1000, &scraped);
+    run_job(most ? "finding stories..." : "finding stories...",
+            [this, found, index, url, most, dir] {
+              *found = scrape_site(url, most, dir, curl_fetch(&job_pid, dir + ".part"), &job_cancel, 1000, &scraped, index.get(), &scrape_dups);
             },
             [this, found, name, dir] {
-              if (!found->error.empty()) return notice(found->error);
-              notice("Collected " + (found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " story(ies).") +
+              CustomAI now;
+              bool have = customs.get(name, now);
+              if (!found->pages && !found->data_files) {
+                if (found->duplicates)
+                  return notice("All " + std::to_string(found->duplicates) + " stor" + (found->duplicates == 1 ? "y was" : "ies were") +
+                                " already saved." + (found->stopped ? " Stopped." : ""));
+                if (!found->error.empty()) return notice(found->error);
+              }
+              std::string saved = found->data_files ? std::to_string(found->data_files) + " data file(s)." : std::to_string(found->pages) + " story(ies).";
+              notice(std::string(found->stopped ? "Stopped. Collected " : "Collected ") + saved +
+                     (found->duplicates ? " Skipped " + std::to_string(found->duplicates) + " already saved." : "") +
                      (found->skipped ? " Skipped " + std::to_string(found->skipped) + " whose story text could not be reached." : "") +
                      " Check the site's terms allow this use.");
-              CustomAI now;
-              if (customs.get(name, now)) add_dataset(now, dir);
+              if (have && (found->pages || found->data_files)) add_dataset(now, dir);
             },
             true);
   }
@@ -5797,7 +5856,7 @@ struct App {
   bool keep_samples(CustomAI &c, const std::vector<Sample> &samples, const std::string &path) {
     if (!customs.add(c.name, samples)) return false;
     c.samples += (int)samples.size();
-    c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
+    if (c.sources.find(base_name(path)) == std::string::npos) c.sources = (c.sources.empty() ? "" : c.sources + ", ") + base_name(path);
     if (c.sources.size() > 200) c.sources = c.sources.substr(c.sources.size() - 200);
     customs.save(c);
     datasets.note(path, c.name);
@@ -5811,6 +5870,12 @@ struct App {
     run_job("reading the dataset...", [this, path] { found_data = read_dataset(path); }, [this, c, path, limit]() mutable {
       if (!found_data.error.empty()) return notice(found_data.error);
       if (limit && found_data.samples.size() > limit) found_data.samples.resize(limit);
+      std::set<std::string> have;
+      for (auto &s : load_samples(customs.path(c.name) + "/dataset.jsonl")) have.insert(s.prompt + "\n" + s.answer);
+      found_data.samples.erase(std::remove_if(found_data.samples.begin(), found_data.samples.end(),
+                                              [&](const Sample &s) { return !have.insert(s.prompt + "\n" + s.answer).second; }),
+                               found_data.samples.end());
+      if (found_data.samples.empty()) return notice("Those stories are already in " + c.name + "'s dataset.");
       if (!keep_samples(c, found_data.samples, path)) return notice("Could not save the formatted dataset.");
       store.cfg.extra["custom"] = c.name;
       store.save_config();
@@ -5887,6 +5952,7 @@ struct App {
     size_t sp2 = rest.find(' ');
     std::string name = rest.substr(0, sp2), more = sp2 == std::string::npos ? "" : trim(rest.substr(sp2 + 1));
     if (sub == "stop") {
+      if (scrape_running()) return stop_scrape();
       if (!working || job_status.rfind("training ", 0) != 0) return notice("Nothing is training.");
       if (!std::ofstream(training_out + ".stop").good()) return notice("Could not ask training to stop.");
       return notice("Stopping after this step. What it has learned so far will be saved.");
@@ -5895,7 +5961,7 @@ struct App {
       auto all = customs.list();
       std::string o = all.empty() ? "No custom AIs yet." : "Custom AIs:";
       for (size_t i = 0; i < all.size(); i++) o += "\n" + std::to_string(i + 1) + ". " + custom_line(all[i]);
-      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [stories], /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>, /dataset");
+      return notice(o + "\n/custom new <name> [base], /custom window <name>, /custom data <name> <path, Hugging Face dataset repo or file link> [examples], /custom scrape <name> <web link> [stories|all], /custom scrape stop, /custom epub <name> <link>... [books], /custom train <name> [long], /custom use <name>, /custom delete <name>, /dataset");
     }
     if (sub == "new" || sub == "create") {
       std::string n = custom_name(name);
@@ -5928,6 +5994,7 @@ struct App {
     }
     CustomAI c;
     if (sub == "scrape") {
+      if (lower(name) == "stop" || lower(rest) == "stop") return stop_scrape();
       if (lower(name).rfind("http", 0) == 0) more = rest, name = ".";
       if (find_custom(name, c)) scrape_dataset(c, more);
       return;
@@ -8657,8 +8724,12 @@ struct App {
     if (working && !gen_kind.empty()) status = gen_status();
     else if (working) status = job_done ? (job_status.rfind("listening", 0) == 0 && !recording ? "transcribing...  (Esc to stop)"
                                : job_status.rfind("preparing speech", 0) == 0 && player.playing() ? "speaking...  (Esc to stop)" : job_status) : looking ? "looking at the screen...  (Esc to stop)" : "running action...";
-    if (working && job_status.rfind("finding", 0) == 0)
-      status = "finding stories " + std::to_string(std::min(scraped.load(), scrape_most)) + "/" + std::to_string(scrape_most) + "...  (Esc to stop)";
+    if (working && job_status.rfind("finding", 0) == 0) {
+      status = scrape_most ? "finding stories " + std::to_string(std::min(scraped.load(), scrape_most)) + "/" + std::to_string(scrape_most)
+                           : "finding stories " + std::to_string(scraped.load()) + " saved";
+      if (scrape_dups.load()) status += ", " + std::to_string(scrape_dups.load()) + " already saved";
+      status += "...  (/custom stop or Esc to stop)";
+    }
     if (working && job_status.rfind("drawing", 0) == 0) {
       long s = (long)(time(nullptr) - job_since);
       status += "  " + std::to_string(s / 60) + (s % 60 < 10 ? ":0" : ":") + std::to_string(s % 60);
@@ -11974,7 +12045,7 @@ struct App {
         cursor = 0;
         return stop_flow();
       }
-      if (lower(line) == "/custom stop" || lower(line).rfind("/custom window", 0) == 0) {
+      if (lower(line) == "/custom stop" || lower(line) == "/custom scrape stop" || lower(line).rfind("/custom window", 0) == 0) {
         input.clear();
         cursor = 0;
         to_stash = true;
