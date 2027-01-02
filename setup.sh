@@ -173,7 +173,7 @@ pkg_installed() {
 
 if have apt-get && have dpkg-query; then
   missing=
-  for pkg in build-essential cmake git curl ca-certificates libx11-dev libfreetype-dev fonts-dejavu-core xdg-utils zenity hunspell hunspell-en-us; do
+  for pkg in build-essential cmake git curl ca-certificates libx11-dev libxext-dev libfreetype-dev fonts-dejavu-core xdg-utils zenity hunspell hunspell-en-us; do
     pkg_installed "$pkg" || missing="$missing $pkg"
   done
   if [ "${GPU:-}" = vulkan ]; then
@@ -316,8 +316,8 @@ if ! build_dan "$GPU_BUILD"; then
     echo "Could not build GPU support. Building DAN for the CPU instead..."
     build_dan off || die "The build failed."
   else
-    echo "Build failed. You need a C/C++ compiler, libx11-dev and libfreetype-dev" >&2
-    echo "(Debian/Ubuntu/Mint: sudo apt install build-essential cmake libx11-dev libfreetype-dev)." >&2
+    echo "Build failed. You need a C/C++ compiler, libx11-dev, libxext-dev and libfreetype-dev" >&2
+    echo "(Debian/Ubuntu/Mint: sudo apt install build-essential cmake libx11-dev libxext-dev libfreetype-dev)." >&2
     exit 1
   fi
 fi

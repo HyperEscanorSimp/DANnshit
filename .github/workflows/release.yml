@@ -41,7 +41,7 @@ jobs:
             -e CC=gcc-12 -e CXX=g++-12 ubuntu:22.04 bash -euc '
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends gcc-12 g++-12 make cmake git python3 ca-certificates \
-                libx11-dev libfreetype-dev libvulkan1 ccache binutils >/dev/null
+                libx11-dev libxext-dev libfreetype-dev libvulkan1 ccache binutils >/dev/null
               git config --global --add safe.directory "*"
               trap "chown -R $OWNER /src" EXIT
               release/build.sh "$GPU" dist
