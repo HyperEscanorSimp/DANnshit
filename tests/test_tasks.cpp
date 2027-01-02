@@ -29,6 +29,7 @@
 #include "upgrade.h"
 #include "threads.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1327,6 +1328,159 @@ static void test_persona() {
     CHECK(text.str().find("Mina Cole") == std::string::npos && text.str().find("Summary:") == std::string::npos);
     CHECK(text.str().find("General Audiences") == std::string::npos && text.str().find("Night Ferry") == std::string::npos);
     std::filesystem::remove_all(dir);
+  }
+  CHECK(story_key("https://archiveofourown.org/works/55") == "ao3:55");
+  CHECK(story_key("https://archiveofourown.org/works/55/chapters/9") == "ao3:55");
+  CHECK(story_key("https://archiveofourown.org/works/55?view_adult=true&view_full_work=true") == "ao3:55");
+  CHECK(story_key("https://archiveofourown.org/works/55/chapters/9?view_full_work=true#comments") == "ao3:55");
+  CHECK(story_key("https://ArchiveOfOurOwn.org/works/55/") == "ao3:55");
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-unlim-" + random_hex(4))).string();
+    std::atomic<bool> cancel{false};
+    std::atomic<int> saved{0};
+    WebFetch site = [&](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/many/") {
+        page.body = "<html><head><title>Many</title></head><body><h1>Many</h1><p>Choose a story.</p>";
+        for (int i = 1; i <= 6; i++) page.body += "<a href=\"/many/" + std::to_string(i) + "\">Tale " + std::to_string(i) + "</a> ";
+        page.body += "</body></html>";
+      } else if (url.rfind("https://a.test/many/", 0) == 0 && url.size() > 20) {
+        std::string n = url.substr(20);
+        page.body = "<html><head><title>Tale " + n + "</title></head><body><article><h1>Tale " + n +
+                    "</h1><p>This is the full text of made up tale number " + n +
+                    " and it is long enough to be saved as a story of its own for the scrape.</p></article></body></html>";
+        if (saved.load() >= 2) cancel = true;
+      } else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/many/", 0, dir, site, &cancel, 0, &saved);
+    CHECK(got.stopped && got.error.empty() && got.pages >= 1 && got.pages < 6);
+    CHECK(std::filesystem::exists(dir + "/Tale-1.txt") || std::filesystem::exists(dir + "/Tale-2.txt"));
+    int files = 0;
+    for (auto &e : std::filesystem::directory_iterator(dir))
+      if (e.path().extension() == ".txt") files++;
+    CHECK(files == got.pages);
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-dedupe-" + random_hex(4))).string();
+    int story_fetches = 0;
+    WebFetch site = [&](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/once/")
+        page.body = "<html><head><title>Once</title></head><body><h1>Once</h1><p>Choose a story.</p>"
+                    "<a href=\"/once/river\">River Tale</a></body></html>";
+      else if (url == "https://a.test/once/river") {
+        story_fetches++;
+        page.body = "<html><head><title>River Tale</title></head><body><article><h1>River Tale</h1>"
+                    "<p>The river kept moving after midnight and the town stayed quiet along the bank until morning came.</p>"
+                    "</article></body></html>";
+      } else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape first = scrape_site("https://a.test/once/", 10, dir, site, nullptr, 0);
+    CHECK(first.error.empty() && first.pages == 1 && story_fetches == 1);
+    CHECK(std::filesystem::exists(dir + "/" + kScrapeIndex));
+    int after_first = story_fetches;
+    std::atomic<int> dups{0};
+    Scrape second = scrape_site("https://a.test/once/", 10, dir, site, nullptr, 0, nullptr, nullptr, &dups);
+    CHECK(second.error.empty() && second.pages == 0 && second.duplicates >= 1 && dups.load() >= 1);
+    CHECK(story_fetches == after_first);
+    Dataset trained = read_dataset(dir);
+    CHECK(trained.error.empty() && trained.samples.size() >= 1);
+    for (auto &s : trained.samples) CHECK(s.answer.find("DAN scrape index") == std::string::npos);
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-old-" + random_hex(4))).string();
+    int story_fetches = 0;
+    WebFetch site = [&](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/old/")
+        page.body = "<html><head><title>Old</title></head><body><h1>Old</h1><p>Choose a story.</p>"
+                    "<a href=\"/old/river\">River Tale</a></body></html>";
+      else if (url == "https://a.test/old/river") {
+        story_fetches++;
+        page.body = "<html><head><title>River Tale</title></head><body><article><h1>River Tale</h1>"
+                    "<p>The river kept moving after midnight and the town stayed quiet along the bank until morning came.</p>"
+                    "</article></body></html>";
+      } else if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape first = scrape_site("https://a.test/old/", 10, dir, site, nullptr, 0);
+    CHECK(first.error.empty() && first.pages == 1);
+    std::filesystem::remove(dir + "/" + kScrapeIndex);
+    int after_first = story_fetches;
+    Scrape rebuilt = scrape_site("https://a.test/old/", 10, dir, site, nullptr, 0);
+    CHECK(rebuilt.error.empty() && rebuilt.pages == 0 && rebuilt.duplicates >= 1);
+    CHECK(story_fetches == after_first + 1);
+    Scrape again = scrape_site("https://a.test/old/", 10, dir, site, nullptr, 0);
+    CHECK(again.error.empty() && again.pages == 0 && again.duplicates >= 1);
+    CHECK(story_fetches == after_first + 1);
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string dir = (std::filesystem::temp_directory_path() / ("dan-429-" + random_hex(4))).string();
+    int tries = 0;
+    WebFetch site = [&](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://a.test/retry/story") {
+        tries++;
+        if (tries == 1) {
+          page.status = 429, page.retry_after = 0;
+          return false;
+        }
+        page.status = 200;
+        page.body = "<html><head><title>Retry Tale</title></head><body><article><h1>Retry Tale</h1>"
+                    "<p>The archive asked the scraper to wait and then handed over the rest of the made up story text.</p>"
+                    "</article></body></html>";
+        return true;
+      }
+      if (url == "https://a.test/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape got = scrape_site("https://a.test/retry/story", 5, dir, site, nullptr, 0);
+    CHECK(got.error.empty() && got.pages == 1 && tries >= 2);
+    CHECK(std::filesystem::exists(dir + "/Retry-Tale.txt"));
+    std::filesystem::remove_all(dir);
+  }
+  {
+    std::string a = (std::filesystem::temp_directory_path() / ("dan-known-a-" + random_hex(4))).string();
+    std::string b = (std::filesystem::temp_directory_path() / ("dan-known-b-" + random_hex(4))).string();
+    int story_fetches = 0;
+    WebFetch site = [&](const std::string &url, size_t, WebPage &page) {
+      page.url = url, page.type = "text/html";
+      if (url == "https://archiveofourown.org/works/77") {
+        story_fetches++;
+        page.body = "<html><head><title>Known Work - Archive of Our Own</title></head><body>"
+                    "<div id=\"chapters\"><div class=\"userstuff\"><p>This made up work is saved once and then skipped on the next run from another folder.</p>"
+                    "<p>The second paragraph keeps the story long enough to count as readable text for the scraper.</p></div></div>"
+                    "</body></html>";
+      } else if (url.find("view_full_work=true") != std::string::npos) {
+        story_fetches++;
+        page.url = url;
+        page.body = "<html><head><title>Known Work - Archive of Our Own</title></head><body>"
+                    "<div id=\"chapters\"><div class=\"userstuff\"><p>This made up work is saved once and then skipped on the next run from another folder.</p>"
+                    "<p>The second paragraph keeps the story long enough to count as readable text for the scraper.</p></div></div>"
+                    "</body></html>";
+      } else if (url == "https://archiveofourown.org/robots.txt") page.body = "";
+      else return false;
+      return true;
+    };
+    Scrape first = scrape_site("https://archiveofourown.org/works/77", 5, a, site, nullptr, 0);
+    CHECK(first.error.empty() && first.pages == 1);
+    StoryIndex known;
+    load_story_indexes({a}, known);
+    int after = story_fetches;
+    Scrape second = scrape_site("https://archiveofourown.org/works/77/chapters/3?view_adult=true", 5, b, site, nullptr, 0, nullptr, &known);
+    CHECK(second.error.empty() && second.pages == 0 && second.duplicates >= 1);
+    CHECK(story_fetches == after);
+    std::filesystem::remove_all(a);
+    std::filesystem::remove_all(b);
   }
   {
     std::string dir = (std::filesystem::temp_directory_path() / ("dan-pref-" + random_hex(4))).string();
