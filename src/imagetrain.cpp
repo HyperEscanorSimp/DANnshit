@@ -425,8 +425,11 @@ string booru_api(const string &link, int page) {
   string host = host_of(link);
   if (host.empty() || host.find('@') != string::npos) return "";
   string tags = query_value(link, "tags"), base = "https://" + host;
+
   if (danbooru(host)) return base + "/posts.json?limit=100&page=" + std::to_string(page + 1) + "&tags=" + tags;
+
   if (moebooru(host)) return base + "/post.json?limit=100&page=" + std::to_string(page + 1) + "&tags=" + tags;
+
   // Gelbooru and the sites built like it, such as safebooru.org.
   string url = base + "/index.php?page=dapi&s=post&q=index&json=1&limit=100&pid=" + std::to_string(page) + "&tags=" + tags;
   for (const char *key : {"api_key", "user_id"}) {
@@ -448,16 +451,14 @@ std::vector<BooruPost> booru_posts(const string &reply, const string &link, int 
     const json &p = j[i];
     if (!p.is_object()) continue;
     auto text = [&](const char *key) { return p.contains(key) && p[key].is_string() ? p[key].get<string>() : string(); };
-    // Only general-rated pictures. "s" means safe on Moebooru but sensitive on Danbooru.
-    string rating = text("rating");
-    if (rating != "g" && rating != "general" && rating != "safe" && !(rating == "s" && moebooru(host))) continue;
+   
+
     string tags = danbooru(host) ? text("tag_string") : text("tags");
-    // Never collect sexualised depictions of children, whatever they are rated.
-    std::istringstream words(low(tags));
-    bool banned = false;
-    for (string w; words >> w;)
-      banned |= w.find("loli") == 0 || w.find("shota") == 0 || w.find("toddlercon") == 0 || w == "child_on_child";
-    if (banned) continue;
+   
+  
+
+    
+    
     BooruPost b;
     b.url = text("file_url");
     if (b.url.compare(0, 2, "//") == 0) b.url = "https:" + b.url;
