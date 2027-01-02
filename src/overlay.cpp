@@ -45,6 +45,8 @@ struct Overlay::Impl {
   std::string status, reply;
   bool expanded = false, listening = false, repaint = true;
   int width = 0;
+  bool hotkeys = false, alternate = false;
+  std::string warning;
 #ifdef _WIN32
   HWND win = nullptr;
   int events = 0;
@@ -141,12 +143,30 @@ std::string Overlay::open() {
     close();
     return "Could not prepare the DAN overlay.";
   }
-  for (int i = 1; i <= 3; i++) {
-    if (!RegisterHotKey(s.win, i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, i == 1 ? 'R' : i == 2 ? 'M' : 'O')) {
-      close();
-      return "Overlay hotkeys are already in use. Free Ctrl+Alt+R, Ctrl+Alt+M and Ctrl+Alt+O.";
+  auto register_keys = [&](bool alternate) {
+    for (int i = 1; i <= 3; i++) {
+      UINT key = alternate ? VK_F9 + i - 1 : i == 1 ? 'R' : i == 2 ? 'M' : 'O';
+      UINT mods = MOD_CONTROL | (alternate ? MOD_SHIFT : MOD_ALT) | MOD_NOREPEAT;
+      if (!RegisterHotKey(s.win, i, mods, key)) {
+        DWORD error = GetLastError();
+        for (int registered = 1; registered < i; registered++) UnregisterHotKey(s.win, registered);
+        return error;
+      }
     }
+    return (DWORD)ERROR_SUCCESS;
+  };
+  DWORD hotkey_error = register_keys(false);
+  if (hotkey_error == ERROR_HOTKEY_ALREADY_REGISTERED) {
+    s.alternate = true;
+    hotkey_error = register_keys(true);
+    if (hotkey_error == ERROR_SUCCESS)
+      s.warning = "Default overlay shortcuts are in use. Using Ctrl+Shift+F9 (talk), "
+                  "Ctrl+Shift+F10 (mute) and Ctrl+Shift+F11 (text).";
   }
+  s.hotkeys = hotkey_error == ERROR_SUCCESS;
+  if (!s.hotkeys)
+    s.warning = "Global overlay hotkeys could not be registered (Windows error " + std::to_string(hotkey_error) +
+                "). The overlay stays visible. Use /overlay always, /overlay mute, /overlay text or /overlay off in DAN.";
   ShowWindow(s.win, SW_SHOWNOACTIVATE);
 #else
   s.dpy = XOpenDisplay(nullptr);
@@ -200,6 +220,7 @@ std::string Overlay::open() {
   }
   XMapRaised(s.dpy, s.win);
   XFlush(s.dpy);
+  s.hotkeys = true;
 #endif
   s.repaint = true;
   return "";
@@ -209,7 +230,8 @@ void Overlay::close() {
   auto &s = *impl_;
 #ifdef _WIN32
   if (s.win) {
-    for (int i = 1; i <= 3; i++) UnregisterHotKey(s.win, i);
+    if (s.hotkeys)
+      for (int i = 1; i <= 3; i++) UnregisterHotKey(s.win, i);
     DestroyWindow(s.win);
     s.win = nullptr;
   }
@@ -230,6 +252,8 @@ void Overlay::close() {
   s.num_lock = 0;
   std::fill(std::begin(s.keys), std::end(s.keys), 0);
 #endif
+  s.hotkeys = s.alternate = false;
+  s.warning.clear();
 }
 
 bool Overlay::active() const {
@@ -239,6 +263,20 @@ bool Overlay::active() const {
   return impl_->win != 0;
 #endif
 }
+
+std::string Overlay::hotkey(Event event) const {
+  if (!active() || !impl_->hotkeys) return "";
+  if (impl_->alternate) {
+    if (event == Talk) return "Ctrl+Shift+F9";
+    if (event == Mute) return "Ctrl+Shift+F10";
+    return "Ctrl+Shift+F11";
+  }
+  if (event == Talk) return "Ctrl+Alt+R";
+  if (event == Mute) return "Ctrl+Alt+M";
+  return "Ctrl+Alt+O";
+}
+
+const std::string &Overlay::warning() const { return impl_->warning; }
 
 int Overlay::fd() const {
 #ifdef _WIN32

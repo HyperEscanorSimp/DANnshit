@@ -8,7 +8,21 @@
 #include <string>
 #include <chrono>
 #include <thread>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+static HWND overlay_window() {
+  HWND found = nullptr;
+  EnumThreadWindows(GetCurrentThreadId(), [](HWND win, LPARAM value) -> BOOL {
+    wchar_t name[64]{};
+    if (GetClassNameW(win, name, 64) && std::wstring(name) == L"DANOverlay") {
+      *reinterpret_cast<HWND *>(value) = win;
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&found));
+  return found;
+}
+#else
 #include <X11/Xlib.h>
 #include <X11/extensions/shape.h>
 #include <X11/keysym.h>
@@ -85,6 +99,34 @@ int main(int argc, char **) {
     assert(overlay.fd() == -1);
     assert(overlay.open().empty());
     overlay.close();
+#ifdef _WIN32
+    HWND blocker = CreateWindowExW(0, L"STATIC", L"DAN hotkey test blocker", WS_POPUP,
+                                  0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    assert(blocker);
+    assert(RegisterHotKey(blocker, 101, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'R'));
+    assert(overlay.open().empty());
+    assert(overlay.active() && overlay.hotkey(Overlay::Talk) == "Ctrl+Shift+F9");
+    assert(!overlay.warning().empty());
+    HWND window = overlay_window();
+    assert(window && IsWindowVisible(window));
+    assert(PostMessageW(window, WM_HOTKEY, 1, MAKELPARAM(MOD_CONTROL | MOD_SHIFT, VK_F9)));
+    assert(PostMessageW(window, WM_HOTKEY, 2, MAKELPARAM(MOD_CONTROL | MOD_SHIFT, VK_F10)));
+    assert(overlay.poll() == (Overlay::Talk | Overlay::Mute));
+    overlay.close();
+    assert(RegisterHotKey(blocker, 102, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9));
+    assert(overlay.open().empty());
+    assert(overlay.active() && overlay.hotkey(Overlay::Talk).empty() && !overlay.warning().empty());
+    window = overlay_window();
+    assert(window && IsWindowVisible(window));
+    overlay.draw("Hotkeys unavailable", "Use /overlay always", true, false);
+    overlay.close();
+    // Failed registration and cleanup must not release another window's shortcuts.
+    assert(UnregisterHotKey(blocker, 101));
+    assert(UnregisterHotKey(blocker, 102));
+    DestroyWindow(blocker);
+    assert(overlay.open().empty() && overlay.hotkey(Overlay::Talk) == "Ctrl+Alt+R");
+    overlay.close();
+#endif
   }
   std::puts("test_overlay: OK");
 }

@@ -15,6 +15,8 @@ class Overlay {
   std::string open();
   void close();
   bool active() const;
+  std::string hotkey(Event event) const;
+  const std::string &warning() const;
   int poll();
   int fd() const;
   void draw(const std::string &status, const std::string &reply, bool expanded, bool listening);

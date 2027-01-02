@@ -62,6 +62,12 @@ foreach ($line in Get-Content (Join-Path $repo 'release\cpu-levels.txt')) {
   if ($LASTEXITCODE -ne 0) { throw "cmake failed for $Gpu $level." }
   & cmake.exe --build build-release --target matrixchat | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "The build failed for $Gpu $level." }
+  if ($level -eq 'x64') {
+    & cmake.exe --build build-release --target test_overlay | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "The overlay test build failed." }
+    $test = Start-Process -FilePath (Join-Path $repo 'build-release\test_overlay.exe') -ArgumentList display -Wait -PassThru
+    if ($test.ExitCode -ne 0) { throw "Overlay shortcut conflict tests failed." }
+  }
 
   $exe = Join-Path $repo 'build-release\matrixchat.exe'
   $file = "dan-windows-x86_64-$Gpu-$level.zip"

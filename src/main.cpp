@@ -3928,10 +3928,16 @@ struct App {
 
   void overlay_command(const std::string &arg) {
     std::string a = lower(trim(arg));
-    if (a.empty() || a == "status")
-      return notice(std::string("Gaming overlay is ") + (overlay.active() ? "on" : "off") +
-                    ". /overlay on|off, /overlay always|hotkey, /overlay text|circle, /overlay voice|silent.\n"
-                    "Ctrl+Alt+R: start/finish hotkey recording. Ctrl+Alt+M: mute/unmute. Ctrl+Alt+O: text/circle.");
+    if (a.empty() || a == "status") {
+      std::string status = std::string("Gaming overlay is ") + (overlay.active() ? "on" : overlay_setup ? "downloading add-ons" : "off") +
+                           ". /overlay on|off, /overlay always|hotkey, /overlay mute|unmute, /overlay text|circle, /overlay voice|silent.";
+      if (!overlay.active()) return notice(status + "\nGlobal hotkeys are inactive until the overlay starts.");
+      status += std::string("\nMicrophone is ") + (overlay_mic ? "enabled" : "muted") +
+                (overlay_always ? " (always-on mode)." : " (hotkey mode).");
+      if (overlay.hotkey(Overlay::Talk).empty()) return notice(status + "\n" + overlay.warning());
+      return notice(status + "\n" + overlay.hotkey(Overlay::Talk) + ": start/finish hotkey recording. " +
+                    overlay.hotkey(Overlay::Mute) + ": mute/unmute. " + overlay.hotkey(Overlay::Text) + ": text/circle.");
+    }
     if (a == "off") {
       overlay_mic = false;
       if (overlay_setup) {
@@ -3947,6 +3953,16 @@ struct App {
       overlay_text = a == "text";
       return notice(overlay_text ? "Overlay replies are shown as text." : "Overlay uses only the small DAN circle.");
     }
+    if (a == "mute" || a == "unmute") {
+      if (!overlay.active()) return notice("The gaming overlay is off. /overlay on starts it.");
+      if (a == "unmute" && !overlay_always && overlay.hotkey(Overlay::Talk).empty())
+        return notice("No global talk hotkey is available. /overlay always enables microphone input.");
+      overlay_mic = a == "unmute";
+      overlay_message.clear();
+      if (!overlay_mic && overlay_recording) cancel_job();
+      overlay_resume_at = time_s + 0.5f;
+      return notice(overlay_mic ? "Overlay microphone enabled." : "Overlay microphone muted.");
+    }
     if (a == "voice" || a == "silent") {
       if (a == "voice" && voice_for(false).path.empty()) return download_overlay_models("voice", true);
       overlay_voice = a == "voice";
@@ -3954,7 +3970,7 @@ struct App {
       return notice(overlay_voice ? "DAN will speak overlay replies." : "Overlay speech is off. /overlay text shows replies.");
     }
     if (a != "on" && a != "always" && a != "hotkey")
-      return notice("Usage: /overlay on|off|always|hotkey|text|circle|voice|silent");
+      return notice("Usage: /overlay on|off|always|hotkey|mute|unmute|text|circle|voice|silent");
     if (plain_mode()) return notice(kPlainOff);
     if (llm->state() != LlmState::Ready) return notice("Load a chat model before enabling the gaming overlay.");
     if (!overlay.active() && (busy() || task_id || job)) return notice("Wait for DAN's current work before enabling the gaming overlay.");
@@ -3965,14 +3981,19 @@ struct App {
     if (!err.empty()) return notice(err);
     if (overlay_recording) cancel_job();
     overlay_always = a != "hotkey";
-    overlay_mic = true;
+    overlay_mic = overlay_always || !overlay.hotkey(Overlay::Talk).empty();
     overlay_message.clear();
     overlay_resume_at = time_s + 0.5f;
     notice(overlay_always ? "Gaming overlay is on. The microphone listens while DAN is idle and sends speech after a pause."
-                         : "Gaming overlay is on in hotkey mode. Ctrl+Alt+R starts/finishes recording.");
+                         : overlay_mic ? "Gaming overlay is on in hotkey mode. " + overlay.hotkey(Overlay::Talk) + " starts/finishes recording."
+                                       : "Gaming overlay is visible, but no talk hotkey is available. /overlay always enables microphone input.");
+    if (!overlay.warning().empty()) notice(overlay.warning());
+    std::string shortcuts = overlay.hotkey(Overlay::Talk).empty()
+                               ? "/overlay mute mutes the mic; /overlay text expands replies."
+                               : overlay.hotkey(Overlay::Mute) + " mutes the mic; " + overlay.hotkey(Overlay::Text) + " expands replies.";
     notice("DAN sees a fresh screen snapshot for each question and searches for relevant game information when needed. "
            "Snapshots are processed locally; search queries go to your search engine.\n"
-           "Ctrl+Alt+M mutes the mic; Ctrl+Alt+O expands replies. /overlay voice enables speech. Use borderless/windowed games.");
+           + shortcuts + " /overlay voice enables speech. Use borderless/windowed games.");
   }
 
   void overlay_screen_request(const std::string &line) {
@@ -4058,7 +4079,7 @@ struct App {
     std::string status = !overlay_mic ? "Mic muted" : confirming ? "Confirm the action in DAN" :
                          recording ? "Listening..." : overlay_recording ? "Transcribing..." :
                          player.playing() ? "Speaking..." : busy() || task_id ? "Working..." :
-                         overlay_always ? "Mic ready" : "Ctrl+Alt+R to talk";
+                         overlay_always ? "Mic ready" : overlay.hotkey(Overlay::Talk) + " to talk";
     overlay.draw(status, overlay_message.empty() ? last_reply() : overlay_message, overlay_text, recording && overlay_mic);
   }
 
@@ -9708,6 +9729,7 @@ struct App {
         run(overlay.active() || overlay_setup ? "Stop gaming overlay" : "Gaming overlay (auto-download add-ons)",
             overlay.active() || overlay_setup ? "/overlay off" : "/overlay on");
         if (overlay.active()) {
+          run(overlay_mic ? "Mute overlay microphone" : "Enable overlay microphone", overlay_mic ? "/overlay mute" : "/overlay unmute");
           run(overlay_always ? "Use talk hotkey" : "Use always-on microphone", overlay_always ? "/overlay hotkey" : "/overlay always");
           run(overlay_text ? "Small DAN circle" : "Show overlay text", overlay_text ? "/overlay circle" : "/overlay text");
           run(overlay_voice ? "Silence overlay" : "Speak overlay replies", overlay_voice ? "/overlay silent" : "/overlay voice");

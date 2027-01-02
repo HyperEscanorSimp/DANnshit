@@ -184,6 +184,7 @@ static const CommandHelp kCommands[] = {
     {"Media", "/speak", "", "/speak [text]", "Read the last reply or some text aloud"},
     {"Media", "/overlay", "", "/overlay on|off|always|hotkey", "Gaming overlay with microphone input"},
     {"Media", "/overlay", "", "/overlay text|circle|voice|silent", "Choose overlay text and spoken replies"},
+    {"Media", "/overlay", "", "/overlay mute|unmute", "Mute or enable the overlay microphone"},
     {"Media", "/voice", "", "/voice [on|off|download]", "Spoken replies and the voice add-on"},
     {"Media", "/voice", "", "/voice female|male|<n>", "Pick a speaking voice or voice model"},
     {"Media", "/voice", "", "/voice stop|unload", "Stop speaking or unload the voice model"},
