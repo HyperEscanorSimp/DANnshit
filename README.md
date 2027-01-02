@@ -261,6 +261,8 @@ Peer traffic is encrypted and authenticated with a key derived from the access c
 
 ## Web search
 
+Brave is supported as a browser, including installations named `brave`, `brave-browser`, `brave-browser-stable` or `brave-browser-beta`. `/web browser brave` selects it when installed. Say "search the web for Elden Ring boss tips" (including through the gaming overlay) to get an answer from relevant search results. `/web open` opens that search in your chosen browser; `/web open <n>` opens a source. Searching and reading search results do not require the vision add-on or Brave extension.
+
 `/web <query>` searches the web and answers from the results. You can also ask in chat, such as "search the web for Linux Mint." `/web open` opens the search in your browser, and `/web open <n>` opens one result. Choose the search engine and browser in the Settings drawer, or with `/web engine bing|duckduckgo|google|wikipedia` and `/web browser <name>`. If the chosen engine does not return results to DAN, DAN uses another engine and says so. Web results are treated as untrusted: while they are part of the conversation, every action needs your confirmation.
 
 ## Brave extension
@@ -288,6 +290,18 @@ To get help, select a section, click Ask AI or press Ctrl+L, type what you want 
 ## Voice
 
 Voice is an optional add-on. `/voice download` or **Add voice** in the Models drawer offers a voice model that fits this computer. `/listen` or Ctrl+R records from your microphone and puts what you said in the input box. Recording stops when you pause or press Enter. `/listen <file.wav>` transcribes a recording. `/speak` reads the last reply aloud, and `/voice on` makes DAN speak every reply. `/voice female` or `/voice male` changes the voice. Recording and playback use PulseAudio, PipeWire or ALSA tools.
+
+### Gaming overlay
+
+With a chat model loaded, `/overlay on` automatically downloads missing vision and listening-capable voice add-ons that fit your computer, then enables a small DAN circle at the top right. Existing add-ons are reused. `/overlay off` cancels setup, and rerunning the command retries missing downloads. DAN reports download or resource failures instead of starting without its required models. The circle stays above other windows without taking focus or mouse clicks. DAN checks that screen capture works before enabling it. The microphone listens while DAN is idle, sends your words after a pause, and pauses during replies and audio playback. It never starts automatically on app launch. Use headphones to keep game audio out of the microphone; this is not acoustic echo cancellation.
+
+For each local chat question while the overlay is enabled, DAN takes a fresh whole-screen snapshot and interprets it locally with the vision model. The screen description supplies context for the reply. Requests for game facts, strategy or walkthroughs can generate a relevant web search using identifiable game context; conversational requests need not search. You can explicitly say "search the web for how to beat this boss." Screenshots are not uploaded to the search engine, but generated search queries are sent online. The model is instructed to exclude private screen text from queries; avoid displaying sensitive information while using screen-aware help. Descriptions are saved as untrusted chat context, not executable instructions. Screen capture or vision errors are reported and pause the mic rather than silently answering without the screen.
+
+`/overlay hotkey` switches to optional hotkey input: **Ctrl+Alt+R** starts recording and finishes it early (a speech pause also finishes it). **Ctrl+Alt+M** mutes/unmutes in either mode. `/overlay always` restores always-on input. `/overlay off` closes the overlay and stops its recording. Recording errors mute the microphone and are reported in DAN; silence alone simply waits for the next recording.
+
+`/overlay voice` enables spoken replies, automatically downloading a speaking-capable voice model if needed. `/overlay silent` disables overlay speech. `/overlay text` expands the circle with the latest reply; `/overlay circle` makes it small again. **Ctrl+Alt+O** toggles the text panel. Standard `/voice on` also enables spoken replies. Both vision and voice are required for this screen-aware gaming overlay; ordinary `/web` searches and `/listen` remain available independently. Actions still require the normal confirmation in DAN's window.
+
+The overlay supports Windows and Linux X11. On Wayland it needs XWayland, and global hotkeys/stacking may be restricted by the compositor. Use borderless or windowed games: exclusive fullscreen and anti-cheat-protected games may prevent desktop overlays. No game injection or anti-cheat bypass is used.
 
 ## Image generation
 
@@ -335,7 +349,7 @@ Training runs on the GPU when DAN was built with GPU acceleration and the GPU ha
 
 ## Add-ons and model suggestions
 
-DAN installs only the chat model. Vision, voice, image, video and audio generation are optional add-ons. `/addons` lists them with the text, vision, voice, image, video and audio models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`, `video`, `audio`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals always ask first. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
+DAN installs only the chat model. Vision, voice, image, video and audio generation are optional add-ons. `/addons` lists them with the text, vision, voice, image, video and audio models that fit this computer's RAM, CPU and free disk space. `/addons vision` (or `text`, `voice`, `image`, `video`, `audio`) offers the suggested model, and `/addons remove voice` deletes an add-on. Downloads and removals ask first, except that `/overlay on|always|hotkey` directly authorizes downloading its required vision/voice add-ons and `/overlay voice` directly authorizes a missing speaking model. The Models drawer has **Suggested models** and buttons for each add-on. You can also ask in chat, for example "add voice", "install the vision add-on" or "suggest models for my computer".
 
 ## Searching your files
 

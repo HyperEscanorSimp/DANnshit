@@ -33,7 +33,8 @@ std::vector<Browser> browsers() {
   std::string def = find_program("xdg-open");
   if (!def.empty()) v.push_back({"default", "Default browser", def});
   static const char *known[][2] = {{"firefox", "Firefox"},       {"google-chrome", "Chrome"},   {"chromium", "Chromium"},
-                                   {"chromium-browser", "Chromium"}, {"brave-browser", "Brave"}, {"microsoft-edge", "Edge"},
+                                   {"chromium-browser", "Chromium"}, {"brave-browser", "Brave"}, {"brave", "Brave"},
+                                   {"brave-browser-stable", "Brave"}, {"brave-browser-beta", "Brave"}, {"microsoft-edge", "Edge"},
                                    {"vivaldi", "Vivaldi"},       {"opera", "Opera"},           {"librewolf", "LibreWolf"},
                                    {"waterfox", "Waterfox"},     {"floorp", "Floorp"},         {"zen-browser", "Zen"},
                                    {"epiphany", "GNOME Web"},    {"falkon", "Falkon"}};
@@ -392,6 +393,8 @@ std::string web_query(const std::string &text) {
     if (l.compare(skip, std::string(p).size(), p) == 0) skip += std::string(p).size();
   static const char *starts[] = {"search the web for ", "search the web ", "search the internet for ", "search the internet ",
                                  "search online for ", "search online ", "web search for ", "web search ", "search web for ",
+                                 "search in brave for ", "search on brave for ", "search brave for ",
+                                 "search in the browser for ", "search in my browser for ",
                                  "look up online ", "google ", "search for ", "look up "};
   for (const char *s : starts) {
     std::string k = s;

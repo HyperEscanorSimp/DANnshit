@@ -13,7 +13,7 @@ class VisionEngine {
   ~VisionEngine();
   // Loads the model if needed and answers `prompt` about `img`. Returns false with `error`.
   bool ask(const std::string &model, const std::string &mmproj, const Image &img, const std::string &prompt,
-           bool think, int threads, std::string &answer, std::string &error);
+           bool think, int threads, std::string &answer, std::string &error, int limit = 0);
   // Answers `prompt` about an image or audio file.
   bool ask_file(const std::string &model, const std::string &mmproj, const std::string &file, const std::string &prompt,
                 bool think, int threads, int limit, std::string &answer, std::string &error);

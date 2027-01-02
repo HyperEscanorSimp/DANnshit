@@ -182,6 +182,8 @@ static const CommandHelp kCommands[] = {
     {"Media", "/media", "", "/media delete <images|videos|sounds|all> [file]", "Remove generated media"},
     {"Media", "/listen", "", "/listen [file]", "Speak your next message, or transcribe an audio file"},
     {"Media", "/speak", "", "/speak [text]", "Read the last reply or some text aloud"},
+    {"Media", "/overlay", "", "/overlay on|off|always|hotkey", "Gaming overlay with microphone input"},
+    {"Media", "/overlay", "", "/overlay text|circle|voice|silent", "Choose overlay text and spoken replies"},
     {"Media", "/voice", "", "/voice [on|off|download]", "Spoken replies and the voice add-on"},
     {"Media", "/voice", "", "/voice female|male|<n>", "Pick a speaking voice or voice model"},
     {"Media", "/voice", "", "/voice stop|unload", "Stop speaking or unload the voice model"},

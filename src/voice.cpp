@@ -65,7 +65,8 @@ static void write_wav(const std::string &path, const std::string &pcm, uint32_t 
   f.write(pcm.data(), (std::streamsize)pcm.size());
 }
 
-std::string record_audio(const std::string &out, const std::atomic<bool> &stop) {
+std::string record_audio(const std::string &out, const std::atomic<bool> &stop, bool *no_speech) {
+  if (no_speech) *no_speech = false;
   const int rate = 16000;
   std::string raw = out + ".raw";
   std::vector<std::string> cmd;
@@ -131,7 +132,10 @@ std::string record_audio(const std::string &out, const std::atomic<bool> &stop) 
   std::remove(raw.c_str());
   if (early && pcm.empty()) return "Could not record from the microphone. " + trim(log);
   if (pcm.size() < (size_t)rate / 2) return "The recording was too short.";
-  if (!heard && !stop) return "No speech was heard.";
+  if (!heard && !stop) {
+    if (no_speech) *no_speech = true;
+    return "No speech was heard.";
+  }
   pcm.resize(pcm.size() & ~(size_t)1);
   write_wav(out, pcm, rate);
   return "";

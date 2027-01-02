@@ -481,7 +481,7 @@ bool load_image(const std::string &path, Image &img) {
 }
 
 bool VisionEngine::ask(const std::string &model, const std::string &mmproj, const Image &img,
-                       const std::string &prompt, bool think, int threads, std::string &answer, std::string &error) {
+                       const std::string &prompt, bool think, int threads, std::string &answer, std::string &error, int limit) {
   Parker done_with{[this] { park(); }};
   answer.clear();
   if (!load(model, mmproj, threads, error)) return false;
@@ -490,7 +490,8 @@ bool VisionEngine::ask(const std::string &model, const std::string &mmproj, cons
     unload();
     return false;
   }
-  bool ok = run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think, think ? 768 : 160, answer, error);
+  bool ok = run(mtmd_bitmap_init((uint32_t)img.w, (uint32_t)img.h, img.rgb.data()), prompt, think,
+                limit > 0 ? limit : think ? 768 : 160, answer, error);
   if (impl_->model) {
     release_mapped_pages(impl_->model_path);
     release_mapped_pages(impl_->proj_path);
