@@ -744,6 +744,13 @@ static void test_voice() {
   CHECK(voice_listens("LFM3-Audio-2B-Q4_K_M.gguf") && voice_speaks("LFM3-Audio-2B-Q4_K_M.gguf"));
   CHECK(!voice_listens("Kokoro-82M-F32.gguf") && voice_speaks("Kokoro-82M-F32.gguf"));
   CHECK(!voice_speaks("Qwen3-ASR-0.6B-Q8_0.gguf"));
+  std::vector<VisionModel> models{{"Kokoro-82M-F32.gguf", "kokoro-proj"}, {"LFM3-Audio-2B-Q4_K_M.gguf", "lfm-proj"},
+                                {"Qwen3-ASR-0.6B-Q8_0.gguf", "asr-proj"}};
+  CHECK(select_voice_model(models, models[1].path, models[0].path, true).path == models[1].path);
+  CHECK(select_voice_model(models, models[1].path, models[0].path, false).path == models[0].path);
+  CHECK(select_voice_model(models, models[2].path, models[0].path, true).path == models[2].path);
+  CHECK(select_voice_model(models, models[1].path, "", false).path == models[1].path);
+  CHECK(select_voice_model({models[0]}, models[0].path, models[0].path, true).path.empty());
 #ifndef _WIN32
   namespace fs = std::filesystem;
   char tmpl[] = "/tmp/dan-record-XXXXXX";
@@ -1734,7 +1741,26 @@ static void test_specs() {
   CHECK(best_upgrade(vision_ladder(), tight, "", 0) == -1);
 }
 
+static void test_screen_requests() {
+  for (const char *request : {"What's on my screen?", "Can you look at the screen?", "Read this screenshot.",
+                              "Help me beat the boss on my screen.", "Search the web for the boss on screen.",
+                              "What game am I playing?", "Describe the current screen.", "Take a screenshot.",
+                              "Give me tips for this boss on my screen."})
+    CHECK(asks_screen(request));
+  for (const char *request : {"Hello DAN", "What is the capital of France?", "Search the web for Elden Ring tips",
+                              "How do I beat Margit?", "What do I do here?", "How do I take a screenshot?",
+                              "Explain how to capture my screen.", "What is the best way to take a screenshot?",
+                              "Look up a screenshot of Elden Ring.", "Show me a screenshot of Windows.",
+                              "How do you take a screenshot?",
+                              "What are the best screen settings?", "How do I share my screen?",
+                              "How can I share my screen?", "How can I record my screen?",
+                              "Do not look at my screen.", "Don't capture the screen.", "Never describe my screen.",
+                              "Explain the phrase 'look at my screen'.", "Add a vision model."})
+    CHECK(!asks_screen(request));
+}
+
 static void test_vision(const std::string &dir) {
+  test_screen_requests();
   Vision v;
   v.load(dir, dir);
   v.model = "/m/LFM3-VL-2B-QAD-Q4_0.gguf";
@@ -1784,6 +1810,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::string(argv[1]) == "--overlay") {
     test_web();
     test_voice();
+    test_screen_requests();
     if (!failures) std::puts("test_tasks --overlay: OK");
     return failures ? 1 : 0;
   }

@@ -13,6 +13,8 @@ std::vector<VisionModel> voice_models(const std::string &data_dir);
 // Whether a voice model can listen or speak, judged by its name.
 bool voice_listens(const std::string &model);
 bool voice_speaks(const std::string &model);
+VisionModel select_voice_model(const std::vector<VisionModel> &models, const std::string &selected,
+                               const std::string &speaker, bool listen);
 
 // Records from the microphone into a WAV file until stopped, silence follows speech, or a minute passes.
 // Returns "" or an error.

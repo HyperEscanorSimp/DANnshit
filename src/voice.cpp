@@ -55,6 +55,18 @@ static bool named(const std::string &m, std::initializer_list<const char *> l) {
 bool voice_listens(const std::string &m) { return !named(m, {"kokoro", "soprano", "tts", "phonon", "voca", "chatterbox"}); }
 bool voice_speaks(const std::string &m) { return !named(m, {"asr", "voxtral", "ultravox", "whisper"}); }
 
+VisionModel select_voice_model(const std::vector<VisionModel> &models, const std::string &selected,
+                               const std::string &speaker, bool listen) {
+  std::string cur = !listen && !speaker.empty() ? speaker : selected;
+  VisionModel pick;
+  for (const auto &m : models) {
+    if (!(listen ? voice_listens(m.path) : voice_speaks(m.path))) continue;
+    if (m.path == cur) return m;
+    if (pick.path.empty()) pick = m;
+  }
+  return pick;
+}
+
 static void write_wav(const std::string &path, const std::string &pcm, uint32_t rate) {
   std::ofstream f(path, std::ios::binary);
   auto u32 = [&](uint32_t v) { f.write((const char *)&v, 4); };

@@ -289,3 +289,25 @@ bool asks_vision(const string &text) {
     if (w.find(k) != string::npos) return true;
   return false;
 }
+
+bool asks_screen(const string &text) {
+  if (text.size() > 400) return false;
+  string w = words_of(text);
+  for (const char *k : {" don t ", " do not ", " never ", " how to take ", " how do i take ", " how can i take ", " how do you take ",
+                        " how to capture ", " how do i capture ", " how can i capture ", " how do you capture ", " way to take ", " ways to take ",
+                        " how to record ", " how do i record ", " how can i record ", " how to share ", " how do i share ", " how can i share ",
+                        " the phrase ", " the sentence ", " the term ",
+                        " screen settings ", " screen resolution ", " screen recording ", " screen sharing "})
+    if (w.find(k) != string::npos) return false;
+  if (w.find(" what game am i playing ") != string::npos) return true;
+  if (w.find(" take a screenshot ") != string::npos || w.find(" capture a screenshot ") != string::npos) return true;
+  bool screen = false;
+  for (const char *k : {" my screen ", " the screen ", " this screen ", " current screen ", " on screen ", " onscreen ",
+                        " this screenshot ", " the screenshot ", " my screenshot "})
+    if (w.find(k) != string::npos) screen = true;
+  if (!screen) return false;
+  for (const char *k : {" look ", " see ", " read ", " describe ", " explain ", " help ", " what ", " where ", " which ",
+                        " why ", " how ", " identify ", " check ", " tell ", " capture ", " take ", " give ", " show ", " suggest ", " search "})
+    if (w.find(k) != string::npos) return true;
+  return false;
+}

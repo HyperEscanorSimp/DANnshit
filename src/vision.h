@@ -52,3 +52,5 @@ bool is_mmproj(const std::string &path);
 // Whether a chat message is about clicking on screen or about vision models.
 bool asks_click(const std::string &text);
 bool asks_vision(const std::string &text);
+// Requests to inspect the current screen, not general questions about screenshots.
+bool asks_screen(const std::string &text);
