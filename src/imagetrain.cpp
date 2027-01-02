@@ -448,7 +448,8 @@ std::vector<BooruPost> booru_posts(const string &reply, const string &link, int 
   if (seen) *seen = (int)j.size();
   const string host = host_of(link);
   for (size_t i = 0; i < j.size(); i++) {
-    const json &p = j[i];
+    const json &p = j[i];/
+
     if (!p.is_object()) continue;
     auto text = [&](const char *key) { return p.contains(key) && p[key].is_string() ? p[key].get<string>() : string(); };
    
