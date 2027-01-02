@@ -6080,9 +6080,12 @@ struct App {
   void create_custom_from_repo(const std::string &name, const std::string &id) {
     auto files = std::make_shared<std::vector<RepoFile>>();
     auto err = std::make_shared<std::string>();
-    run_job("looking up " + id + "...", [files, err, id] { *files = hf_list(id, *err); }, [this, files, err, name, id] {
+    run_job("looking up " + id + "...", [files, err, id] { *files = hf_list(id, *err, true); }, [this, files, err, name, id] {
       if (!err->empty()) return notice(*err);
-      std::string file = training_gguf(*files);
+      std::vector<RepoFile> ggufs;
+      for (auto &f : *files)
+        if (!is_image_base(f.path)) ggufs.push_back(f);
+      std::string file = training_gguf(ggufs);
       if (file.empty()) file = image_checkpoint(*files);
       if (file.empty()) return notice(id + " has no single-file GGUF model or image checkpoint to train. Try a GGUF version of it.");
       int64_t size = 0;

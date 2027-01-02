@@ -336,7 +336,7 @@ int fetch_url(const std::string &url, int seconds, std::string &out) {
   return rc;
 }
 
-std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
+std::vector<RepoFile> hf_list(const std::string &repo, std::string &error, bool checkpoints) {
   std::vector<RepoFile> files;
   std::string curl = find_exe("curl"), out;
   if (curl.empty()) {
@@ -353,15 +353,15 @@ std::vector<RepoFile> hf_list(const std::string &repo, std::string &error) {
     common_json j = common_json::parse(out);
     for (size_t i = 0; i < j.size(); i++) {
       const common_json &f = j[i];
-      std::string path = f.value("path", "");
-      if (f.value("type", "") != "file" || (!dataset && lower(fs::path(path).extension().string()) != ".gguf")) continue;
+      std::string path = f.value("path", ""), ext = lower(fs::path(path).extension().string());
+      if (f.value("type", "") != "file" || (!dataset && ext != ".gguf" && !(checkpoints && ext == ".safetensors"))) continue;
       files.push_back({path, f.contains("size") ? f.at("size").get<int64_t>() : 0});
     }
   } catch (const std::exception &) {
     error = "Unexpected response from Hugging Face.";
     return {};
   }
-  if (files.empty()) error = repo + (dataset ? " has no files." : " has no .gguf files.");
+  if (files.empty()) error = repo + (dataset ? " has no files." : checkpoints ? " has no .gguf or .safetensors files." : " has no .gguf files.");
   return files;
 }
 
