@@ -418,7 +418,10 @@ static string query_value(const string &link, const string &key) {
   return "";
 }
 
-static bool danbooru(const string &host) { return host.find("donmai.us") != string::npos; }
+static bool danbooru(const string &host) {
+  return host.find("donmai.us") != string::npos || host == "aibooru.online" ||
+         (host.size() > 15 && host.compare(host.size() - 15, 15, ".aibooru.online") == 0);
+}
 static bool moebooru(const string &host) { return host == "yande.re" || host.find("konachan.") != string::npos; }
 
 string booru_api(const string &link, int page) {
